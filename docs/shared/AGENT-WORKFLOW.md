@@ -1,5 +1,7 @@
 # Agent workflow
 
+> Note (2026-12-03): this describes the Codex-era roles and the `.codex/` configuration. A Claude Code setup is planned to replace the six roles. Until then its coordination rules still apply, but the branch, approval and safety rules in [AGENTS.md](../../AGENTS.md) take precedence (the feature freeze was lifted on 2026-12-03).
+
 The persistent project chat IDs, recorded model settings, and dated assignment snapshot are in the [agent chat registry](AGENT-CHATS.md). The current business workflow mapping is in [FOUR-PILLAR-MAP.md](FOUR-PILLAR-MAP.md). Recorded settings are not a live inspection of current chat configuration.
 
 The designated coordinator chat is not an additional spawned role. It defines tasks, assigns ownership, resolves dependencies, obtains independent review, and reports results. Specialist persistent chats and workers execute their assigned role, including implementation or investigation, and do not delegate recursively. A specialist's own main chat is not the coordinator. Use chat by default; never switch modes automatically.

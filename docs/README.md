@@ -29,11 +29,12 @@ never has to read a UI doc to find out what it may touch.
 - [RUN-AUDIT-OPTIMIZATION-VISION.md](automation/RUN-AUDIT-OPTIMIZATION-VISION.md) — the vision (model) stage.
 
 **shared/**
+- [HANDOFF.md](shared/HANDOFF.md) - **current** project state, branches, verification baseline, security and next steps.
 - [RELEASE-WORKFLOW.md](shared/RELEASE-WORKFLOW.md) - branches, validação, piloto Chrome em ZIP e recuperação.
-- [AGENT-WORKFLOW.md](shared/AGENT-WORKFLOW.md) - on-demand roles, task briefs, isolated ownership, independent review, and native agent configuration.
-- [AGENT-CHATS.md](shared/AGENT-CHATS.md) - persistent project chat IDs, recorded settings, and the dated assignment snapshot.
+- [AGENT-WORKFLOW.md](shared/AGENT-WORKFLOW.md) - on-demand roles, task briefs, isolated ownership, independent review, and native agent configuration (Codex era).
+- [AGENT-CHATS.md](shared/AGENT-CHATS.md) - historical Codex chat registry.
 - [FOUR-PILLAR-MAP.md](shared/FOUR-PILLAR-MAP.md) - current business workflow map, boundaries, coverage and next analyses.
-- [PROJECT-HANDOFF-2026-11-05.md](shared/PROJECT-HANDOFF-2026-11-05.md) — current project state, maintenance freeze, verification, and AI handoff.
+- [PROJECT-HANDOFF-2026-11-05.md](shared/PROJECT-HANDOFF-2026-11-05.md) - historical handoff (maintenance freeze, since lifted).
 - [PROJECT-STATE-ANALYSIS-2026-10-27.md](shared/PROJECT-STATE-ANALYSIS-2026-10-27.md) — whole-project state.
 - [PERFORMANCE-CODE-AUDIT.md](shared/PERFORMANCE-CODE-AUDIT.md) — cross-cutting performance review.
 - [RUN-AUDIT-OPTIMIZATION-PLAN.md](shared/RUN-AUDIT-OPTIMIZATION-PLAN.md) — the plan spanning audit + automation.
@@ -45,3 +46,7 @@ never has to read a UI doc to find out what it may touch.
    describe each other's internals — link to the other lane's doc instead.
 3. Code-level boundaries are enforced, not documented: `npm run check:lanes`
    (`scripts/check-lanes.mjs`). This folder follows the same split.
+4. Dated documents and PP work logs are snapshots. Paths under `tmp/`,
+   `coordination/` or `records/` that they mention were removed from the
+   branch on 2026-12-03; get them from tag `archive/experimental-2026-12-03`.
+   Removal does not make them private: they stay public in Git history.

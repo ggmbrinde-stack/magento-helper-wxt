@@ -1,5 +1,7 @@
 # Next steps, 2026-11-10
 
+> Historical snapshot, superseded by [HANDOFF.md](HANDOFF.md). On 2026-12-03 PR #1 was closed, `develop` and `codex/release-baseline` were deleted (their commits are in `experimental`), and the repository is public. The `tmp/` paths below are in tag `archive/experimental-2026-12-03`.
+
 Implementation is paused at the owner's request. Resume only an agreed task.
 
 ## Stopping point

@@ -1,5 +1,7 @@
 # Persistent agent chats
 
+> Historical: the Codex chat registry, not maintained after 2026-12-03.
+
 This registry records the project chats available for direct user assignments. It complements the [agent workflow](AGENT-WORKFLOW.md) and [project handoff](PROJECT-HANDOFF-2026-11-05.md).
 
 ## Coordinator

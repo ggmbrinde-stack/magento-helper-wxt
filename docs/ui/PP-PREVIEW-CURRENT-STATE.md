@@ -1,5 +1,7 @@
 # Project State — BOG Helper (PP Preview lane)
 
+> Historical snapshot (2026-11-19). The `tmp/` working tree and scripts it names were removed from the branch on 2026-12-03 and are in tag `archive/experimental-2026-12-03`. The feature-freeze limits it lists were lifted on 2026-12-03.
+
 **Date:** 2026-11-19
 **Branch:** `experimental/drime-integration` (NOT `codex/release-baseline`)
 **Working tree:** `tmp/pp-preview-readability-candidate` (candidate tree; `src/` at repo root is untouched baseline)
