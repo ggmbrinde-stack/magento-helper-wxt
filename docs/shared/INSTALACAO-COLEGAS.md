@@ -12,8 +12,10 @@ de quem gere a extensão. Funciona apenas no Chrome, sem direitos de administrad
    `%LOCALAPPDATA%\BOG-Helper\current`. No fim, mostra os passos seguintes e abre o Chrome.
 4. No Chrome, abra `chrome://extensions`.
 5. Ative o **Modo de programador** (Developer mode), no canto superior direito.
-6. Clique em **Carregar expandida** (Load unpacked) e escolha a pasta `current` indicada pelo
-   instalador.
+6. Clique em **Carregar expandida** (Load unpacked). O instalador já copiou o caminho da pasta
+   `current`: na janela que abre, clique na barra de endereço no topo, carregue em **Ctrl+V** e
+   **Enter**, e depois em **Selecionar pasta**. (A pasta `AppData` está oculta, por isso é mais
+   fácil colar o caminho do que procurá-la.)
 7. Confirme que o BOG Helper aparece sem erros e com a versão indicada pelo instalador.
 8. Abra as definições da extensão e configure o acesso (Magento e, se aplicável, Notion). Os dados
    ficam só no seu Chrome; nunca os envie por mensagem ou email.

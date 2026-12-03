@@ -33,17 +33,19 @@ Short verified state. Rules: [AGENTS.md](AGENTS.md). Commands and links:
   `magento-helper-wxt-0.2.1-chrome.zip`, whose manifest contains the `key`.
 - `install.cmd` in test mode (`BOG_TEST=1`, temp `LOCALAPPDATA`): fresh install, update, rollback,
   bad checksum, unknown argument, leftover `swap.tmp`, paths with apostrophes and spaces.
-- CI green on `ce97ee1` and `c3479c1`.
+- 2026-12-03, user in a new Chrome profile: test-mode install of 0.2.1 loaded with ID
+  `eebpgbhafbgfielomiflmmogplbdoaeg`; update to a temp 0.2.1.1 build plus Reload kept the setting;
+  `-Rollback` plus Reload returned to 0.2.1. pt-PT labels confirmed. The installer copies the
+  `current` path to the clipboard for Load unpacked.
+- CI green on `ce97ee1`, `c3479c1` and `2dbcf73`.
 - GitHub: secret scanning and push protection on; the exposed Notion token was rotated; the four
   alerts are resolved as revoked.
 
 ## Not verified
 
 - Authenticated Chrome/Magento behaviour and live Notion access.
-- CI for `2dbcf73` (running when this was written).
-- `install.cmd` against a real GitHub release (none exists), Chrome locking files, double-click
-  launch, and Chrome showing the pinned ID.
-- The pt-PT Chrome labels "Modo de programador" and "Carregar expandida".
+- `install.cmd` downloading from a real GitHub release (none exists yet; double-click with no
+  release correctly reports "no release"), and Chrome locking files.
 - The PowerShell forms of the permission rules (they load; not exercised).
 
 ## Decisions
@@ -74,5 +76,5 @@ Short verified state. Rules: [AGENTS.md](AGENTS.md). Commands and links:
 1. User: authenticated read-only checks (Magento UI, Resolver, Disable to Enable), see
    `docs/shared/RELEASE-WORKFLOW.md`.
 2. Release: first promotion (PR to `main`, version `0.2.2`, tag `0.2.2`, GitHub release with the ZIP).
-3. User: pilot `install.cmd` in a fresh Chrome profile; confirm the ID and pt-PT labels.
+3. User: run `install.cmd` by double-click against release `0.2.2` (real GitHub download).
 4. One colleague, then everyone.

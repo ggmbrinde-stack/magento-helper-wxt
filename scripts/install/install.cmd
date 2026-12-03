@@ -220,11 +220,16 @@ try {
   Write-Host "BOG Helper instalado: versão $newVersion" -ForegroundColor Green
   Write-Host ("Versão anterior guardada: " + $(if ($prevVersion) { $prevVersion } else { 'nenhuma' }))
   Write-Host "Pasta: $Current"
+  $copied = $false
+  try { Set-Clipboard -Value $Current; $copied = $true } catch {}
+  if ($copied) { Write-Host 'O caminho da pasta foi copiado para a área de transferência.' }
+  else { Write-Host 'Não foi possível copiar o caminho automaticamente; copie-o da linha "Pasta" acima.' -ForegroundColor Yellow }
   Write-Host ''
   if (-not $hadCurrent) {
     Write-Host 'PRIMEIRA INSTALAÇÃO:' -ForegroundColor Cyan
     Write-Host '  1. No Chrome, em chrome://extensions, ative o "Modo de programador (Developer mode)" no canto superior direito.'
-    Write-Host '  2. Clique em "Carregar expandida (Load unpacked)" e escolha a pasta:'
+    Write-Host '  2. Clique em "Carregar expandida (Load unpacked)". Na janela que abre, clique na barra de endereço no topo,'
+    Write-Host '     prima Ctrl+V (o caminho já foi copiado), prima Enter e clique em "Selecionar pasta". Pasta:'
     Write-Host "     $Current"
   } else {
     Write-Host 'ATUALIZAÇÃO:' -ForegroundColor Cyan
