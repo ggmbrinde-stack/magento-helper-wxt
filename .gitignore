@@ -11,3 +11,9 @@ src/lib/_test2.txt
 .env
 .env.*
 !.env.example
+
+# local evidence, scratch and session records (removed from the branch 2026-12-03;
+# history kept in tag archive/experimental-2026-12-03)
+tmp/
+coordination/
+records/
