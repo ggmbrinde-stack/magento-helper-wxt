@@ -6,14 +6,14 @@ Short verified state. Rules: [AGENTS.md](AGENTS.md). Commands and links:
 ## Current state (2026-12-03)
 
 - Checkout `C:\Users\User\Videos\GGM\repos\bog-studio`, branch `experimental`.
-- `origin/experimental` at `41ad0e0`. Local `2f63e9b` (docs: experimental/main flow, freeze lifted)
-  is committed but **not pushed**.
+- `experimental` and `origin/experimental` at `ce97ee1` (pushed 2026-12-03 with the user's yes;
+  includes `2f63e9b`, docs: experimental/main flow, freeze lifted).
 - `main` at `dba3f42` (2026-11-06), protected, not promoted since. No version tags yet; the first
   release will be tag `0.2.2` (no `v`). Archive tags: `archive/experimental-2026-12-03`,
   `preservation/20261125/experimental-drime-integration`.
 - Version in `package.json`: `0.2.1`.
 - The Claude Code setup (`AGENTS.md`, `CLAUDE.md`, this file, `SKILLS.md`, `docs/REFERENCE.md`,
-  `.claude/`) is committed on `experimental` after `2f63e9b`, also **not pushed**.
+  `.claude/`) is commit `ce97ee1`.
 - Sessions (sidebar `BOG_Studio`): Command Center (Opus, medium) with standing Coding (Sonnet,
   medium), Complex Coding (Opus, high), Reviewer (Opus, medium), Release (Opus, medium).
 
@@ -30,6 +30,7 @@ Short verified state. Rules: [AGENTS.md](AGENTS.md). Commands and links:
 ## Not verified
 
 - Authenticated Chrome/Magento behaviour and live Notion access.
+- The GitHub Actions run for the `ce97ee1` push (not checked).
 - `SendMessage` briefs and reports between the Command Center and specialists (sessions started,
   no brief sent yet).
 - The PowerShell forms of the permission rules (they load; not exercised).
@@ -47,7 +48,6 @@ Short verified state. Rules: [AGENTS.md](AGENTS.md). Commands and links:
 
 ## Open decisions
 
-- Push `2f63e9b` and the setup commit to `origin/experimental` (user: "not yet").
 - A project specialist (Magento/PP) later, if needed.
 - New Chrome install folders outside any repository, then retire the old ones.
 - Triage of 17 npm vulnerabilities.
@@ -55,6 +55,5 @@ Short verified state. Rules: [AGENTS.md](AGENTS.md). Commands and links:
 
 ## Next actions
 
-1. Command Center: get approval to push `experimental` (two local commits).
-2. User + Command Center: create the new Chrome install folders for Stable and Experimental.
-3. Release: first promotion (authenticated checks, PR to `main`, version `0.2.2`, tag `0.2.2`).
+1. User + Command Center: create the new Chrome install folders for Stable and Experimental.
+2. Release: first promotion (authenticated checks, PR to `main`, version `0.2.2`, tag `0.2.2`).
