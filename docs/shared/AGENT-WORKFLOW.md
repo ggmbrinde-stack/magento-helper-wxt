@@ -1,6 +1,6 @@
 # Agent workflow
 
-> Note (2026-12-03): this describes the Codex-era roles and the `.codex/` configuration. A Claude Code setup is planned to replace the six roles. Until then its coordination rules still apply, but the branch, approval and safety rules in [AGENTS.md](../../AGENTS.md) take precedence (the feature freeze was lifted on 2026-12-03).
+> History (2026-12-03): this describes the Codex-era roles and the `.codex/` configuration. The Claude Code Command Center roles in [AGENTS.md](../../AGENTS.md) replace it; AGENTS.md wins wherever they differ.
 
 The persistent project chat IDs, recorded model settings, and dated assignment snapshot are in the [agent chat registry](AGENT-CHATS.md). The current business workflow mapping is in [FOUR-PILLAR-MAP.md](FOUR-PILLAR-MAP.md). Recorded settings are not a live inspection of current chat configuration.
 

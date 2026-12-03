@@ -17,3 +17,7 @@ src/lib/_test2.txt
 /tmp/
 /coordination/
 /records/
+
+# Claude Code: per-PC settings and worktrees
+.claude/settings.local.json
+.claude/worktrees/

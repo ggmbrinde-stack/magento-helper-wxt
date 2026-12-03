@@ -29,9 +29,9 @@ never has to read a UI doc to find out what it may touch.
 - [RUN-AUDIT-OPTIMIZATION-VISION.md](automation/RUN-AUDIT-OPTIMIZATION-VISION.md) — the vision (model) stage.
 
 **shared/**
-- [HANDOFF.md](shared/HANDOFF.md) - **current** project state, branches, verification baseline, security and next steps.
+- [HANDOFF.md](../HANDOFF.md) (repository root) - **current** project state; [REFERENCE.md](REFERENCE.md) - commands, Node 22, file map, Notion links, risks.
 - [RELEASE-WORKFLOW.md](shared/RELEASE-WORKFLOW.md) - branches, validação, piloto Chrome em ZIP e recuperação.
-- [AGENT-WORKFLOW.md](shared/AGENT-WORKFLOW.md) - on-demand roles, task briefs, isolated ownership, independent review, and native agent configuration (Codex era).
+- [AGENT-WORKFLOW.md](shared/AGENT-WORKFLOW.md) - historical Codex-era roles and briefs; current roles are in [AGENTS.md](../AGENTS.md).
 - [AGENT-CHATS.md](shared/AGENT-CHATS.md) - historical Codex chat registry.
 - [FOUR-PILLAR-MAP.md](shared/FOUR-PILLAR-MAP.md) - current business workflow map, boundaries, coverage and next analyses.
 - [PROJECT-HANDOFF-2026-11-05.md](shared/PROJECT-HANDOFF-2026-11-05.md) - historical handoff (maintenance freeze, since lifted).

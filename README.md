@@ -6,7 +6,7 @@ historical and is not the implementation target. Notion API calls run from the
 background service worker; the Magento content script does not call Notion.
 
 Current project status, branches and working rules are documented in
-[the project handoff](docs/shared/HANDOFF.md) and [AGENTS.md](AGENTS.md).
+[the project handoff](HANDOFF.md) and [AGENTS.md](AGENTS.md).
 
 The current product structure is one side panel and one dashboard page. Audit
 sections are integrated into the dashboard; there is no separate Audit page or
