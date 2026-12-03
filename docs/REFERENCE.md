@@ -53,8 +53,11 @@ Line endings: `.gitattributes` forces LF. With an older clone made under `core.a
 - Build output: `.output/chrome-mv3/`. Do not load it directly in Chrome for pilots; extract a ZIP
   to a versioned folder outside any repository (steps in `docs/shared/RELEASE-WORKFLOW.md`, PT).
 - Chrome installs today: "BOG Helper Stable" and "BOG Helper Experimental", loaded unpacked from
-  `chrome-installs/` in the old checkout. The manifest has no fixed `key`, so a new folder means a
-  new extension ID and settings must be re-entered. New install folders are an open task.
+  `chrome-installs/` in the old checkout, without a fixed key (old extension ID).
+- The manifest now pins the ID with a public `key` (`eebpgbhafbgfielomiflmmogplbdoaeg`). The private
+  key is outside the repo at `C:\Users\User\Videos\GGM\keys\bog-helper\` (back it up; never commit).
+- Colleague installer: `scripts/install/install.cmd` installs the latest GitHub release into
+  `%LOCALAPPDATA%\BOG-Helper\current` (guide: `docs/shared/INSTALACAO-COLEGAS.md`, PT).
 - Promotion to `main`: authenticated read-only checks (Magento UI, Resolver, Disable to Enable),
   then a PR `experimental` to `main`, green `validate`, merge commit, tag `n.n.n`.
 

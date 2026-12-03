@@ -45,9 +45,15 @@ Não há conta de programador Chrome nem lista de participantes definida. A publ
 
 ## Actualização e recuperação
 
-Extensões carregadas desta forma não têm actualizações automáticas. Para uma nova candidata, conservar a pasta anterior, extrair o novo ZIP para outra pasta versionada e desactivar a candidata anterior antes de carregar a nova. Recarregar os separadores Magento e confirmar versão, permissões e configuração. Não assumir que o identificador da extensão ou os dados locais são mantidos ao mudar de pasta.
+Extensões carregadas desta forma não têm actualizações automáticas. Para uma nova candidata, conservar a pasta anterior e extrair o novo ZIP para outra pasta versionada. Com o identificador fixo, carregar uma pasta substitui o registo existente no perfil: carregar a nova pasta substitui a candidata anterior. Recarregar os separadores Magento e confirmar versão, permissões e configuração.
 
-Se falhar, desactivar a nova candidata e reactivar a instalação anterior intacta; se necessário, carregar novamente a sua pasta preservada. Recarregar os separadores e confirmar o caminho e a versão anteriores. Reconfigurar credenciais localmente se necessário. Esta recuperação repõe o código, não desfaz alterações em Magento, Notion, pastas de provas ou dados locais. As verificações do piloto são apenas de leitura.
+Desde a fixação da chave pública no manifesto (`key` em `wxt.config.ts`), o identificador da extensão é sempre `eebpgbhafbgfielomiflmmogplbdoaeg`, em qualquer pasta, e os dados locais mantêm-se entre actualizações na mesma pasta. A chave privada fica fora do repositório. Duas cópias com a mesma chave não coexistem no mesmo perfil: uma candidata de piloto precisa de um perfil Chrome próprio. As instalações anteriores (sem chave) têm outro identificador: removê-las e reintroduzir as definições.
+
+## Instalador para colegas
+
+Os colegas recebem só `scripts/install/install.cmd` e seguem [INSTALACAO-COLEGAS.md](INSTALACAO-COLEGAS.md). O instalador lê a última release do GitHub, descarrega `magento-helper-wxt-<versão>-chrome.zip`, verifica o SHA-256 (campo `digest` da API de releases ou, em alternativa, o ficheiro `<zip>.sha256` com o formato `<hex>  <nome>`), instala em `%LOCALAPPDATA%\BOG-Helper\current` e guarda a versão anterior em `previous`. `install.cmd -Rollback` troca as duas. Cada release tem de anexar o ZIP; anexar também o `.sha256` é recomendado. Uma release marcada como pre-release não é usada pelo instalador.
+
+Se falhar, carregar novamente a pasta preservada da versão anterior (no mesmo perfil, substitui a candidata) ou usar um perfil Chrome separado. Recarregar os separadores e confirmar o caminho e a versão anteriores. Reconfigurar credenciais localmente se necessário. Esta recuperação repõe o código, não desfaz alterações em Magento, Notion, pastas de provas ou dados locais. As verificações do piloto são apenas de leitura.
 
 A cópia local anterior à baseline (`tmp/release-backup-20261110-092644Z/`) ficou no checkout antigo, guardado como arquivo local fora do repositório: contém a compilação `0.2.0`, ficheiros locais, patch e `snapshot.json` com hashes. Essa pasta de compilação foi arquivada fielmente; ainda não foi confirmada como o caminho anteriormente carregado no Chrome, nem como versão estável validada. Não a publicar.
 
