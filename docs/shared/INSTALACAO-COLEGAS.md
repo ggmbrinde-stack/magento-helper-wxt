@@ -9,7 +9,9 @@ de quem gere a extensão. Funciona apenas no Chrome, sem direitos de administrad
 2. Se o Windows mostrar "O Windows protegeu o computador", clique em **Mais informações** e depois
    em **Executar mesmo assim**. Isto acontece porque o ficheiro veio da internet.
 3. O instalador descarrega a última versão, verifica-a e instala-a em
-   `%LOCALAPPDATA%\BOG-Helper\current`. No fim, mostra os passos seguintes e abre o Chrome.
+   `%LOCALAPPDATA%\BOG-Helper\current`. Também guarda a ferramenta BOG Helper em
+   `%LOCALAPPDATA%\BOG-Helper\BOG-Helper.cmd`, para as próximas vezes. No fim, mostra os passos
+   seguintes e abre o Chrome.
 4. No Chrome, abra `chrome://extensions`.
 5. Ative o **Modo de programador** (Developer mode), no canto superior direito.
 6. Clique em **Carregar expandida** (Load unpacked). O instalador já copiou o caminho da pasta
@@ -22,9 +24,29 @@ de quem gere a extensão. Funciona apenas no Chrome, sem direitos de administrad
 
 O Chrome pode mostrar um aviso sobre extensões em modo de programador. É esperado; pode fechá-lo.
 
+## Abrir a ferramenta BOG Helper
+
+Depois da primeira instalação, abra a ferramenta assim:
+
+1. Carregue em **Windows + R**.
+2. Escreva `%LOCALAPPDATA%\BOG-Helper\BOG-Helper.cmd` e carregue em **Enter**.
+
+Também pode fazer duplo clique no `install.cmd` original, se ainda o tiver. Aparece um menu (use as
+setas e **Enter**, ou o número da opção):
+
+1. **Instalar ou atualizar**: instala a versão mais recente. Fica selecionada quando há uma nova.
+2. **Verificar instalação**: confirma que os ficheiros estão corretos e em que perfil do Chrome o
+   BOG Helper está carregado. Não altera a extensão; os problemas com o Chrome corrigem-se em
+   `chrome://extensions`.
+3. **Reparar**: corrige ficheiros em falta ou alterados.
+4. **Voltar a uma versão anterior**: mostra todas as versões publicadas; as marcadas
+   "(guardada)" também funcionam sem internet.
+5. **Remover**: apaga os ficheiros do BOG Helper deste computador.
+6. **Abrir pasta** e 7. **Sair**.
+
 ## Atualizar
 
-1. Faça duplo clique no mesmo `install.cmd`.
+1. Abra a ferramenta e escolha **Instalar ou atualizar**.
 2. No fim, abra `chrome://extensions` e clique em **Recarregar** (Reload) no BOG Helper.
 3. Recarregue os separadores do Magento que estiverem abertos.
 
@@ -32,17 +54,23 @@ As definições mantêm-se entre atualizações.
 
 ## Se algo correr mal
 
-- O instalador só altera a instalação depois de verificar o ficheiro descarregado. Se mostrar um
+- A ferramenta só altera a instalação depois de verificar o ficheiro descarregado. Se mostrar um
   erro, a versão anterior continua a funcionar, salvo se aparecer uma mensagem **ATENÇÃO**. Nesse
-  caso, não volte a executar o instalador e fale com quem gere a extensão.
-- Se a nova versão não funcionar, fale com quem gere a extensão. A versão anterior fica guardada
-  em `%LOCALAPPDATA%\BOG-Helper\previous`. Para a repor:
-  1. Na pasta onde está o `install.cmd`, clique com o botão direito num espaço vazio e escolha
-     **Abrir no Terminal**.
-  2. Escreva `.\install.cmd -Rollback` e carregue em Enter.
-  3. Em `chrome://extensions`, clique em **Recarregar** (Reload) no BOG Helper.
-- Não carregue a pasta `previous` diretamente no Chrome.
+  caso, não volte a executar a ferramenta e fale com quem gere a extensão.
+- Se algo não parecer bem, escolha **Verificar instalação** e depois **Reparar**.
+- Se a nova versão não funcionar, escolha **Voltar a uma versão anterior**, escolha a versão e
+  depois clique em **Recarregar** (Reload) no BOG Helper, em `chrome://extensions`.
+- O Chrome deve carregar sempre a pasta `current`. Não carregue outras pastas do BOG Helper.
 - "Limite de pedidos do GitHub": tente outra vez daqui a uma hora.
+- Para quem dá apoio: o ficheiro de registo (log) fica em
+  `%LOCALAPPDATA%\BOG-Helper\logs\bog-helper.log`. Se a ferramenta deixar de abrir, apague
+  `%LOCALAPPDATA%\BOG-Helper\BOG-Helper.cmd` e execute de novo o `install.cmd` original. A
+  extensão instalada não é afetada.
+
+## Remover
+
+Escolha **Remover** na ferramenta e depois, em `chrome://extensions`, clique em **Remover** no BOG
+Helper. O ficheiro de registo (log) fica guardado.
 
 ## Se já tinha uma versão antiga instalada
 
