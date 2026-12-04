@@ -1,6 +1,6 @@
 {
   "name": "magento-helper-wxt",
-  "version": "0.2.1",
+  "version": "0.2.2",
   "private": true,
   "description": "Magento Helper extension on the plan stack (TypeScript strict, WXT, Zod). Migration target; sku-copy-button/ stays the working extension.",
   "type": "module",
