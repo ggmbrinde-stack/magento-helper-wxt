@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 // @ts-expect-error - jsdom ships no types and is only used by DOM tests.
 import { JSDOM } from 'jsdom';
 import { pressPpSave, readPpItemPairs, readPpSaveOutcome, ppItemPair, ppSortCapture } from '../src/page/features/pp-scan/save';
-import { isPpHelperEditUrl, savePpForm } from '../src/entrypoints/background/ppFreshForm';
+import { isPpHelperEditUrl, savePpForm, PP_WRITES_OFF_REASON } from '../src/entrypoints/background/ppFreshForm';
 import { activatePpOptionsTab, scanCurrentPpDraft } from '../src/page/features/pp-scan/page';
 import { placePpItemRows } from '../src/page/features/pp-scan/apply';
 import { ppSavedVerification } from '../src/dashboard/sections/ui/ppPreviewModel';
@@ -265,11 +265,11 @@ test('the background Save refuses an unconfirmed request, PP429, PP601 and a mis
       [{ confirm: true }, /paired Notion PP code is missing/],
     ];
     for (const [gate, reason] of cases) {
-      const response = await savePpForm('save-1', '42', 5, [], undefined, 'append', gate as any);
+      const response = await savePpForm('save-1', '42', 5, [], undefined, 'append', gate as any, true);
       assert.equal(response.status, 'invalid');
       assert.match(response.reason, reason);
     }
-    const entity = await savePpForm('save-1', '601', 5, [], undefined, 'append', { ppCode: '430', confirm: true });
+    const entity = await savePpForm('save-1', '601', 5, [], undefined, 'append', { ppCode: '430', confirm: true }, true);
     assert.match(entity.reason, /Magento entity 601 is a protected PP record/);
     assert.deepEqual(fake.calls, []);
   } finally { fake.restore(); }
@@ -278,7 +278,7 @@ test('the background Save refuses an unconfirmed request, PP429, PP601 and a mis
 test('the background Save refuses a PP601 form title before any row is placed again', async () => {
   const fake = saveChrome('AS>PP0601 Canetas');
   try {
-    const response = await savePpForm('save-2', '42', 5, [], undefined, 'append', { ppCode: '430', confirm: true });
+    const response = await savePpForm('save-2', '42', 5, [], undefined, 'append', { ppCode: '430', confirm: true }, true);
     assert.equal(response.status, 'blocked');
     assert.match(response.reason, /the Magento form title names PP601/);
     assert.equal(response.keptOpen, true);
@@ -289,7 +289,7 @@ test('the background Save refuses a PP601 form title before any row is placed ag
 test('the background Save refuses a form it cannot read for its PP code, before any row is placed', async () => {
   const fake = saveChrome(null);
   try {
-    const response = await savePpForm('save-4', '42', 5, [], undefined, 'append', { ppCode: '430', confirm: true });
+    const response = await savePpForm('save-4', '42', 5, [], undefined, 'append', { ppCode: '430', confirm: true }, true);
     assert.equal(response.status, 'blocked');
     assert.match(response.reason, /could not be read to check its PP code/);
     assert.equal(fake.calls.includes('place'), false);
@@ -300,10 +300,30 @@ test('the background Save refuses a form it cannot read for its PP code, before 
 test('the background Save hands the paired code to the page press for a non-protected PP', async () => {
   const fake = saveChrome('PP 430');
   try {
-    const response = await savePpForm('save-3', '42', 5, [], undefined, 'append', { ppCode: 'PP430', confirm: true });
+    const response = await savePpForm('save-3', '42', 5, [], undefined, 'append', { ppCode: 'PP430', confirm: true }, true);
     assert.deepEqual(fake.calls.filter(call => call !== 'activate').slice(0, 2), ['scan', 'place']);
     assert.equal(fake.calls.includes('press'), true);
     assert.equal(response.status, 'blocked');
     assert.equal(response.reason, 'test stops here');
   } finally { fake.restore(); }
+});
+
+test('background Save refuses at once while the lane is off, before confirm and PP checks, with no tab or script call', async () => {
+  const fake = saveChrome('PP 430');
+  const globals = globalThis as any, chrome = globals.chrome, touched: string[] = [];
+  globals.chrome = new Proxy(chrome, { get: (target, key) => { touched.push(String(key)); return target[key]; } });
+  try {
+    for (const gate of [{ ppCode: '430', confirm: true }, { ppCode: '601', confirm: true }, {}]) {
+      for (const response of [
+        await savePpForm('save-off', '42', 5, [], undefined, 'append', gate),
+        await savePpForm('save-off', '42', 5, [], undefined, 'append', gate, false),
+      ]) {
+        assert.equal(response.status, 'invalid');
+        assert.equal(response.reason, PP_WRITES_OFF_REASON);
+        assert.equal(response.keptOpen, false);
+      }
+    }
+    assert.deepEqual(touched, []);
+    assert.deepEqual(fake.calls, []);
+  } finally { globals.chrome = chrome; fake.restore(); }
 });

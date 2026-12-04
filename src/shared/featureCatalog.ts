@@ -11,6 +11,7 @@ import { ppCatalogEntity } from './ppCatalog';
 // a mount to every key (typed exhaustively, so a missing mount is a type error).
 // Order here is mount order and panel order.
 import {
+  PP_WRITES_ENABLED,
   ENHANCE_ACTIVE_FILTERS,
   ENHANCE_CATEGORY_TREE,
   ENHANCE_MASSACTIONS,
@@ -298,7 +299,8 @@ export const FEATURE_CATALOG: readonly FeatureMeta[] = [
     id: 'ppScan',
     label: 'Scan current PP draft',
     description:
-      'Read a bounded snapshot of the current unsaved custom-option draft. The scan itself never saves or changes Magento data; Apply and Save in the dashboard PP Preview write to Magento after your confirmation.',
+      'Read a bounded snapshot of the current unsaved custom-option draft. The scan itself never saves or changes Magento data. ' +
+      (PP_WRITES_ENABLED ? 'Apply and Save in the dashboard PP Preview write to Magento after your confirmation.' : 'PP Preview is preview only in this version.'),
     group: 'Product form',
     defaultOn: true,
     available: true,

@@ -7,6 +7,9 @@ import { readLoadedPpGrid, type PpLoadedGridRead } from '../../page/features/pp-
 import { isPpDraftScanResponse, ppTabSelectionToken } from './ppPreview';
 import { pressPpSave, readPpItemPairs, readPpSaveOutcome, ppItemPair, ppSortCapture, type PpSaveOutcome, type PpSavePress } from '../../page/features/pp-scan/save';
 import { ppBusinessCode, protectedPpInSnapshot, protectedPpRefusal, protectedPpRequest } from '../../page/features/pp-scan/protected';
+import { PP_WRITES_ENABLED } from '../../shared/flags';
+
+export const PP_WRITES_OFF_REASON = 'PP Apply/Save is switched off in this version (preview only). Nothing was changed in Magento.';
 
 const HOSTS = new Set(['bestofgifts.pt', 'bestofgifts.eu', 'bestofgifts.es', 'bestofgifts.fr', 'bestofgifts-pt-qa.toogas.net']);
 const BASE_RULE = 'Use https on bestofgifts.pt, bestofgifts.eu, bestofgifts.es, bestofgifts.fr or bestofgifts-pt-qa.toogas.net, with one admin path segment such as /admin_xxx, and no port, query, key or extra path.';
@@ -762,13 +765,16 @@ async function runApply(job: ReadJob): Promise<ApplyPpPlanResponse> {
 
 export async function applyPpPlan(id: unknown, entityId: unknown, owner: number | undefined, referenceSource: unknown,
   selection: PpSourceSelection | undefined, rows: unknown, mode: 'add' | 'remove' | 'order' | 'rebuild' = 'add',
-  gate: { ppCode?: unknown; confirm?: unknown } = {}): Promise<ApplyPpPlanResponse> {
+  gate: { ppCode?: unknown; confirm?: unknown } = {}, writesEnabled: boolean = PP_WRITES_ENABLED): Promise<ApplyPpPlanResponse> {
   // A mode the request did not name exactly is an add: removal rows would otherwise be
   // filled as if they were additions.
   const kind: 'add' | 'remove' | 'order' | 'rebuild' = mode === 'remove' ? 'remove' : mode === 'order' ? 'order' : mode === 'rebuild' ? 'rebuild' : 'add';
   const refused = (status: ApplyPpPlanResponse['status'], reason: string): ApplyPpPlanResponse => ({
     source: 'fresh-magento-form', requestId: typeof id === 'string' ? id : '', entityId: typeof entityId === 'string' ? entityId : '',
     mode: kind, status, reason, keptOpen: false, results: [] });
+  // The lane switch comes first: with it off, nothing else is checked and no tab is touched.
+  // The router never passes `writesEnabled`; only tests force it on.
+  if (writesEnabled !== true) return refused('invalid', PP_WRITES_OFF_REASON);
   if (typeof id !== 'string' || !/^[a-z0-9-]{1,80}$/i.test(id) || typeof entityId !== 'string' || !/^[1-9]\d{0,15}$/.test(entityId) ||
     (referenceSource !== 'options-grid' && referenceSource !== 'exact-record') ||
     (selection !== undefined && !validSelection(selection)) || !validPlanRows(rows)) {
@@ -904,10 +910,14 @@ async function readBackInNewTab(url: string, entityId: string): Promise<{ snapsh
 
 /** Press Magento's own Save in the filled helper tab, then read the record again. */
 export async function savePpForm(requestId: unknown, entityId: unknown, tabId: unknown, rows: unknown,
-  owner?: number, arrangement?: unknown, gate: { ppCode?: unknown; confirm?: unknown } = {}): Promise<SavePpFormResponse> {
+  owner?: number, arrangement?: unknown, gate: { ppCode?: unknown; confirm?: unknown } = {},
+  writesEnabled: boolean = PP_WRITES_ENABLED): Promise<SavePpFormResponse> {
   const base: SavePpFormResponse = { source: 'pp-save', requestId: typeof requestId === 'string' ? requestId : '',
     entityId: typeof entityId === 'string' ? entityId : '', status: 'invalid', reason: '', keptOpen: false };
   const refused = (status: SavePpFormResponse['status'], reason: string): SavePpFormResponse => ({ ...base, status, reason });
+  // The lane switch comes first: with it off, nothing else is checked and no tab is touched.
+  // The router never passes `writesEnabled`; only tests force it on.
+  if (writesEnabled !== true) return refused('invalid', PP_WRITES_OFF_REASON);
   let sortBefore: PpSortCapture | undefined;
   const withSort = (response: SavePpFormResponse, snapshot?: ScanPpDraftResponse): SavePpFormResponse => sortBefore
     ? { ...response, sortDiagnostic: { entityId: base.entityId, before: sortBefore,

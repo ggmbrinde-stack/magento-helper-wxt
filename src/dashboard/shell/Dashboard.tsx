@@ -1,6 +1,7 @@
 import { h, Fragment } from 'preact';
 import { useEffect, useState } from 'preact/hooks';
 import { browser } from 'wxt/browser';
+import { PP_WRITES_ENABLED } from '../../shared/flags';
 // Sections are grouped by the lane that owns them: an audit screen and an
 // automation screen never sit in the same folder, so two agents can work on
 // them without touching one file. `ui/` is the extension's own surfaces.
@@ -51,7 +52,7 @@ const NAV: { group: string; items: SectionDef[] }[] = [
       { id: 'batch', label: 'Run audit', hint: 'Run the full pipeline as steps' },
       { id: 'resolver', label: 'Resolve SKU', hint: 'Product data, variants & Magento links' },
       { id: 'enable', label: 'Enable flow', hint: 'Disabled SKU → sale ready' },
-      { id: 'ppPreview', label: 'PP Preview', hint: 'Compare with Notion; Apply/Save writes to Magento after your confirmation' },
+      { id: 'ppPreview', label: 'PP Preview', hint: PP_WRITES_ENABLED ? 'Compare with Notion; Apply/Save writes to Magento after your confirmation' : 'Compare with Notion; preview only in this version' },
     ],
   },
   {

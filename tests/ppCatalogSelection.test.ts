@@ -401,3 +401,39 @@ test('the batch tab queues the ticked codes and hands each one to the single-PP 
       m.type === 'READ_PP_FRESH_FORM'), false);
   } finally { f.close(); }
 });
+
+test('with the PP lane switched off, Preview still works and every Apply, Save, Remove and Order control is disabled', async () => {
+  const f = fixture();
+  try {
+    await f.prepare();
+    f.click('Preview selected PP');
+    await f.resolve('FETCH_PP_PREVIEW_CATALOG', { ...desired(), definition: { ...desired().definition!,
+      body: ['Face / local | Opções | Nota', 'Face 1 | Laser Metal; Tampografia; Serigrafia | note'] } });
+    const request = f.pending.find(p => p.message.type === 'READ_PP_FRESH_FORM')!.message;
+    const base = fresh(request.requestId);
+    const item = (position: number, record: string, option: string, sort: string) => ({ position,
+      values: { record_id: record, parent: 'k1', name_option: option, sort, store_view: '0' }, translations: {} });
+    await f.resolve('READ_PP_FRESH_FORM', { ...base, status: 'ok', snapshot: { ...base.snapshot!, status: 'ok',
+      locations: { state: 'available', rows: [{ position: 0, values: { key_id: 'k1', name: 'Face 1' }, translations: {} }], skippedPositions: [], identifierGaps: 0, truncated: false },
+      items: { state: 'available', rows: [item(0, 'r1', '2', '1'), item(1, 'r2', '1', '2'), item(2, 'r3', '1', '3')], skippedPositions: [], identifierGaps: 0, truncated: false },
+      catalogue: [{ id: '1', label: 'Tampografia' }, { id: '2', label: 'Serigrafia' }, { id: '11', label: 'Laser Metal' }], warnings: [] } });
+    assert.match(f.root.textContent!, /Planned changes/);
+    assert.match(f.root.textContent!, /1 to add/);
+    assert.match(f.root.textContent!, /Apply and Save are switched off in this version \(preview only\)\./);
+    const named = (pattern: RegExp) => Array.from(f.root.querySelectorAll('button')).filter(b => pattern.test(b.textContent!));
+    const writers = named(/missing technique|Notion does not ask for|Set the row order|Rebuild row order|^Remove \d|Save PP|^Confirm:/);
+    assert.ok(named(/missing technique/).length === 1, 'the Add control is rendered');
+    assert.ok(named(/Notion does not ask for/).length === 1, 'the Remove tick helper is rendered');
+    assert.ok(writers.length >= 2);
+    for (const button of writers) assert.equal(button.disabled, true, button.textContent!);
+    const ticks = Array.from(f.root.querySelectorAll<HTMLInputElement>('.db-remove input[type="checkbox"]'));
+    assert.equal(ticks.length, 3);
+    assert.ok(ticks.every(tick => tick.disabled));
+    // A disabled control does nothing when clicked, so no write message can leave the panel.
+    for (const button of writers) act(() => button.click());
+    assert.doesNotMatch(f.root.textContent!, /Confirm: fill the form/);
+    f.noWrites();
+    // Preview itself stays usable.
+    assert.equal(named(/^Refresh$/)[0]!.disabled, false);
+  } finally { f.close(); }
+});

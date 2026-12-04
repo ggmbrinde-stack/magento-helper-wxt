@@ -1,7 +1,8 @@
 import test, { type TestContext } from 'node:test';
 import assert from 'node:assert/strict';
 import { runInNewContext } from 'node:vm';
-import { freshFormUrl, freshFormIssue, isNativePpReference, readFreshForm, cancelFreshForm, freshFormState, ppLaneFailure, ppApplyStatus, applyPpPlan } from '../src/entrypoints/background/ppFreshForm';
+import { freshFormUrl, freshFormIssue, isNativePpReference, readFreshForm, cancelFreshForm, freshFormState, ppLaneFailure, ppApplyStatus, applyPpPlan, PP_WRITES_OFF_REASON } from '../src/entrypoints/background/ppFreshForm';
+import { PP_WRITES_ENABLED } from '../src/shared/flags';
 import { applyPpPlanRows, placePpItemRows } from '../src/page/features/pp-scan/apply';
 import { removePpItemRows } from '../src/page/features/pp-scan/remove';
 import { activatePpOptionsTab } from '../src/page/features/pp-scan/page';
@@ -331,7 +332,7 @@ test('background Apply refuses an unconfirmed request, PP429, PP601 and a missin
   ];
   for (const [gate, entity, reason] of cases) {
     for (const mode of ['add', 'remove', 'order', 'rebuild'] as const) {
-      const response = await applyPpPlan('apply-1', entity, undefined, 'exact-record', undefined, applyRows, mode, gate as any);
+      const response = await applyPpPlan('apply-1', entity, undefined, 'exact-record', undefined, applyRows, mode, gate as any, true);
       assert.equal(response.status, 'invalid');
       assert.match(response.reason, reason);
       assert.equal(response.keptOpen, false);
@@ -344,7 +345,7 @@ for (const [title, code] of [['PP 429 Aventais', '429'], ['AS>PP0601_CANETAS', '
   test(`background Apply closes the helper when the Magento form title names PP${code}, before any change`, async t => {
     const f = fixture(t);
     f.nativeData.general.option_title = title;
-    const response = await settle(t, applyPpPlan('apply-2', '966', undefined, 'exact-record', undefined, applyRows, 'add', { ppCode: '430', confirm: true }));
+    const response = await settle(t, applyPpPlan('apply-2', '966', undefined, 'exact-record', undefined, applyRows, 'add', { ppCode: '430', confirm: true }, true));
     assert.equal(response.status, 'invalid');
     assert.match(response.reason, new RegExp(`the Magento form title names PP${code}`));
     assert.equal(response.keptOpen, false);
@@ -355,9 +356,65 @@ for (const [title, code] of [['PP 429 Aventais', '429'], ['AS>PP0601_CANETAS', '
 
 test('background Apply refuses a helper form it cannot read for its PP code', async t => {
   const f = fixture(t, { scenario: 'scan-throws' });
-  const response = await settle(t, applyPpPlan('apply-3', '966', undefined, 'exact-record', undefined, applyRows, 'add', { ppCode: '430', confirm: true }));
+  const response = await settle(t, applyPpPlan('apply-3', '966', undefined, 'exact-record', undefined, applyRows, 'add', { ppCode: '430', confirm: true }, true));
   assert.equal(response.status, 'unavailable');
   assert.match(response.reason, /could not be read to check its PP code/);
   assert.deepEqual(f.removed, [77]);
   assert.equal(f.injected.some(options => changers.has(options.func)), false);
+});
+
+// The PP Apply/Save lane is switched off for this release. With the switch off the handler answers
+// at once: no storage, tab or script call of any kind.
+const lockedChrome = (allowed: Record<string, unknown> = {}): { touched: string[]; restore: () => void } => {
+  const globals = globalThis as any, previous = globals.chrome, touched: string[] = [];
+  const trap = (path: string): any => new Proxy(() => undefined, {
+    get: (_target, key) => {
+      const next = path ? `${path}.${String(key)}` : String(key);
+      if (next in allowed) return allowed[next];
+      touched.push(next);
+      return trap(next);
+    },
+    apply: () => { touched.push(path + '()'); throw new Error('chrome call while PP writes are off: ' + path); },
+  });
+  globals.chrome = trap('');
+  return { touched, restore: () => { globals.chrome = previous; } };
+};
+
+test('this release ships with the PP Apply/Save lane switched off', () => {
+  // Turning the lane on is a release decision: update this test together with the flag.
+  assert.equal(PP_WRITES_ENABLED, false);
+});
+
+test('background Apply refuses at once while the lane is off, before confirm and PP checks, with zero chrome calls', async () => {
+  const locked = lockedChrome();
+  try {
+    for (const gate of [{ ppCode: '430', confirm: true }, { ppCode: '429', confirm: true }, {}]) {
+      for (const response of [
+        await applyPpPlan('apply-off', '966', undefined, 'exact-record', undefined, applyRows, 'add', gate),
+        await applyPpPlan('apply-off', '966', undefined, 'exact-record', undefined, applyRows, 'remove', gate, false),
+      ]) {
+        assert.equal(response.status, 'invalid');
+        assert.equal(response.reason, PP_WRITES_OFF_REASON);
+        assert.equal(response.keptOpen, false);
+        assert.deepEqual(response.results, []);
+      }
+    }
+    assert.deepEqual(locked.touched, []);
+  } finally { locked.restore(); }
+});
+
+test('the APPLY_PP_PLAN and SAVE_PP_FORM messages are refused while the lane is off, with no tab or script call', async () => {
+  const locked = lockedChrome({ 'runtime': { getURL: () => 'chrome-extension://fixture/dashboard.html' } });
+  try {
+    const send = (message: any): Promise<any> => new Promise(resolve => handleUiMessage(message,
+      { senderUrl: 'chrome-extension://fixture/dashboard.html', senderFrameId: 0, senderTabId: 3, sendResponse: resolve } as any));
+    const applied = await send({ type: 'APPLY_PP_PLAN', requestId: 'apply-msg', entityId: '966', referenceSource: 'exact-record',
+      rows: applyRows, mode: 'add', ppCode: '430', confirm: true });
+    assert.equal(applied.reason, PP_WRITES_OFF_REASON);
+    const saved = await send({ type: 'SAVE_PP_FORM', requestId: 'save-msg', entityId: '966', tabId: 77, rows: applyRows,
+      arrangement: 'append', ppCode: '430', confirm: true });
+    assert.equal(saved.source, 'pp-save');
+    assert.equal(saved.reason, PP_WRITES_OFF_REASON);
+    assert.deepEqual(locked.touched, []);
+  } finally { locked.restore(); }
 });

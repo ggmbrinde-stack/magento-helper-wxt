@@ -1,6 +1,7 @@
 import { h, Fragment } from 'preact';
 import { useEffect, useRef, useState } from 'preact/hooks';
 import type { PpFreshFormResponse, PpFreshFormState, PpReferenceSource, PpConnectionResponse, PpSourceSelection, ApplyPpPlanResponse, SavePpFormResponse } from '../../../core/messages';
+import { PP_WRITES_ENABLED } from '../../../shared/flags';
 import { PP_CATALOG_DATABASE, PpCatalogResponseSchema, type PpCatalogResponse, type PpCatalogIndexRow } from '../../../shared/ppCatalog';
 import { isPpDraftScanResponse } from '../../../entrypoints/background/ppPreview';
 import type { PpOrderDiagnostics } from '../../../page/features/pp-scan/apply';
@@ -8,6 +9,10 @@ import { attributeSetConsistency, catalogProblems, loadPpIndex, ppApplyPlannedOr
 import { PpBatchWork, type PpBatchResult, type PpBatchStatus } from './PpBatchWork';
 import { PpReconcile } from './PpReconcile';
 import { ppPlanFaces } from './ppReconcileModel';
+
+// Apply, Save, Remove and Order are switched off in this build; Preview keeps working.
+const writesOff = !PP_WRITES_ENABLED;
+export const PP_WRITES_OFF_NOTE = 'Apply and Save are switched off in this version (preview only).';
 
 const show = (value: unknown): string => value === undefined || value === null ? 'Unknown / not supplied' : JSON.stringify(value, null, 2);
 const time = (value: string | number | undefined | null): string => value == null ? 'Unknown' : new Date(value).toLocaleString();
@@ -249,7 +254,7 @@ export function PpPreview() {
     setBatchResults(previous => ({ ...previous, [pageId]: { status, note, at: Date.now() } }));
   };
   const applyPlan = async (kind: 'add' | 'remove' | 'order' | 'rebuild' = 'add'): Promise<void> => {
-    if (!plan || busy || applyState.phase === 'applying' || helper.status !== 'idle' || referenceSource === 'current-draft') return;
+    if (writesOff || !plan || busy || applyState.phase === 'applying' || helper.status !== 'idle' || referenceSource === 'current-draft') return;
     // The queue entry belongs to the record this run works on, not to whatever is selected later.
     const batchId = chosen?.pageId;
     // Order and rebuild modes name every row the plan can identify, in Notion order, so the lane
@@ -340,6 +345,7 @@ export function PpPreview() {
     } catch { if (mounted.current) setApplyState({ phase: 'done', error: 'The apply request failed. Check the Magento form before saving anything.' }); }
   };
   const savePlan = async (): Promise<void> => {
+    if (writesOff) return;
     const helperTab = applyState.response?.tabId;
     if (!helperTab || !plan || busy || saveState.phase === 'saving') return;
     const batchId = chosen?.pageId;
@@ -472,9 +478,9 @@ export function PpPreview() {
     <PpReconcile rows={index.rows} coverage={index.coverage} checked={checked} />
     <section class="db-card">
       <h2><span class="db-step">1</span>Choose a Notion PP</h2>
-      <p class="db-note">Load the Notion V2 catalogue, then tick one record. Preview one PP at a time. Previewing changes no Magento data; Apply and Save write to Magento after your confirmation.</p>
+      <p class="db-note">Load the Notion V2 catalogue, then tick one record. Preview one PP at a time. Previewing changes no Magento data. {writesOff ? PP_WRITES_OFF_NOTE : 'Apply and Save write to Magento after your confirmation.'}</p>
       <details class="db-disclosure"><summary>How this works and its limits</summary>
-        <p class="db-note">Choose Notion V2 records. Preview one selected PP at a time. Keep one Options Grid open with the exact target entity in its loaded results, or explicitly choose an exact-record edit tab as the address source. To read unsaved edits, explicitly choose CURRENT DRAFT and select the exact edit tab. Previewing changes no Magento data. Apply changes a helper form and Save writes the Magento record, each only after your confirmation. PP429 and PP601 are always refused.</p>
+        <p class="db-note">Choose Notion V2 records. Preview one selected PP at a time. Keep one Options Grid open with the exact target entity in its loaded results, or explicitly choose an exact-record edit tab as the address source. To read unsaved edits, explicitly choose CURRENT DRAFT and select the exact edit tab. Previewing changes no Magento data. {writesOff ? PP_WRITES_OFF_NOTE : 'Apply changes a helper form and Save writes the Magento record, each only after your confirmation. PP429 and PP601 are always refused.'}</p>
       </details>
       <div class="db-actions">
         <button type="button" class="db-btn" disabled={loading} onClick={() => void load()}>Load PP catalogue</button>
@@ -564,17 +570,18 @@ export function PpPreview() {
         <span class={'db-pill' + (plan.review ? ' db-pill--warn' : '')}>{plan.review} need review</span>
       </div>
       <p class="db-note">This candidate adds, reorders or removes rows on one existing Magento record. It never duplicates. The requested duplicate-and-reduce workflow stays blocked; see Reconcile sources.</p>
+      {writesOff ? <p class="db-note" role="note">{PP_WRITES_OFF_NOTE}</p> : null}
       {order && order.faces.length ? <div class="db-order">
         <div class="db-pills">
           <span class={'db-pill' + (order.ordered ? ' db-pill--ok' : ' db-pill--bad')}>{order.ordered ? 'Form order follows the Notion list' : order.outOfPlace.length + ' row(s) not in Notion order'}</span>
         </div>
         {!order.ordered && form?.source === 'fresh-magento-form-load' ? <div class="db-actions">
-          <button type="button" class="db-btn" disabled={busy || !!applied || helper.status !== 'idle' || referenceSource === 'current-draft'}
+          <button type="button" class="db-btn" disabled={writesOff || busy || !!applied || helper.status !== 'idle' || referenceSource === 'current-draft'}
             onClick={() => setApplyState({ phase: 'confirming', kind: 'order' })}>Set the row order from Notion</button>
           <span class="db-meta"> Moves the rows in Magento's own record list, the array Save posts. Unsaved; nothing is saved by this.</span>
         </div> : null}
         {!order.ordered && form?.source === 'fresh-magento-form-load' ? <div class="db-actions">
-          <button type="button" class="db-btn" disabled={busy || !!applied || helper.status !== 'idle' || referenceSource === 'current-draft'}
+          <button type="button" class="db-btn" disabled={writesOff || busy || !!applied || helper.status !== 'idle' || referenceSource === 'current-draft'}
             onClick={() => setApplyState({ phase: 'confirming', kind: 'rebuild' })}>Rebuild row order</button>
           <span class="db-meta"> Removes out-of-order rows and re-adds them in Notion order, giving them newer record IDs. Unsaved; nothing is saved by this.</span>
         </div> : null}
@@ -594,7 +601,7 @@ export function PpPreview() {
         <h3>Remove existing rows <span class="db-badge">Manual</span></h3>
         <p class="db-note">Tick the exact rows to remove. One tick is one row, so a technique that appears twice on a face is removed one copy at a time. Nothing is inferred from Notion: a technique missing from Notion never removes a Magento row. Removing changes a helper form and is saved only by the Save section.</p>
         {plan && plan.review > 0 ? <p class="db-note">{plan.review} Notion row(s) are unresolved, so no ticks are offered automatically. Resolve them first: a row without an exact catalogue id cannot justify a deletion.</p> : extraKeys.length ? <div class="db-actions">
-          <button type="button" class="db-btn" disabled={busy || !!applied || helper.status !== 'idle' || referenceSource === 'current-draft'}
+          <button type="button" class="db-btn" disabled={writesOff || busy || !!applied || helper.status !== 'idle' || referenceSource === 'current-draft'}
             onClick={() => setRemoveIds(previous => Array.from(new Set([...previous, ...extraKeys])))}>
             Tick the {extraKeys.length} row{extraKeys.length === 1 ? '' : 's'} Notion does not ask for</button>
           {removeIds.length ? <button type="button" class="db-btn" onClick={() => setRemoveIds([])}>Clear ticks</button> : null}
@@ -605,7 +612,7 @@ export function PpPreview() {
             const key = removeKey(option);
             const checked = removeIds.indexOf(key) !== -1;
             return <tr key={key}>
-              <td><input type="checkbox" checked={checked}
+              <td><input type="checkbox" checked={checked} disabled={writesOff}
                 onChange={() => setRemoveIds(previous => checked ? previous.filter(entry => entry !== key) : [...previous, key])} /></td>
               <td>{option.face}</td><td>{ppCell(option.catalogueId)}</td><td>{option.label || '(not read)'}</td>
               <td>{ppCell(option.sort)}</td><td>{option.store ? ppLanguage(option.store) : '(blank)'}</td>
@@ -613,7 +620,7 @@ export function PpPreview() {
           })}
         </tbody></table></div>
         {removeRows.length ? <div class="db-actions">
-          <button type="button" class="db-btn" disabled={busy || !!applied || helper.status !== 'idle' || referenceSource === 'current-draft'}
+          <button type="button" class="db-btn" disabled={writesOff || busy || !!applied || helper.status !== 'idle' || referenceSource === 'current-draft'}
             onClick={() => setApplyState({ phase: 'confirming', kind: 'remove' })}>
             Remove {removeRows.length} row{removeRows.length === 1 ? '' : 's'} in a Magento form</button>
         </div> : null}
@@ -621,7 +628,7 @@ export function PpPreview() {
       <div class="db-note">
         {applyState.phase === 'idle' && plan.add > 0 && form?.source === 'fresh-magento-form-load' &&
           !(applyState.response && ['applied', 'partial'].includes(applyState.response.status)) ? <div class="db-actions">
-          <button type="button" class="db-btn db-btn--primary" disabled={referenceSource === 'current-draft' || helper.status !== 'idle'} onClick={() => setApplyState({ phase: 'confirming' })}>
+          <button type="button" class="db-btn db-btn--primary" disabled={writesOff || referenceSource === 'current-draft' || helper.status !== 'idle'} onClick={() => setApplyState({ phase: 'confirming' })}>
             Add {plan.add} missing technique{plan.add === 1 ? '' : 's'} to a Magento form</button>
           {referenceSource === 'current-draft' ? <span> An open user draft is never changed. Read a fresh helper form first.</span> : null}
         </div> : null}
@@ -635,7 +642,7 @@ export function PpPreview() {
                 : `Open Magento entity ${entityId} in a helper tab and add these rows?`}</strong> This only changes the unsaved form. Saving is a separate confirmation.</p>
           <ul class="db-pp-list">{confirmRows.map((row, index) =>
             <li key={row.magentoFace + index}>{row.magentoFace} · {row.technique} · catalogue id {row.catalogueId}</li>)}</ul>
-          <div class="db-actions"><button type="button" class="db-btn db-btn--primary"
+          <div class="db-actions"><button type="button" class="db-btn db-btn--primary" disabled={writesOff}
             onClick={() => void applyPlan(applyState.kind === 'remove' ? 'remove' : applyState.kind === 'order' ? 'order' : applyState.kind === 'rebuild' ? 'rebuild' : 'add')}>
             Confirm: {applyState.kind === 'remove' ? 'remove the rows' : applyState.kind === 'order' ? 'set the order' : applyState.kind === 'rebuild' ? 'rebuild row order' : 'fill the form'}</button>
             <button type="button" class="db-btn" onClick={() => setApplyState({ phase: 'idle' })}>Cancel</button></div>
@@ -655,7 +662,7 @@ export function PpPreview() {
           <p class="db-warn db-guard" role="alert"><strong>Not the duplicate workflow.</strong> This Save writes the changes to the original Magento PP {entityId}. It does not create a copy, and the original is not preserved. The duplicate-and-reduce workflow stays blocked in Reconcile sources; nothing on this page can run it.</p>
           {saveState.phase === 'idle' ? <>
             <p class="db-note">The rows are in helper tab {applied.tabId}, still unsaved. Saving brings that tab to the front, presses Magento's own Save, reads the record again to check them, then hands this dashboard back. Notion is untouched.</p>
-            <div class="db-actions"><button type="button" class="db-btn db-btn--primary" disabled={!plan || !applied ||
+            <div class="db-actions"><button type="button" class="db-btn db-btn--primary" disabled={writesOff || !plan || !applied ||
               !applied.results.some(result => result.outcome === 'added' || result.outcome === 'removed' || result.outcome === 'ordered') || !entityId}
               onClick={() => setSaveState({ phase: 'confirming' })}>Save PP {entityId} in Magento</button></div>
           </> : null}
@@ -666,7 +673,7 @@ export function PpPreview() {
             {removed.length ? <ul class="db-pp-list">{removed.map((row, index) =>
               <li key={'removed-' + index}>Remove: {row.magentoFace} · {row.technique} · catalogue id {row.catalogueId}</li>)}</ul> : null}
             {order && !order.ordered ? <p role="alert">This form is not in Notion order yet ({order.outOfPlace.join(', ')}). Saving keeps the current order; only rows this plan adds are placed after their face.</p> : null}
-            <div class="db-actions"><button type="button" class="db-btn db-btn--primary" onClick={() => void savePlan()}>Confirm: press Magento Save</button>
+            <div class="db-actions"><button type="button" class="db-btn db-btn--primary" disabled={writesOff} onClick={() => void savePlan()}>Confirm: press Magento Save</button>
               <button type="button" class="db-btn" onClick={() => setSaveState({ phase: 'idle' })}>Cancel</button></div>
           </div> : null}
           {saveState.phase === 'saving' ? <p role="status">Pressing Magento's Save and reading the record back. Nothing else is touched.</p> : null}

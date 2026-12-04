@@ -7,6 +7,12 @@
 // honor this flag, so the pause cannot be bypassed by a stray message.
 export const WRITES_ENABLED = false;
 
+// PP Apply/Save lane (2026-12-04): off until PP429/PP601 entity ids and a live test are done.
+// When false, the background refuses APPLY_PP_PLAN and SAVE_PP_FORM before any other check or tab
+// call, and PP Preview disables its Apply, Save, Remove and Order controls (preview only). The
+// PP429/PP601 guards stay in place for when this is turned back on.
+export const PP_WRITES_ENABLED = false;
+
 // Notion writes (board direction, 2026-10-19): Listing Errors rows may be
 // created only, never updated/deleted/appended. The background handler is the
 // only writer, and every push also requires an explicit `confirm: true` from

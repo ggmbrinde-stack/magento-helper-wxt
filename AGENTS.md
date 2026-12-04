@@ -69,6 +69,9 @@ Current version: **0.2.1** (`package.json`, which also drives the manifest and t
   (`background/ppFreshForm.ts`, `page/features/pp-scan/{apply,remove,save}.ts`) fills custom
   options, clicks Save and confirms deletes, only after the user's explicit confirmation, and
   refuses PP429 and PP601. Do not widen it or reuse it elsewhere without a new approval.
+  It is switched off (`PP_WRITES_ENABLED = false` in `src/shared/flags.ts`, preview only) from
+  release 0.2.2 until the real
+  PP429/PP601 Magento entity ids are added and a live test on a throwaway product passes.
 - **Category tree:** keep the real `Default Category` root checked and enabled.
 - **Diagnostics** (`scripts/diag-*`, `probe-*`, `check-*live*`) must not save or change Magento data.
 - **Notion writes:** Notion calls run only in background code. Listing Errors is create-only, deduped
