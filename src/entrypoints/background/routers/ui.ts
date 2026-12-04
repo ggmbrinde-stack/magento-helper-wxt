@@ -55,9 +55,10 @@ export const handleUiMessage: LaneRouter = (message, ctx) => {
     } else if (message.type === 'GET_PP_FRESH_FORM_STATE') ctx.sendResponse(freshFormState(ctx.senderTabId));
     else if (message.type === 'APPLY_PP_PLAN') void applyPpPlan(message.requestId, message.entityId, ctx.senderTabId,
       message.referenceSource, message.selection, message.rows,
-      message.mode === 'remove' ? 'remove' : message.mode === 'order' ? 'order' : message.mode === 'rebuild' ? 'rebuild' : 'add').then(ctx.sendResponse);
+      message.mode === 'remove' ? 'remove' : message.mode === 'order' ? 'order' : message.mode === 'rebuild' ? 'rebuild' : 'add',
+      { ppCode: message.ppCode, confirm: message.confirm }).then(ctx.sendResponse);
     else if (message.type === 'SAVE_PP_FORM') void savePpForm(message.requestId, message.entityId, message.tabId,
-      message.rows, ctx.senderTabId, message.arrangement).then(ctx.sendResponse);
+      message.rows, ctx.senderTabId, message.arrangement, { ppCode: message.ppCode, confirm: message.confirm }).then(ctx.sendResponse);
     else void (message.type === 'READ_PP_FRESH_FORM'
       ? readFreshForm(message.requestId, message.entityId, ctx.senderTabId, message.referenceSource, message.selection)
       : cancelFreshForm(message.requestId, ctx.senderTabId)).then(ctx.sendResponse);

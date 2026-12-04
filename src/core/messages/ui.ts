@@ -278,6 +278,10 @@ export interface ApplyPpPlanRequest {
   /** Add missing rows, remove the exact rows chosen, set the existing rows to the plan order, or rebuild (remove then re-add) the out-of-order rows. */
   mode?: 'add' | 'remove' | 'order' | 'rebuild';
   rows: PpApplyPlanRow[];
+  /** Business code of the paired Notion record. PP429 and PP601 are refused. */
+  ppCode: string;
+  /** Set only by the operator's own Confirm press; the background refuses anything else. */
+  confirm: boolean;
 }
 export interface ApplyPpPlanResponse {
   source: 'fresh-magento-form';
@@ -305,6 +309,10 @@ export interface SavePpFormRequest {
   rows: PpApplyPlanRow[];
   /** How the rows are arranged before the press: 'append' after their face, 'plan' in plan order. */
   arrangement?: 'append' | 'plan';
+  /** Business code of the paired Notion record. PP429 and PP601 are refused. */
+  ppCode: string;
+  /** Set only by the operator's own Confirm press; the background refuses anything else. */
+  confirm: boolean;
 }
 export interface SavePpFormResponse {
   source: 'pp-save';

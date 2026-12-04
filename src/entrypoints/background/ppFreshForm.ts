@@ -6,6 +6,7 @@ import { readPpReadiness } from '../../page/features/pp-scan/readiness';
 import { readLoadedPpGrid, type PpLoadedGridRead } from '../../page/features/pp-scan/grid';
 import { isPpDraftScanResponse, ppTabSelectionToken } from './ppPreview';
 import { pressPpSave, readPpItemPairs, readPpSaveOutcome, ppItemPair, ppSortCapture, type PpSaveOutcome, type PpSavePress } from '../../page/features/pp-scan/save';
+import { ppBusinessCode, protectedPpInSnapshot, protectedPpRefusal, protectedPpRequest } from '../../page/features/pp-scan/protected';
 
 const HOSTS = new Set(['bestofgifts.pt', 'bestofgifts.eu', 'bestofgifts.es', 'bestofgifts.fr', 'bestofgifts-pt-qa.toogas.net']);
 const BASE_RULE = 'Use https on bestofgifts.pt, bestofgifts.eu, bestofgifts.es, bestofgifts.fr or bestofgifts-pt-qa.toogas.net, with one admin path segment such as /admin_xxx, and no port, query, key or extra path.';
@@ -19,6 +20,8 @@ interface ReadJob {
   tabId?: number; close?: Promise<boolean>; done: Promise<PpFreshFormResponse>;
   plan?: PpApplyPlanRow[];
   mode?: 'add' | 'remove' | 'order' | 'rebuild';
+  /** Paired Notion business code, handed to the page functions so they repeat the PP429/PP601 refusal. */
+  ppCode?: string;
   removed?: boolean; onRemoved?: (tabId: number) => void;
   closeInFlight?: boolean;
   cancelWait?: () => void;
@@ -578,6 +581,17 @@ async function runApply(job: ReadJob): Promise<ApplyPpPlanResponse> {
     // the table order on every row, so seven additions can legitimately pass 90 seconds. Order
     // and remove touch one row per planned row and keep the shorter budget.
     const budget = mode === 'add' || mode === 'rebuild' ? 200_000 : 90_000;
+    // PP429 and PP601 are refused on the form's own title as well as on the paired Notion code,
+    // before the Options tab opens or any row is touched. A form that cannot be read is refused.
+    const identity = await readHelperForm(job);
+    const protectedHit = protectedPpInSnapshot(identity);
+    if (!identity || protectedHit) {
+      await closeHelperTab(job);
+      readiness.elapsedMs = Date.now() - started;
+      return { ...fail(protectedHit ? 'invalid' : 'unavailable', protectedHit
+        ? protectedPpRefusal(protectedHit, 'the Magento form title')
+        : 'The helper form could not be read to check its PP code. Nothing was changed.'), readiness };
+    }
     // Magento only renders the Items once the Options tab opens, in either mode.
     try {
       await chrome.scripting.executeScript({
@@ -597,7 +611,7 @@ async function runApply(job: ReadJob): Promise<ApplyPpPlanResponse> {
       let removeReport: unknown;
       try {
         const [removeInjection] = await bounded(chrome.scripting.executeScript({
-          target: { tabId: job.tabId, frameIds: [0] }, world: 'MAIN', func: removePpItemRows, args: [job.plan ?? []],
+          target: { tabId: job.tabId, frameIds: [0] }, world: 'MAIN', func: removePpItemRows, args: [job.plan ?? [], job.ppCode ?? ''],
         }) as Promise<chrome.scripting.InjectionResult<unknown>[]>, budget, job);
         if (job.cancelled) return keep({ ...fail('cancelled', 'Apply cancelled. Nothing was saved.'), results: [] });
         removeReport = removeInjection?.result;
@@ -617,7 +631,7 @@ async function runApply(job: ReadJob): Promise<ApplyPpPlanResponse> {
       // Now re-add the same rows in plan order.
       try {
         const [addInjection] = await bounded(chrome.scripting.executeScript({
-          target: { tabId: job.tabId, frameIds: [0] }, world: 'MAIN', func: applyPpPlanRows, args: [job.plan ?? []],
+          target: { tabId: job.tabId, frameIds: [0] }, world: 'MAIN', func: applyPpPlanRows, args: [job.plan ?? [], job.ppCode ?? ''],
         }) as Promise<chrome.scripting.InjectionResult<unknown>[]>, budget, job);
         if (job.cancelled) return keep({ ...fail('cancelled', 'Apply cancelled. Nothing was saved.'), results: [] });
         report = addInjection?.result;
@@ -639,7 +653,7 @@ async function runApply(job: ReadJob): Promise<ApplyPpPlanResponse> {
         try {
           const [injection] = await bounded(chrome.scripting.executeScript({
             target: { tabId: job.tabId, frameIds: [0] }, world: 'MAIN', func: applyPpPlanRows,
-            args: [rows.slice(at, at + 3)],
+            args: [rows.slice(at, at + 3), job.ppCode ?? ''],
           }) as Promise<chrome.scripting.InjectionResult<unknown>[]>, 90_000, job);
           const part = injection?.result as { results?: PpApplyPlanResult[]; reason?: string;
             diagnostics?: PpOrderDiagnostics } | undefined;
@@ -664,7 +678,7 @@ async function runApply(job: ReadJob): Promise<ApplyPpPlanResponse> {
       try {
         const running = mode === 'remove'
           ? chrome.scripting.executeScript({
-            target: { tabId: job.tabId, frameIds: [0] }, world: 'MAIN', func: removePpItemRows, args: [job.plan ?? []],
+            target: { tabId: job.tabId, frameIds: [0] }, world: 'MAIN', func: removePpItemRows, args: [job.plan ?? [], job.ppCode ?? ''],
           })
           : mode === 'order'
             ? chrome.scripting.executeScript({
@@ -672,7 +686,7 @@ async function runApply(job: ReadJob): Promise<ApplyPpPlanResponse> {
               args: [job.plan ?? [], true, null, 'plan'],
             })
             : chrome.scripting.executeScript({
-              target: { tabId: job.tabId, frameIds: [0] }, world: 'MAIN', func: applyPpPlanRows, args: [job.plan ?? []],
+              target: { tabId: job.tabId, frameIds: [0] }, world: 'MAIN', func: applyPpPlanRows, args: [job.plan ?? [], job.ppCode ?? ''],
             });
         const [injection] = await bounded(running as Promise<chrome.scripting.InjectionResult<unknown>[]>, budget, job);
         if (job.cancelled) return keep({ ...fail('cancelled', 'Apply cancelled. Nothing was saved.'), results: [] });
@@ -747,7 +761,8 @@ async function runApply(job: ReadJob): Promise<ApplyPpPlanResponse> {
 }
 
 export async function applyPpPlan(id: unknown, entityId: unknown, owner: number | undefined, referenceSource: unknown,
-  selection: PpSourceSelection | undefined, rows: unknown, mode: 'add' | 'remove' | 'order' | 'rebuild' = 'add'): Promise<ApplyPpPlanResponse> {
+  selection: PpSourceSelection | undefined, rows: unknown, mode: 'add' | 'remove' | 'order' | 'rebuild' = 'add',
+  gate: { ppCode?: unknown; confirm?: unknown } = {}): Promise<ApplyPpPlanResponse> {
   // A mode the request did not name exactly is an add: removal rows would otherwise be
   // filled as if they were additions.
   const kind: 'add' | 'remove' | 'order' | 'rebuild' = mode === 'remove' ? 'remove' : mode === 'order' ? 'order' : mode === 'rebuild' ? 'rebuild' : 'add';
@@ -759,6 +774,11 @@ export async function applyPpPlan(id: unknown, entityId: unknown, owner: number 
     (selection !== undefined && !validSelection(selection)) || !validPlanRows(rows)) {
     return refused('invalid', 'Invalid apply request. Choose the exact entity, tab and resolved plan rows.');
   }
+  // Like the Notion push gate: only the operator's own Confirm press sets this, and it is checked
+  // again here. Then PP429 and PP601 are refused before any helper tab opens.
+  if (gate.confirm !== true) return refused('invalid', 'Apply needs your confirmation in PP Preview. Nothing was changed in Magento.');
+  const blocked = protectedPpRequest(gate.ppCode, entityId);
+  if (blocked) return refused('invalid', blocked);
   const stale = await blockingLeftover();
   if (stale) return refused('busy', `Helper tab ${stale.tabId} still needs closing before another helper job.`);
   const held = await filledTab();
@@ -766,7 +786,8 @@ export async function applyPpPlan(id: unknown, entityId: unknown, owner: number 
     return refused('busy', `Helper tab ${held} still holds an unsaved form. Save or close it before another apply.`);
   }
   if (active) return refused('busy', 'Another helper job is still running. Stop it or wait before retrying.');
-  const job: ReadJob = { id, entityId, owner, cancelled: false, referenceSource, selection, done: undefined!, plan: rows, mode: kind };
+  const job: ReadJob = { id, entityId, owner, cancelled: false, referenceSource, selection, done: undefined!, plan: rows, mode: kind,
+    ppCode: ppBusinessCode(gate.ppCode) ?? '' };
   const applied = runApply(job);
   job.done = applied as unknown as Promise<PpFreshFormResponse>;
   active = job;
@@ -778,10 +799,10 @@ export async function applyPpPlan(id: unknown, entityId: unknown, owner: number 
 const GRID_ROUTE = /\/toogas_attributesetcustomoptions\/attributesetcustomoptions\/index(?:\/|$)/i;
 
 /** The native Save control was clicked; a navigation can cut the injected call short. */
-async function pressNativeSave(tabId: number, fromUrl: string): Promise<PpSavePress> {
+async function pressNativeSave(tabId: number, fromUrl: string, ppCode: string): Promise<PpSavePress> {
   try {
     const [injection] = await chrome.scripting.executeScript({
-      target: { tabId, frameIds: [0] }, world: 'MAIN', func: pressPpSave,
+      target: { tabId, frameIds: [0] }, world: 'MAIN', func: pressPpSave, args: [ppCode],
     });
     const result = injection?.result as PpSavePress | undefined;
     if (result && typeof result.clicked === 'boolean') return result;
@@ -883,7 +904,7 @@ async function readBackInNewTab(url: string, entityId: string): Promise<{ snapsh
 
 /** Press Magento's own Save in the filled helper tab, then read the record again. */
 export async function savePpForm(requestId: unknown, entityId: unknown, tabId: unknown, rows: unknown,
-  owner?: number, arrangement?: unknown): Promise<SavePpFormResponse> {
+  owner?: number, arrangement?: unknown, gate: { ppCode?: unknown; confirm?: unknown } = {}): Promise<SavePpFormResponse> {
   const base: SavePpFormResponse = { source: 'pp-save', requestId: typeof requestId === 'string' ? requestId : '',
     entityId: typeof entityId === 'string' ? entityId : '', status: 'invalid', reason: '', keptOpen: false };
   const refused = (status: SavePpFormResponse['status'], reason: string): SavePpFormResponse => ({ ...base, status, reason });
@@ -896,6 +917,12 @@ export async function savePpForm(requestId: unknown, entityId: unknown, tabId: u
     !Array.isArray(rows) || rows.length > 25 || (rows.length > 0 && !validPlanRows(rows))) {
     return refused('invalid', 'Invalid save request. Preview and apply the plan first.');
   }
+  // Like the Notion push gate: only the operator's own Confirm press sets this, and it is checked
+  // again here. Then PP429 and PP601 are refused before Save is pressed.
+  if (gate.confirm !== true) return refused('invalid', 'Save needs your confirmation in PP Preview. Nothing was pressed.');
+  const blocked = protectedPpRequest(gate.ppCode, entityId);
+  if (blocked) return refused('invalid', blocked);
+  const ppCode = ppBusinessCode(gate.ppCode) ?? '';
   const filled = await filledTab();
   if (filled === undefined) return refused('invalid',
     'No filled helper form is recorded in this browser session, so there is nothing to save. Preview, apply the plan, then save.');
@@ -961,6 +988,22 @@ export async function savePpForm(requestId: unknown, entityId: unknown, tabId: u
           keptOpen: true, tabId: helper };
       }
     }
+    // PP429 and PP601 are refused on the form's own title before any row is placed again, so a
+    // refused form is never rearranged. A form that cannot be read for this check is refused too.
+    let titleDraft: ScanPpDraftResponse | undefined;
+    try {
+      const [injection] = await chrome.scripting.executeScript({
+        target: { tabId: helper, frameIds: [0] }, world: 'MAIN', func: scanCurrentPpDraft,
+      });
+      const value: unknown = injection?.result;
+      if (injection?.frameId === 0 && isPpDraftScanResponse(value) && value.entityId === entityId &&
+        String(value.providerEntityId) === entityId && ['ok', 'partial'].includes(value.status)) titleDraft = value;
+    } catch { titleDraft = undefined; }
+    const titleHit = protectedPpInSnapshot(titleDraft);
+    if (!titleDraft || titleHit) {
+      return { ...refused('blocked', titleHit ? protectedPpRefusal(titleHit, 'the Magento form title')
+        : 'The helper form could not be read to check its PP code. Nothing was pressed.'), keptOpen: true, tabId: helper };
+    }
     // A re-render between apply and save can restore the old order, so the rows are placed
     // again here and the posted indices follow the visible order. A wrong order is never saved.
     let placement: Record<string, unknown> | null = null;
@@ -996,11 +1039,15 @@ export async function savePpForm(requestId: unknown, entityId: unknown, tabId: u
         String(value.providerEntityId) === entityId) sortDraft = value;
     } catch { /* the diagnostic is unavailable; the Save decision stays unchanged */ }
     sortBefore = ppSortCapture(sortDraft, sortDraft?.scannedAt ?? Date.now());
+    // The title is checked once more right before the press. A scan that failed here leaves
+    // this last check to the page, which repeats it before its click.
+    const protectedHit = protectedPpInSnapshot(sortDraft);
+    if (protectedHit) return { ...refused('blocked', protectedPpRefusal(protectedHit, 'the Magento form title')), keptOpen: true, tabId: helper };
     // Nothing was pressed yet, so a short retry is still a single press: the page may be binding.
-    let pressed = await pressNativeSave(helper, before.url);
+    let pressed = await pressNativeSave(helper, before.url, ppCode);
     for (let attempt = 1; !pressed.clicked && attempt <= 2; attempt += 1) {
       await waitMs(400);
-      pressed = await pressNativeSave(helper, before.url);
+      pressed = await pressNativeSave(helper, before.url, ppCode);
     }
     if (!pressed.clicked) return withSort({ ...refused('blocked', pressed.reason), keptOpen: true, tabId: helper });
     const deadline = Date.now() + MAX_WAIT;

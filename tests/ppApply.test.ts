@@ -5,6 +5,9 @@ import { JSDOM } from 'jsdom';
 import { applyPpPlanRows, placePpItemRows, ppSaveSortBlock, ppSaveVerification, ppSavedSortMismatch } from '../src/page/features/pp-scan/apply';
 import { ppOrderApplyResults } from '../src/entrypoints/background/ppFreshForm';
 import { removePpItemRows } from '../src/page/features/pp-scan/remove';
+import { ppBusinessCode, protectedPpCodeIn, protectedPpInSnapshot, protectedPpRequest, protectedPpPageDecision, PROTECTED_PP_CODE_LIST, PROTECTED_PP_ENTITY_IDS } from '../src/page/features/pp-scan/protected';
+import { pressPpSave } from '../src/page/features/pp-scan/save';
+import { readFileSync } from 'node:fs';
 
 const row = (index: number, parent: string, option: string, name: string, sort = ''): string =>
   `<tr><td><select name="groups[0][options][sub_options_items][${index}][parent]">` +
@@ -1046,3 +1049,143 @@ test('the saved readback names a restored duplicate Sort', async () => {
     { parent: 'k1', id: '1', sort: '1' },
   ]), facePlan) ?? '', /11.*was not in the read-back/);
 });
+
+// PP429 is UNCERTAIN (possibly partially applied) and PP601 is protected: neither may be written.
+test('protected PP codes are recognised in every paired-code spelling, and nothing else is', () => {
+  for (const code of ['429', 'PP429', 'pp 429', 'PP 0429', 'PP-429', ' 429 ', 429]) assert.equal(ppBusinessCode(code), '429');
+  for (const code of ['601', 'PP601', 'PP0601', 'PP_601']) assert.equal(ppBusinessCode(code), '601');
+  for (const bad of ['', 'PP', 'PP429x', '429/601', 'abc', null, undefined, {}]) assert.equal(ppBusinessCode(bad), null);
+  for (const text of ['PP 429 Aventais', 'AS>PP0429_AVENTAIS', 'x_PP601', 'pp-601', 'Perfil PP#429']) assert.ok(protectedPpCodeIn(text), text);
+  for (const text of ['PP4290', 'PP1429', 'PP 430', 'PP6010', 'APP429', 'Aventais 429', 'PP 0042', '']) assert.equal(protectedPpCodeIn(text), null, text);
+  assert.equal(protectedPpCodeIn({ 1: { option_title: 'PP 601 PT' } }), '601');
+});
+
+test('an Apply or Save request is refused for PP429, PP601, a protected entity id or a missing code', () => {
+  assert.match(protectedPpRequest('PP429', '966') ?? '', /PP429.*UNCERTAIN.*never be replayed.*Nothing was changed/);
+  assert.match(protectedPpRequest('0601', '966') ?? '', /PP601 is protected.*Nothing was changed/);
+  assert.match(protectedPpRequest('430', '429') ?? '', /Magento entity 429 is a protected PP record/);
+  assert.match(protectedPpRequest('430', '601') ?? '', /Magento entity 601 is a protected PP record/);
+  assert.match(protectedPpRequest(undefined, '966') ?? '', /paired Notion PP code is missing/);
+  assert.match(protectedPpRequest('', '966') ?? '', /paired Notion PP code is missing/);
+  assert.equal(protectedPpRequest('430', '966'), null);
+  assert.equal(protectedPpRequest('PP4290', '4290'), null);
+});
+
+test('a scanned form title or title translation names a protected PP', () => {
+  const snapshot = (general: Record<string, any>, generalTranslations?: any): any => ({ general, generalTranslations });
+  assert.equal(protectedPpInSnapshot(snapshot({ option_title: 'PP 429 Aventais' })), '429');
+  assert.equal(protectedPpInSnapshot(snapshot({ option_title: 'Neutral' }, { raw: '{"1":{"option_title":"PP0601 PT"}}' })), '601');
+  assert.equal(protectedPpInSnapshot(snapshot({ option_title: 'Neutral', translations: { 2: { option_title: 'PP-429 ES' } } })), '429');
+  assert.equal(protectedPpInSnapshot(snapshot({ option_title: 'PP 430 Aventais' })), null);
+  assert.equal(protectedPpInSnapshot(undefined), null);
+});
+
+const detachApply = (fn: unknown): ((...args: any[]) => any) => new Function(`return (${String(fn)})`)();
+
+for (const [where, setup] of [
+  ['paired code', (_document: any) => '429'],
+  ['form title', (document: any) => { document.body.insertAdjacentHTML('afterbegin', '<input name="general[option_title]" value="PP 0601 Canetas">'); return '430'; }],
+  ['attribute set', (document: any) => {
+    document.body.insertAdjacentHTML('afterbegin', '<select name="general[attribute_set_id][]" multiple>' +
+      '<option value="1">AS>PP0430_OTHER</option><option value="2" selected>AS>PP0429_AVENTAIS</option></select>');
+    return '430';
+  }],
+] as const) {
+  test(`the page apply and remove refuse PP429/PP601 from the ${where} before any click`, async () => {
+    await withPage(async dom => {
+      const document = dom.window.document;
+      const code = setup(document);
+      let clicks = 0;
+      document.addEventListener('click', () => { clicks += 1; }, true);
+      const before = document.querySelectorAll('tr').length;
+      const added = await detachApply(applyPpPlanRows)(plan('11'), code);
+      assert.equal(added.results[0].outcome, 'failed');
+      assert.match(added.reason, /^Refused: .*PP(429|601)\..*Nothing was clicked\./);
+      assert.equal(added.results[0].reason, added.reason);
+      const removed = await detachApply(removePpItemRows)(plan('1'), code);
+      assert.equal(removed.results[0].outcome, 'failed');
+      assert.match(removed.reason, /^Refused: .*Nothing was clicked\./);
+      assert.equal(clicks, 0, 'no native control was clicked, not even the Options tab');
+      assert.equal(document.querySelectorAll('tr').length, before);
+    });
+  });
+}
+
+test('a non-protected attribute set and title leave the page apply unchanged', async () => {
+  await withPage(async dom => {
+    const document = dom.window.document;
+    document.body.insertAdjacentHTML('afterbegin', '<input name="general[option_title]" value="PP 430 Aventais">' +
+      '<select name="general[attribute_set_id][]" multiple><option value="2">AS>PP0429_AVENTAIS</option>' +
+      '<option value="3" selected>AS>PP0430_AVENTAIS</option></select>');
+    const report = await applyPpPlanRows(plan('11'), '430');
+    assert.equal(report.results[0]!.outcome, 'added', report.results[0]!.reason);
+  });
+});
+
+// Drift guard: protected.ts and the three self-contained <pp-guard> copies must agree.
+const GUARD_FILES = ['apply.ts', 'remove.ts', 'save.ts'].map(name => `src/page/features/pp-scan/${name}`);
+const guardBlock = (file: string): string => {
+  const source = readFileSync(file, 'utf8');
+  const start = source.indexOf('// <pp-guard>'), end = source.indexOf('// </pp-guard>');
+  assert.ok(start !== -1 && end > start, `${file} has one <pp-guard> block`);
+  assert.equal(source.indexOf('// <pp-guard>', start + 1), -1, `${file} has only one <pp-guard> block`);
+  return source.slice(start, end);
+};
+const guardList = (block: string, name: string): string[] => {
+  const match = new RegExp(`const ${name}: string\\[\\] = \\[([^\\]]*)\\];`).exec(block);
+  assert.ok(match, `the <pp-guard> block declares ${name}`);
+  return [...match![1]!.matchAll(/'(\d+)'/g)].map(entry => entry[1]!);
+};
+
+test('the three <pp-guard> copies are identical and carry the protected.ts lists', () => {
+  const blocks = GUARD_FILES.map(guardBlock);
+  assert.equal(blocks[1], blocks[0], 'remove.ts matches apply.ts');
+  assert.equal(blocks[2], blocks[0], 'save.ts matches apply.ts');
+  assert.deepEqual(guardList(blocks[0]!, 'codes'), [...PROTECTED_PP_CODE_LIST]);
+  assert.deepEqual(guardList(blocks[0]!, 'entities'), [...PROTECTED_PP_ENTITY_IDS]);
+});
+
+const driftCases: Array<{ name: string; ppCode: string; entityId: string; title?: string; attributeSets?: string[] }> = [
+  ...PROTECTED_PP_CODE_LIST.flatMap(code => [
+    { name: `code ${code}`, ppCode: code, entityId: '42' },
+    { name: `code PP 0${code}`, ppCode: `PP 0${code}`, entityId: '42' },
+    { name: `title PP-${code}`, ppCode: '430', entityId: '42', title: `PP-${code} Aventais` },
+    { name: `set AS>PP0${code}`, ppCode: '430', entityId: '42', attributeSets: [`AS>PP0${code}_X`] },
+  ]),
+  ...PROTECTED_PP_ENTITY_IDS.map(entityId => ({ name: `entity ${entityId}`, ppCode: '430', entityId })),
+  { name: 'plain PP 430', ppCode: '430', entityId: '42', title: 'PP 430', attributeSets: ['AS>PP0430_X'] },
+  { name: 'near misses', ppCode: 'PP4290', entityId: '4290', title: 'PP 1429 APP601 Aventais 429', attributeSets: ['AS>PP6010_X'] },
+  { name: 'missing code', ppCode: '', entityId: '42' },
+];
+const detachGuard = (fn: unknown): ((...args: any[]) => any) => new Function(`return (${String(fn)})`)();
+
+for (const entry of driftCases) {
+  test(`<pp-guard> copies agree with protected.ts: ${entry.name}`, async () => {
+    const expected = protectedPpPageDecision(entry);
+    const html = (entry.title !== undefined ? `<input name="general[option_title]" value="${entry.title}">` : '') +
+      (entry.attributeSets ? `<select name="general[attribute_set_id][]" multiple><option value="0">AS&gt;PP0429_NOT_SELECTED</option>` +
+        entry.attributeSets.map((label, at) => `<option value="${at + 1}" selected>${label.replace('>', '&gt;')}</option>`).join('') + '</select>' : '');
+    const dom = new JSDOM(`<!doctype html><body>${html}</body>`, { url:
+      `https://bestofgifts.pt/admin/toogas_attributesetcustomoptions/attributesetcustomoptions/edit/attributesetcustomoptions_id/${entry.entityId}/key/K/` });
+    const previous = Object.getOwnPropertyDescriptor(globalThis, 'document');
+    Object.defineProperty(globalThis, 'document', { value: dom.window.document, configurable: true });
+    try {
+      // No Save button on the page: an allowed press reports "not found", a refusal says "Refused".
+      const pressed = detachGuard(pressPpSave)(entry.ppCode);
+      assert.equal(/^Refused: /.test(pressed.reason), expected, `save: ${pressed.reason}`);
+      // Apply and remove run their whole lane when allowed; their block is identical to save's
+      // (checked above), so only their refusals are driven here.
+      if (expected) {
+        for (const fn of [applyPpPlanRows, removePpItemRows]) {
+          const report = await detachGuard(fn)(plan('11'), entry.ppCode);
+          assert.match(report.reason, /^Refused: /);
+          assert.equal(report.results[0].outcome, 'failed');
+        }
+      }
+    } finally {
+      dom.window.close();
+      if (previous) Object.defineProperty(globalThis, 'document', previous);
+      else Reflect.deleteProperty(globalThis, 'document');
+    }
+  });
+}

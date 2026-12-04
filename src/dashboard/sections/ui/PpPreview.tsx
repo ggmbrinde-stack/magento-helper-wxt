@@ -270,7 +270,10 @@ export function PpPreview() {
     if (kind === 'remove') setRemoved(rows.map(row => ({ magentoFace: row.magentoFace, technique: row.technique, catalogueId: row.catalogueId })));
     setApplyState({ phase: 'applying', kind }); setSaveState({ phase: 'idle' });
     try {
-      const response = await chrome.runtime.sendMessage({ type: 'APPLY_PP_PLAN', requestId: crypto.randomUUID(), entityId, referenceSource, selection, rows, mode: kind }) as ApplyPpPlanResponse;
+      // Only this Confirm path sets confirm: true. The background checks it again and refuses
+      // PP429 and PP601 on the paired code.
+      const response = await chrome.runtime.sendMessage({ type: 'APPLY_PP_PLAN', requestId: crypto.randomUUID(), entityId, referenceSource, selection, rows, mode: kind,
+        ppCode: pairedCode, confirm: true }) as ApplyPpPlanResponse;
       if (!mounted.current) return;
       if (!response || response.source !== 'fresh-magento-form' || !Array.isArray(response.results) ||
         !['applied', 'partial', 'failed', 'cancelled', 'invalid', 'unavailable', 'busy', 'auth'].includes(response.status) ||
@@ -352,7 +355,7 @@ export function PpPreview() {
     setSortCopy(''); setSaveState({ phase: 'saving' });
     try {
       const response = await chrome.runtime.sendMessage({ type: 'SAVE_PP_FORM', requestId: crypto.randomUUID(),
-        entityId, tabId: helperTab, rows, arrangement: appliedMode === 'order' ? 'plan' : 'append' }) as SavePpFormResponse;
+        entityId, tabId: helperTab, rows, arrangement: appliedMode === 'order' ? 'plan' : 'append', ppCode: pairedCode, confirm: true }) as SavePpFormResponse;
       if (!mounted.current) return;
       if (!response || response.source !== 'pp-save' || response.entityId !== entityId || typeof response.reason !== 'string' ||
         !['saved', 'rejected', 'unknown', 'blocked', 'invalid', 'unavailable', 'busy'].includes(response.status)) {
@@ -381,6 +384,8 @@ export function PpPreview() {
     } catch { if (mounted.current) setSaveState({ phase: 'done', error: 'The save request failed. Check the Magento record before pressing Save again.' }); }
   };
   const desired = result?.desired, form = result?.current;
+  // The business code of the paired Notion record the plan comes from, sent with Apply and Save.
+  const pairedCode = desired?.definition?.code ?? desired?.code ?? chosen?.code ?? '';
   const draft = form && ['ok', 'partial'].includes(form.status) ? form.snapshot : undefined;
   const rows = desired && draft ? ppPreviewRows(desired, draft) : [];
   const faces = draft ? ppFaceRows(draft) : [];
@@ -467,9 +472,9 @@ export function PpPreview() {
     <PpReconcile rows={index.rows} coverage={index.coverage} checked={checked} />
     <section class="db-card">
       <h2><span class="db-step">1</span>Choose a Notion PP</h2>
-      <p class="db-note">Load the Notion V2 catalogue, then tick one record. Preview one PP at a time. No Magento data is changed.</p>
+      <p class="db-note">Load the Notion V2 catalogue, then tick one record. Preview one PP at a time. Previewing changes no Magento data; Apply and Save write to Magento after your confirmation.</p>
       <details class="db-disclosure"><summary>How this works and its limits</summary>
-        <p class="db-note">Choose Notion V2 records. Preview one selected PP at a time. Keep one Options Grid open with the exact target entity in its loaded results, or explicitly choose an exact-record edit tab as the address source. To read unsaved edits, explicitly choose CURRENT DRAFT and select the exact edit tab. No Magento data is changed.</p>
+        <p class="db-note">Choose Notion V2 records. Preview one selected PP at a time. Keep one Options Grid open with the exact target entity in its loaded results, or explicitly choose an exact-record edit tab as the address source. To read unsaved edits, explicitly choose CURRENT DRAFT and select the exact edit tab. Previewing changes no Magento data. Apply changes a helper form and Save writes the Magento record, each only after your confirmation. PP429 and PP601 are always refused.</p>
       </details>
       <div class="db-actions">
         <button type="button" class="db-btn" disabled={loading} onClick={() => void load()}>Load PP catalogue</button>
@@ -538,7 +543,7 @@ export function PpPreview() {
       <p class="db-note" role="status" aria-live="polite">{notice}</p>
     </section>
     {result ? <section class="db-card db-summary">
-      <div class="db-card-head"><h2>Preview summary</h2><span class="db-badge">Read-only</span></div>
+      <div class="db-card-head"><h2>Preview summary</h2><span class="db-badge">Preview</span></div>
       <p><strong>{desired?.definition?.name ?? 'Notion title not supplied'}</strong></p>
       <div class="db-pills">
         <span class="db-pill">PP {desired?.code ?? 'unknown'}</span>

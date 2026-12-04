@@ -298,7 +298,7 @@ export const FEATURE_CATALOG: readonly FeatureMeta[] = [
     id: 'ppScan',
     label: 'Scan current PP draft',
     description:
-      'Read a bounded snapshot of the current unsaved custom-option draft. The scan never saves or changes Magento data.',
+      'Read a bounded snapshot of the current unsaved custom-option draft. The scan itself never saves or changes Magento data; Apply and Save in the dashboard PP Preview write to Magento after your confirmation.',
     group: 'Product form',
     defaultOn: true,
     available: true,

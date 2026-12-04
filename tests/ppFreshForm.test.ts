@@ -1,7 +1,10 @@
 import test, { type TestContext } from 'node:test';
 import assert from 'node:assert/strict';
 import { runInNewContext } from 'node:vm';
-import { freshFormUrl, freshFormIssue, isNativePpReference, readFreshForm, cancelFreshForm, freshFormState, ppLaneFailure, ppApplyStatus } from '../src/entrypoints/background/ppFreshForm';
+import { freshFormUrl, freshFormIssue, isNativePpReference, readFreshForm, cancelFreshForm, freshFormState, ppLaneFailure, ppApplyStatus, applyPpPlan } from '../src/entrypoints/background/ppFreshForm';
+import { applyPpPlanRows, placePpItemRows } from '../src/page/features/pp-scan/apply';
+import { removePpItemRows } from '../src/page/features/pp-scan/remove';
+import { activatePpOptionsTab } from '../src/page/features/pp-scan/page';
 import { ppTabSelectionToken } from '../src/entrypoints/background/ppPreview';
 import { handleUiMessage } from '../src/entrypoints/background/routers/ui';
 import type { PpFreshFormResponse } from '../src/core/messages';
@@ -309,4 +312,52 @@ test('explicit exact-record address choice works with multiple open references a
   selection.selectionToken = 'a'.repeat(64);
   const stale = await readFreshForm('stale-reference', '966', 1, 'exact-record', selection);
   assert.equal(stale.status, 'unavailable'); assert.equal(f.created.length, 1);
+});
+
+// PP429 is UNCERTAIN (possibly partially applied) and PP601 is protected: Apply never touches them.
+const applyRows = [{ face: '1 Face', magentoFace: 'Face 1', technique: 'Laser Metal', catalogueId: '11' }];
+const changers = new Set<unknown>([applyPpPlanRows, removePpItemRows, placePpItemRows, activatePpOptionsTab]);
+
+test('background Apply refuses an unconfirmed request, PP429, PP601 and a missing code before any tab', async t => {
+  const f = fixture(t);
+  const cases: Array<[unknown, string, RegExp]> = [
+    [{ ppCode: '430' }, '966', /needs your confirmation/],
+    [{ ppCode: '430', confirm: 1 }, '966', /needs your confirmation/],
+    [{ ppCode: '429', confirm: true }, '966', /PP429 is UNCERTAIN/],
+    [{ ppCode: 'PP0601', confirm: true }, '966', /PP601 is protected/],
+    [{ ppCode: ' ', confirm: true }, '966', /paired Notion PP code is missing/],
+    [{ ppCode: '430', confirm: true }, '429', /Magento entity 429 is a protected PP record/],
+    [{ ppCode: '430', confirm: true }, '601', /Magento entity 601 is a protected PP record/],
+  ];
+  for (const [gate, entity, reason] of cases) {
+    for (const mode of ['add', 'remove', 'order', 'rebuild'] as const) {
+      const response = await applyPpPlan('apply-1', entity, undefined, 'exact-record', undefined, applyRows, mode, gate as any);
+      assert.equal(response.status, 'invalid');
+      assert.match(response.reason, reason);
+      assert.equal(response.keptOpen, false);
+    }
+  }
+  assert.equal(f.created.length, 0); assert.equal(f.queries.length, 0); assert.equal(f.injected.length, 0);
+});
+
+for (const [title, code] of [['PP 429 Aventais', '429'], ['AS>PP0601_CANETAS', '601']] as const) {
+  test(`background Apply closes the helper when the Magento form title names PP${code}, before any change`, async t => {
+    const f = fixture(t);
+    f.nativeData.general.option_title = title;
+    const response = await settle(t, applyPpPlan('apply-2', '966', undefined, 'exact-record', undefined, applyRows, 'add', { ppCode: '430', confirm: true }));
+    assert.equal(response.status, 'invalid');
+    assert.match(response.reason, new RegExp(`the Magento form title names PP${code}`));
+    assert.equal(response.keptOpen, false);
+    assert.deepEqual(f.removed, [77]);
+    assert.equal(f.injected.some(options => changers.has(options.func)), false);
+  });
+}
+
+test('background Apply refuses a helper form it cannot read for its PP code', async t => {
+  const f = fixture(t, { scenario: 'scan-throws' });
+  const response = await settle(t, applyPpPlan('apply-3', '966', undefined, 'exact-record', undefined, applyRows, 'add', { ppCode: '430', confirm: true }));
+  assert.equal(response.status, 'unavailable');
+  assert.match(response.reason, /could not be read to check its PP code/);
+  assert.deepEqual(f.removed, [77]);
+  assert.equal(f.injected.some(options => changers.has(options.func)), false);
 });

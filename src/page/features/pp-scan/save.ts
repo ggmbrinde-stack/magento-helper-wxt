@@ -41,7 +41,38 @@ export function ppSortCapture(snapshot: ScanPpDraftResponse | null | undefined, 
   return capture;
 }
 
-export function pressPpSave(): PpSavePress {
+export function pressPpSave(ppCode: unknown = ''): PpSavePress {
+  // <pp-guard> PP429/PP601 refusal before any click. A self-contained copy of
+  // src/page/features/pp-scan/protected.ts, because an injected function cannot import. This block
+  // must stay identical in apply.ts, remove.ts and save.ts, and its two lists must equal
+  // PROTECTED_PP_CODE_LIST and PROTECTED_PP_ENTITY_IDS: the drift test in tests/ppApply.test.ts checks both.
+  const protectedPp = ((): string => {
+    const codes: string[] = ['429', '601'];
+    const entities: string[] = ['429', '601'];
+    const code = /^\s*(?:PP)?\s*[-_#.]?\s*0*(\d{1,6})\s*$/i.exec(String(ppCode ?? ''));
+    if (code && codes.indexOf(code[1]!) !== -1) return 'the paired Notion record names PP' + code[1];
+    const entity = /\/attributesetcustomoptions_id\/(\d{1,16})(?:\/|$)/.exec(String(document.location?.pathname ?? ''));
+    if (entity && entities.indexOf(entity[1]!) !== -1) return 'Magento entity ' + entity[1] + ' is a protected PP record';
+    const named = (text: unknown): string => {
+      for (const hit of String(text ?? '').matchAll(/(?<![a-z])PP\s*[-_#.]?\s*0*(\d+)/gi)) {
+        if (codes.indexOf(hit[1]!) !== -1) return hit[1]!;
+      }
+      return '';
+    };
+    const title = named(document.querySelector<HTMLInputElement>('input[name="general[option_title]"]')?.value);
+    if (title) return 'the Magento form title names PP' + title;
+    for (const select of Array.from(document.querySelectorAll<HTMLSelectElement>('select[name^="general[attribute_set_id]"]'))) {
+      for (const option of Array.from(select.selectedOptions ?? [])) {
+        const set = named(option.textContent);
+        if (set) return 'the Magento Attribute Set names PP' + set;
+      }
+    }
+    return '';
+  })();
+  // </pp-guard>
+  if (protectedPp) {
+    return { clicked: false, label: '', reason: `Refused: ${protectedPp}. PP429 is uncertain and never replayed; PP601 is protected. Save was not pressed.` };
+  }
   const selectors = [
     '#save',
     'button[data-ui-id="page-actions-buttons-save"]',

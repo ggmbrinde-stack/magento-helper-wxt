@@ -33,7 +33,7 @@ Prazo comunicado: terminar o conversor funcional na quinta-feira, 19 de Novembro
 
 Raiz local:
 
-`C:/Users/user/Videos/BestOfGifts_Master/magento-helper-wxt`
+`%USERPROFILE%/Videos/BestOfGifts_Master/magento-helper-wxt`
 
 Branch e commit confirmados durante a escrita deste documento:
 
@@ -43,7 +43,7 @@ Branch e commit confirmados durante a escrita deste documento:
 
 Confirmar novamente antes de trabalhar. Não limpar, reverter, reorganizar ou adicionar estes ficheiros a um commit. Preservar particularmente `tmp/` e `scripts/probe-associated-products.js`. A análise de branches/commits e de todo o PP Preview foi adiada pelo utilizador.
 
-Ler as instruções locais, `C:/Users/user/.codex/RTK.md` e estes documentos sob a raiz:
+Ler as instruções locais, `%USERPROFILE%/.codex/RTK.md` e estes documentos sob a raiz:
 
 - `docs/shared/PROJECT-HANDOFF-2026-11-05.md`.
 - `docs/README.md`.
@@ -153,15 +153,15 @@ O pacote de entrada de 19 de Novembro contém `inventory.json`, `template428.jso
 
 Fonte Excel actual:
 
-`C:/Users/user/Desktop/CLEAN__Perfis de Personalização.xlsx`
+`%USERPROFILE%/Desktop/CLEAN__Perfis de Personalização.xlsx`
 
 SHA256 registado nos relatórios actuais: `c2a99e711658a63a09d83156a8c6c7a3b512bf8c59b8c0b9688c017ee6ab4348`.
 
 Outras fontes, apenas quando necessárias:
 
-- `C:/Users/user/Desktop/AI_READ_Perfis de Personalização - Cópia.xlsx`, histórico, não substituir silenciosamente o CLEAN.
-- `C:/Users/user/Downloads/Personalizações Regras.pdf`.
-- `C:/Users/user/Downloads/ChatGPT Image Nov 17, 2026, 11_26_56 AM.png`.
+- `%USERPROFILE%/Desktop/AI_READ_Perfis de Personalização - Cópia.xlsx`, histórico, não substituir silenciosamente o CLEAN.
+- `%USERPROFILE%/Downloads/Personalizações Regras.pdf`.
+- `%USERPROFILE%/Downloads/ChatGPT Image Nov 17, 2026, 11_26_56 AM.png`.
 
 Se mudar o conteúdo da fonte, invalidar planos dependentes e regenerar a respectiva prova. Não colocar tokens, palavras-passe, chaves de sessão Magento ou credenciais no handoff.
 
@@ -259,7 +259,7 @@ Não reiniciar estes lotes concluídos. A continuação após falhas foi testada
 Exemplos de leitura/teste. Confirmar primeiro as instruções do candidato final; não escrever por engano planos revistos ou saídas que outra sessão está a gerar. Não executar testes simultaneamente com o escritor sem coordenação.
 
 ```powershell
-Set-Location 'C:/Users/user/Videos/BestOfGifts_Master/magento-helper-wxt'
+Set-Location '%USERPROFILE%/Videos/BestOfGifts_Master/magento-helper-wxt'
 git status --short
 git log -1 --format="%H %D"
 python -B tmp/pp-full-conversion-candidate/source/batch_cli.py --help
@@ -270,7 +270,7 @@ python -B tmp/pp-full-conversion-candidate/source/batch_cli.py inspect --plan tm
 Testes disponíveis no candidato, a executar pelo responsável pela verificação quando a versão estiver estável:
 
 ```powershell
-Set-Location 'C:/Users/user/Videos/BestOfGifts_Master/magento-helper-wxt/tmp/pp-full-conversion-candidate/source'
+Set-Location '%USERPROFILE%/Videos/BestOfGifts_Master/magento-helper-wxt/tmp/pp-full-conversion-candidate/source'
 python -I -B -m unittest discover -s tests -v
 node --test tests/test_session_bridge.cjs
 ```

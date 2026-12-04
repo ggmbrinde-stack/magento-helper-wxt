@@ -51,7 +51,7 @@ const NAV: { group: string; items: SectionDef[] }[] = [
       { id: 'batch', label: 'Run audit', hint: 'Run the full pipeline as steps' },
       { id: 'resolver', label: 'Resolve SKU', hint: 'Product data, variants & Magento links' },
       { id: 'enable', label: 'Enable flow', hint: 'Disabled SKU → sale ready' },
-      { id: 'ppPreview', label: 'PP Preview', hint: 'Read-only Notion and Magento draft reference' },
+      { id: 'ppPreview', label: 'PP Preview', hint: 'Compare with Notion; Apply/Save writes to Magento after your confirmation' },
     ],
   },
   {

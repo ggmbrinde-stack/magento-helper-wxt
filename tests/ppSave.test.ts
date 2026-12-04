@@ -3,7 +3,9 @@ import assert from 'node:assert/strict';
 // @ts-expect-error - jsdom ships no types and is only used by DOM tests.
 import { JSDOM } from 'jsdom';
 import { pressPpSave, readPpItemPairs, readPpSaveOutcome, ppItemPair, ppSortCapture } from '../src/page/features/pp-scan/save';
-import { isPpHelperEditUrl } from '../src/entrypoints/background/ppFreshForm';
+import { isPpHelperEditUrl, savePpForm } from '../src/entrypoints/background/ppFreshForm';
+import { activatePpOptionsTab, scanCurrentPpDraft } from '../src/page/features/pp-scan/page';
+import { placePpItemRows } from '../src/page/features/pp-scan/apply';
 import { ppSavedVerification } from '../src/dashboard/sections/ui/ppPreviewModel';
 import type { ScanPpDraftResponse } from '../src/core/messages';
 
@@ -201,4 +203,107 @@ test('the read-back needs one stored copy for each written row', () => {
   // One stored copy can only answer for one written row.
   const one = ppSavedVerification(rows, stored(['19']));
   assert.equal(one.found.length, 1); assert.equal(one.missing.length, 1);
+});
+
+// PP429 is UNCERTAIN (possibly partially applied) and PP601 is protected: Save is never pressed.
+for (const [where, html, code] of [
+  ['paired code', '', 'PP429'],
+  ['form title', '<input name="general[option_title]" value="AS>PP0601 Canetas">', '430'],
+  ['attribute set', '<select name="general[attribute_set_id]"><option value="1">AS>PP0430_X</option><option value="2" selected>AS>PP0601_Y</option></select>', '430'],
+] as const) {
+  test(`the injected Save refuses PP429/PP601 from the ${where} without pressing`, () => {
+    withPage(`${html}<button id="save" type="button">Save</button>`, (document: any) => {
+      let clicks = 0;
+      document.querySelector('#save').addEventListener('click', () => { clicks += 1; });
+      const pressed = (detach(pressPpSave) as (ppCode: string) => any)(code);
+      assert.equal(pressed.clicked, false);
+      assert.match(pressed.reason, /^Refused: .*PP(429|601)\..*Save was not pressed\./);
+      assert.equal(clicks, 0);
+    });
+  });
+}
+
+test('the injected Save still presses for a non-protected PP', () => {
+  withPage('<input name="general[option_title]" value="PP 430"><button id="save" type="button">Save</button>', (document: any) => {
+    let clicks = 0;
+    document.querySelector('#save').addEventListener('click', () => { clicks += 1; });
+    assert.equal((detach(pressPpSave) as (ppCode: string) => any)('430').clicked, true);
+    assert.equal(clicks, 1);
+  });
+});
+
+const helperUrl = 'https://bestofgifts.pt/admin_fixture/toogas_attributesetcustomoptions/attributesetcustomoptions/edit/attributesetcustomoptions_id/42/key/PRIVATE/';
+function saveChrome(title: string | null): { calls: string[]; restore: () => void } {
+  const globals = globalThis as any, previous = globals.chrome, calls: string[] = [];
+  const empty = { state: 'available', rows: [], truncated: false, identifierGaps: 0, skippedPositions: [] };
+  globals.chrome = {
+    storage: { session: { get: async () => ({ ppFilledHelperTab: { tabId: 5, entityId: '42' } }), set: async () => undefined, remove: async () => undefined } },
+    tabs: { get: async () => ({ id: 5, url: helperUrl, status: 'complete' }), update: async () => ({}) },
+    scripting: { executeScript: async (options: any) => {
+      const name = options.func === activatePpOptionsTab ? 'activate' : options.func === placePpItemRows ? 'place'
+        : options.func === scanCurrentPpDraft ? 'scan' : options.func === pressPpSave ? 'press' : 'other';
+      calls.push(name);
+      if (name === 'place') return [{ frameId: 0, result: { total: 0, ordered: 0 } }];
+      if (name === 'scan' && title === null) throw new Error('scan failed');
+      if (name === 'scan') return [{ frameId: 0, result: { version: 1, status: 'ok', entityId: '42', providerEntityId: '42',
+        routePath: '/x', general: { option_title: title }, locations: empty, items: empty, warnings: [] } }];
+      if (name === 'press') return [{ frameId: 0, result: { clicked: false, label: '', reason: 'test stops here' } }];
+      return [{ frameId: 0, result: null }];
+    } },
+  };
+  return { calls, restore: () => { globals.chrome = previous; } };
+}
+
+test('the background Save refuses an unconfirmed request, PP429, PP601 and a missing code before touching a tab', async () => {
+  const fake = saveChrome('PP 430');
+  try {
+    const cases: Array<[unknown, RegExp]> = [
+      [{ ppCode: '430' }, /needs your confirmation/],
+      [{ ppCode: '430', confirm: 'true' }, /needs your confirmation/],
+      [{ ppCode: 'PP429', confirm: true }, /PP429 is UNCERTAIN/],
+      [{ ppCode: '601', confirm: true }, /PP601 is protected/],
+      [{ confirm: true }, /paired Notion PP code is missing/],
+    ];
+    for (const [gate, reason] of cases) {
+      const response = await savePpForm('save-1', '42', 5, [], undefined, 'append', gate as any);
+      assert.equal(response.status, 'invalid');
+      assert.match(response.reason, reason);
+    }
+    const entity = await savePpForm('save-1', '601', 5, [], undefined, 'append', { ppCode: '430', confirm: true });
+    assert.match(entity.reason, /Magento entity 601 is a protected PP record/);
+    assert.deepEqual(fake.calls, []);
+  } finally { fake.restore(); }
+});
+
+test('the background Save refuses a PP601 form title before any row is placed again', async () => {
+  const fake = saveChrome('AS>PP0601 Canetas');
+  try {
+    const response = await savePpForm('save-2', '42', 5, [], undefined, 'append', { ppCode: '430', confirm: true });
+    assert.equal(response.status, 'blocked');
+    assert.match(response.reason, /the Magento form title names PP601/);
+    assert.equal(response.keptOpen, true);
+    assert.deepEqual(fake.calls.filter(call => call !== 'activate'), ['scan']);
+  } finally { fake.restore(); }
+});
+
+test('the background Save refuses a form it cannot read for its PP code, before any row is placed', async () => {
+  const fake = saveChrome(null);
+  try {
+    const response = await savePpForm('save-4', '42', 5, [], undefined, 'append', { ppCode: '430', confirm: true });
+    assert.equal(response.status, 'blocked');
+    assert.match(response.reason, /could not be read to check its PP code/);
+    assert.equal(fake.calls.includes('place'), false);
+    assert.equal(fake.calls.includes('press'), false);
+  } finally { fake.restore(); }
+});
+
+test('the background Save hands the paired code to the page press for a non-protected PP', async () => {
+  const fake = saveChrome('PP 430');
+  try {
+    const response = await savePpForm('save-3', '42', 5, [], undefined, 'append', { ppCode: 'PP430', confirm: true });
+    assert.deepEqual(fake.calls.filter(call => call !== 'activate').slice(0, 2), ['scan', 'place']);
+    assert.equal(fake.calls.includes('press'), true);
+    assert.equal(response.status, 'blocked');
+    assert.equal(response.reason, 'test stops here');
+  } finally { fake.restore(); }
 });

@@ -183,7 +183,7 @@ BOG Studio/
 
 4. **CORS**: Drime API supports CORS for browser extensions with proper host permissions.
 
-5. **Token security**: Never commit the API token. Store in `chrome.storage.sync`.
+5. **Token security**: Never commit the API token. Store it in `chrome.storage.local` (never `chrome.storage.sync`, which copies it to the Google account).
 
 ---
 
