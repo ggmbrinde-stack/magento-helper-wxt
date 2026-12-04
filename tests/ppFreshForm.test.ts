@@ -1,0 +1,420 @@
+import test, { type TestContext } from 'node:test';
+import assert from 'node:assert/strict';
+import { runInNewContext } from 'node:vm';
+import { freshFormUrl, freshFormIssue, isNativePpReference, readFreshForm, cancelFreshForm, freshFormState, ppLaneFailure, ppApplyStatus, applyPpPlan, PP_WRITES_OFF_REASON } from '../src/entrypoints/background/ppFreshForm';
+import { PP_WRITES_ENABLED } from '../src/shared/flags';
+import { applyPpPlanRows, placePpItemRows } from '../src/page/features/pp-scan/apply';
+import { removePpItemRows } from '../src/page/features/pp-scan/remove';
+import { activatePpOptionsTab } from '../src/page/features/pp-scan/page';
+import { ppTabSelectionToken } from '../src/entrypoints/background/ppPreview';
+import { handleUiMessage } from '../src/entrypoints/background/routers/ui';
+import type { PpFreshFormResponse } from '../src/core/messages';
+import { readPpReadiness } from '../src/page/features/pp-scan/readiness';
+
+const base = 'https://bestofgifts.pt/admin_fixture';
+const full = base + '/toogas_attributesetcustomoptions/attributesetcustomoptions/edit/attributesetcustomoptions_id/966/key/PRIVATE_SESSION/';
+const globals = globalThis as unknown as Record<string, unknown>;
+const flush = async () => { for (let i = 0; i < 30; i++) await Promise.resolve(); };
+async function settle<T>(t: TestContext, promise: Promise<T>): Promise<T> {
+  let done = false; void promise.then(() => { done = true; }, () => { done = true; });
+  for (let i = 0; i < 90 && !done; i++) { await flush(); t.mock.timers.tick(500); }
+  await flush(); assert.equal(done, true, 'bounded lifecycle completed'); return promise;
+}
+
+function fixture(t: TestContext, config: { scenario?: string; removeFail?: boolean; createWait?: Promise<any>; injectionWait?: Promise<any>; queryWait?: Promise<any>; referenceWait?: Promise<any>; providerReadyAfterMs?: number } = {}) {
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: 1_900_000_000_000 });
+  const started = Date.now();
+  const previous = globals.chrome, removedListeners = new Set<(id: number) => void>();
+  const created: any[] = [], removed: number[] = [], injected: any[] = [], probes: any[] = [], queries: any[] = [], sourceGets: number[] = [], extractionAt: number[] = [];
+  let gets = 0, loaderCalls = 0;
+  const nativeData: any = { attributesetcustomoptions_id: '966', attribute_set_id: '479', general: { option_title: 'Fresh native form', attribute_set_id: ['479'] },
+    options: { sub_options: { sub_options: [] }, sub_options_items: { sub_options_items: [] } } };
+  if (config.scenario === 'identity') nativeData.attributesetcustomoptions_id = '49';
+  if (config.scenario === 'partial') delete nativeData.options.sub_options_items;
+  if (config.scenario === 'missing-id') delete nativeData.attributesetcustomoptions_id;
+  if (config.scenario === 'invalid-id') nativeData.attributesetcustomoptions_id = { toString: () => assert.fail('never coerce unknown identity') };
+  const provider: any = config.scenario === 'missing-data' ? {} : { data: nativeData };
+  const registry = Object.create({ get: () => config.scenario === 'provider' || Date.now() - started < (config.providerReadyAfterMs ?? 0) ? undefined : provider });
+  const requireFn = Object.assign(() => { loaderCalls++; }, { s: { contexts: { _: { defined: { 'Magento_Ui/js/lib/registry/registry': registry } } } } });
+  if (config.scenario === 'missing-registry') delete (requireFn.s.contexts._.defined as any)['Magento_Ui/js/lib/registry/registry'];
+  globals.chrome = { runtime: { getURL: () => 'chrome-extension://fixture/dashboard.html' },
+    storage: { local: { get: async (keys: string[]) => { assert.deepEqual(keys, ['adminBaseUrl']); return { adminBaseUrl: config.scenario === 'base' ? 'https://example.org/admin' : config.scenario === 'no-base' ? '' : base }; } } },
+    tabs: { create: async (options: any) => { created.push(options); if (config.scenario === 'create') throw new Error('PRIVATE_SESSION'); return config.createWait ?? { id: 77 }; },
+      get: async (id: number) => {
+        if (id === 88) {
+          sourceGets.push(id);
+          if (config.scenario === 'source-closed') throw new Error('PRIVATE_SESSION');
+          return config.referenceWait ?? { id, status: 'complete', url: config.scenario === 'source-changed' ? full.replace('PRIVATE_SESSION', 'CHANGED_SESSION') : full };
+        }
+        assert.equal(id, 77); gets++;
+        const url = config.scenario === 'login' ? base + '/admin/auth/login/' :
+          config.scenario === 'redirect' ? 'https://example.org/admin/' :
+          config.scenario === 'entity-route' || (config.scenario === 'stale' && gets > 1) ? full.replace('/966/', '/49/') : full;
+        return { id, url, status: config.scenario === 'timeout' ? 'loading' : 'complete' };
+      }, remove: async (id: number) => { assert.equal(id, 77); removed.push(id); if (config.removeFail) throw new Error('remove failed');
+        for (const listener of [...removedListeners]) listener(id);
+      }, onRemoved: { addListener: (fn: (id: number) => void) => removedListeners.add(fn), removeListener: (fn: (id: number) => void) => removedListeners.delete(fn) },
+      query: async (options: any) => {
+        queries.push(options);
+        assert.deepEqual(options, { url: [full.replace('/key/PRIVATE_SESSION/', ''), full.replace('key/PRIVATE_SESSION/', '*')] });
+        if (config.queryWait) return config.queryWait;
+        if (config.scenario === 'no-source') return [];
+        const source = { id: 88, url: full, status: 'complete' };
+        if (config.scenario === 'multiple-sources') return [source, { ...source, id: 89 }];
+        if (config.scenario === 'source-wrong-record') return [{ ...source, url: full.replace('/966/', '/49/') }];
+        if (config.scenario === 'source-wrong-action') return [{ ...source, url: full.replace('/edit/', '/save/') }];
+        if (config.scenario === 'source-wrong-host') return [{ ...source, url: full.replace('bestofgifts.pt', 'example.org') }];
+        if (config.scenario === 'source-pending') return [{ ...source, pendingUrl: full }];
+        return [source];
+      }, update: () => { throw new Error('No tab navigation'); } },
+    scripting: { executeScript: async (options: any) => {
+      const probe = options.func === readPpReadiness;
+      (probe ? probes : injected).push(options); assert.deepEqual(options.target, { tabId: 77, frameIds: [0] }); assert.equal(options.world, 'MAIN');
+      if (!probe) extractionAt.push(Date.now() - started);
+      if (!probe && config.injectionWait) return config.injectionWait;
+      if (probe && config.scenario === 'no-checkpoint') return [];
+      if (!probe && config.scenario === 'no-result') return [{ frameId: 0 }];
+      if (!probe && config.scenario === 'invalid-result') return [{ frameId: 0, result: { unexpected: 'SYNTHETIC_PRIVATE/key/secret' } }];
+      if (!probe && config.scenario === 'scan-throws') throw new Error('SYNTHETIC_PRIVATE/key/secret');
+      const result = runInNewContext('(' + options.func.toString() + ')(...args)', { args: options.args ?? [], document: { readyState: 'complete' }, window: { location: { pathname: new URL(full).pathname }, require: requireFn } });
+      if (probe) result.extraUrl = 'SYNTHETIC_PRIVATE/key/secret';
+      if (!probe && config.scenario === 'unknown-warning') { result.status = 'unavailable'; result.warnings = ['SYNTHETIC_PRIVATE/key/secret']; }
+      return [{ frameId: config.scenario === 'frame' ? 2 : 0,
+        result }];
+    } } };
+  t.after(() => { globals.chrome = previous; });
+  return { config, created, removed, injected, probes, extractionAt, queries, sourceGets, nativeData, elapsed: () => Date.now() - started, loaderCalls: () => loaderCalls, manualClose: () => { for (const fn of [...removedListeners]) fn(77); }, listeners: removedListeners };
+}
+
+test('fresh target accepts only a configured allowed HTTPS admin base and exact positive entity', () => {
+  assert.equal(freshFormUrl(base, '966'), full.replace('/key/PRIVATE_SESSION/', '/'));
+  for (const invalid of ['http://bestofgifts.pt/admin', 'https://example.org/admin', 'https://bestofgifts.pt:444/admin',
+    base + '/key/SECRET/', base + '?key=SECRET', base + '#SECRET', 'https://user:pass@bestofgifts.pt/admin', 'https://bestofgifts.pt/']) assert.equal(freshFormUrl(invalid, '966'), null);
+  for (const id of ['', '0', '0966', ' 966', '966/49', '-1', 966]) assert.equal(freshFormUrl(base, id), null);
+});
+
+test('invalid input reports the exact failing field instead of one shared message', () => {
+  assert.equal(freshFormIssue(base, '966'), null);
+  for (const id of ['', '0', '0966', ' 966', '966/49', '-1', 'PP0482', 966]) assert.equal(freshFormIssue(base, id), 'entity');
+  for (const missing of ['', '   ', undefined, null]) assert.equal(freshFormIssue(missing, '966'), 'missing-base');
+  for (const rejected of ['http://bestofgifts.pt/admin', 'https://example.org/admin', 'https://www.bestofgifts.pt/admin',
+    'https://bestofgifts.pt:444/admin', base + '/key/SECRET/', base + '?key=SECRET', base + '#SECRET',
+    'https://user:pass@bestofgifts.pt/admin', 'https://bestofgifts.pt/', 'not a url']) assert.equal(freshFormIssue(rejected, '966'), 'rejected-base');
+  assert.equal(freshFormUrl(base, '966'), full.replace('/key/PRIVATE_SESSION/', '/'));
+  assert.equal(freshFormUrl('https://example.org/admin', '966'), null);
+});
+
+test('native reference accepts only the entire exact edit address and optional native key segment', () => {
+  const target = freshFormUrl(base, '966')!;
+  for (const valid of [full, target, target.replace(/\/$/, '')]) assert.equal(isNativePpReference(valid, target), true);
+  for (const invalid of [
+    full.replace('bestofgifts.pt', 'example.org'), full.replace('https:', 'http:'), full.replace('/966/', '/49/'),
+    full.replace('/edit/', '/save/'), full.replace('/edit/', '/delete/'), full.replace('/admin_fixture/', '/other_admin/'),
+    full + '?form_key=PRIVATE_QUERY', full + '#PRIVATE_FRAGMENT', full + '?', full + '#',
+    full.replace('https://', 'https://user:PRIVATE_PASSWORD@'), full + 'back/edit/',
+    full.replace('PRIVATE_SESSION', 'PRIVATE%2FSESSION'), full.replace('PRIVATE_SESSION', 'x'.repeat(257)),
+    full.replace('key/PRIVATE_SESSION/', 'key/PRIVATE_SESSION/key/OTHER/'),
+  ]) assert.equal(isNativePpReference(invalid, target), false);
+});
+
+for (const scenario of ['no-source', 'multiple-sources', 'source-wrong-record', 'source-wrong-action', 'source-wrong-host', 'source-pending', 'source-changed', 'source-closed']) {
+  test(`native reference: ${scenario} blocks before opening or inspecting any page`, async t => {
+    const f = fixture(t, { scenario });
+    const response = await settle(t, readFreshForm('reference-' + scenario, '966', 1));
+    assert.equal(response.status, 'unavailable'); assert.equal(response.cleanup, 'not-created');
+    assert.equal(f.created.length, 0); assert.equal(f.injected.length, 0); assert.equal(f.removed.length, 0);
+    assert.doesNotMatch(JSON.stringify(response), /PRIVATE|admin_fixture|key\//);
+    if (scenario === 'no-source') assert.match(response.reason, /Open Magento record 966.*draft remains untouched/);
+    if (scenario === 'multiple-sources') assert.match(response.reason, /Keep only one reference/);
+    if (scenario === 'source-changed') assert.match(response.reason, /reference tab changed/);
+  });
+}
+
+test('cancelling during reference discovery or final source recheck creates no helper and touches no draft', async t => {
+  let resolveQuery!: (value: any) => void;
+  const f = fixture(t, { queryWait: new Promise(resolve => { resolveQuery = resolve; }) });
+  const pending = readFreshForm('cancel-query', '966', 1); await flush();
+  const stopped = cancelFreshForm('cancel-query', 1);
+  resolveQuery([{ id: 88, status: 'complete', url: full }]);
+  assert.equal((await settle(t, pending)).status, 'cancelled'); await stopped;
+  assert.equal(f.created.length, 0); assert.equal(f.sourceGets.length, 0); assert.equal(f.injected.length, 0);
+  let resolveSource!: (value: any) => void;
+  f.config.queryWait = Promise.resolve([{ id: 88, status: 'complete', url: full }]);
+  f.config.referenceWait = new Promise(resolve => { resolveSource = resolve; });
+  const recheck = readFreshForm('cancel-recheck', '966', 1); await flush();
+  const stoppedAgain = cancelFreshForm('cancel-recheck', 1);
+  resolveSource({ id: 88, status: 'complete', url: full });
+  assert.equal((await settle(t, recheck)).status, 'cancelled'); await stoppedAgain;
+  assert.equal(f.created.length, 0); assert.equal(f.removed.length, 0); assert.equal(f.injected.length, 0);
+});
+
+test('fresh load uses a new inactive tab and serialized inherited-registry reader, then closes only the owned tab', async t => {
+  const f = fixture(t);
+  const response = await settle(t, readFreshForm('positive', '966', 1));
+  assert.equal(response.status, 'ok'); assert.equal(response.source, 'fresh-magento-form-load'); assert.equal(response.cleanup, 'closed');
+  assert.equal(response.snapshot!.general.option_title, 'Fresh native form'); assert.equal(f.loaderCalls(), 0);
+  assert.equal(f.created.length, 1); assert.equal(f.created[0].active, false); assert.equal(f.created[0].url, full, 'native address copied byte-for-byte without key or entity substitution');
+  assert.equal(f.queries.length, 1); assert.deepEqual(f.sourceGets, [88]);
+  assert.deepEqual(f.removed, [77]); assert.equal(f.listeners.size, 0); assert.equal(freshFormState(1).status, 'idle');
+  assert.doesNotMatch(JSON.stringify(response), /PRIVATE|admin_fixture|key\//);
+});
+
+test('a provider initialized after twenty seconds still gets the documented readiness budget', async t => {
+  const f = fixture(t, { providerReadyAfterMs: 20_000 });
+  const response = await settle(t, readFreshForm('late-provider', '966', 1));
+  assert.equal(response.status, 'ok', 'provider became ready inside the thirty-second budget');
+  assert.ok(f.elapsed() >= 20_000 && f.elapsed() <= 31_000);
+  assert.equal(response.cleanup, 'closed');
+});
+
+test('an unavailable provider uses the readiness window rather than stopping after five seconds', async t => {
+  const f = fixture(t, { scenario: 'provider' });
+  const response = await settle(t, readFreshForm('full-readiness-window', '966', 1));
+  assert.equal(response.status, 'unavailable');
+  assert.ok(f.elapsed() >= 29_000, 'elapsed readiness time: ' + f.elapsed());
+  assert.ok(f.elapsed() <= 31_000); assert.equal(response.cleanup, 'closed');
+  assert.ok(f.probes.length <= 61); assert.ok(f.injected.length <= 10);
+  assert.ok(f.extractionAt.at(-1)! - f.extractionAt[0]! >= 28_000, 'extraction attempts span the readiness budget');
+  assert.equal(response.readiness!.last!.stage, 'provider-unavailable'); assert.equal(response.readiness!.lastScanStatus, 'unavailable');
+  assert.ok(response.readiness!.warningCodes.includes('provider-unavailable'));
+});
+
+for (const [scenario, stage, scan] of [
+  ['missing-registry', 'registry-unavailable', 'unavailable'], ['missing-data', 'data-unavailable', 'unavailable'],
+  ['missing-id', 'identity-missing', 'ok'], ['invalid-id', 'identity-invalid', undefined],
+  ['no-result', 'ready', 'no-result'], ['invalid-result', 'ready', 'invalid-result'],
+  ['scan-throws', 'ready', 'injection-error'], ['unknown-warning', 'ready', 'unavailable'],
+] as const) {
+  test('safe helper diagnostics distinguish ' + scenario, async t => {
+    const f = fixture(t, { scenario });
+    const response = await settle(t, readFreshForm('diagnostic-' + scenario, '966', 1));
+    assert.equal(response.status, 'unavailable'); assert.equal(response.readiness!.last!.stage, stage); assert.equal(response.readiness!.lastScanStatus, scan);
+    assert.equal(response.snapshot, undefined); assert.equal(response.cleanup, 'closed');
+    assert.doesNotMatch(JSON.stringify(response), /SYNTHETIC|PRIVATE|key\//);
+    if (scenario === 'missing-id') assert.ok(response.readiness!.warningCodes.includes('identity-missing'));
+    if (scenario === 'no-result') assert.deepEqual(response.readiness!.warningCodes, ['no-scan-result']);
+    if (scenario === 'unknown-warning') assert.deepEqual(response.readiness!.warningCodes, ['scan-error']);
+    assert.ok(f.injected.length <= 10);
+  });
+}
+
+test('a missing diagnostic-probe result does not disable the original full scanner', async t => {
+  fixture(t, { scenario: 'no-checkpoint' });
+  const response = await settle(t, readFreshForm('probe-unavailable', '966', 1));
+  assert.equal(response.status, 'ok'); assert.equal(response.readiness!.last!.stage, 'read-error'); assert.equal(response.readiness!.lastScanStatus, 'ok');
+});
+
+test('cancelling a never-settling extraction promptly closes only the helper and releases the reader', async t => {
+  const f = fixture(t, { injectionWait: new Promise(() => {}) });
+  const pending = readFreshForm('cancel-hung-extraction', '966', 1); await flush();
+  const response = await settle(t, cancelFreshForm('cancel-hung-extraction', 1));
+  assert.equal(response.status, 'cancelled'); assert.equal(response.cleanup, 'closed'); assert.ok(f.elapsed() < 2000);
+  assert.deepEqual(f.removed, [77]); assert.equal((await pending).status, 'cancelled');
+});
+
+for (const scenario of ['base', 'no-base', 'create', 'login', 'redirect', 'entity-route', 'identity', 'provider', 'timeout', 'stale', 'frame', 'partial']) {
+  test(`fresh lifecycle: ${scenario} is explicit and always cleans up created tabs`, async t => {
+    const f = fixture(t, { scenario });
+    const response = await settle(t, readFreshForm('case-' + scenario, '966', 1));
+    assert.equal(response.status, ['base', 'no-base'].includes(scenario) ? 'invalid' : scenario === 'login' ? 'auth' : scenario === 'partial' ? 'partial' : 'unavailable');
+    assert.equal(response.cleanup, ['base', 'no-base', 'create'].includes(scenario) ? 'not-created' : 'closed');
+    assert.equal(f.removed.length, ['base', 'no-base', 'create'].includes(scenario) ? 0 : 1);
+    assert.ok(f.injected.length <= 10); assert.doesNotMatch(JSON.stringify(response), /PRIVATE|key\//);
+    if (scenario === 'base') assert.match(response.reason, /saved admin base URL is not accepted/);
+    if (scenario === 'no-base') assert.match(response.reason, /Admin base URL is not set/);
+    if (scenario !== 'partial') assert.equal(response.snapshot, undefined);
+  });
+}
+
+test('cancellation before creation resolves closes the owned tab without injection; duplicate reads are blocked', async t => {
+  let resolveCreate!: (value: any) => void;
+  const f = fixture(t, { createWait: new Promise(resolve => { resolveCreate = resolve; }) });
+  const pending = readFreshForm('cancel-create', '966', 1); await flush();
+  assert.equal((await readFreshForm('duplicate', '966', 1)).status, 'busy');
+  const cancelled = cancelFreshForm('cancel-create', 1); resolveCreate({ id: 77 });
+  const response = await settle(t, pending);
+  assert.equal(response.status, 'cancelled'); assert.equal(response.cleanup, 'closed'); assert.equal(f.injected.length, 0);
+  assert.deepEqual(f.removed, [77]); assert.equal((await cancelled).cleanup, 'closed');
+});
+
+test('cancellation during a pending injection closes immediately and ignores late extraction', async t => {
+  let resolveInjection!: (value: any) => void;
+  const f = fixture(t, { injectionWait: new Promise(resolve => { resolveInjection = resolve; }) });
+  const pending = readFreshForm('cancel-injection', '966', 1); await flush();
+  const cancelled = cancelFreshForm('cancel-injection', 1); await flush(); assert.deepEqual(f.removed, [77]);
+  resolveInjection([{ frameId: 0, result: {} }]);
+  const response = await settle(t, pending); assert.equal(response.status, 'cancelled'); assert.equal(response.snapshot, undefined);
+  assert.equal((await cancelled).cleanup, 'closed'); assert.equal(f.removed.length, 1);
+});
+
+test('cancel arriving before read prevents an unrequested tab; a different dashboard cannot cancel another job', async t => {
+  const f = fixture(t, { scenario: 'timeout' });
+  await cancelFreshForm('early-cancel', 1);
+  assert.equal((await readFreshForm('early-cancel', '966', 1)).status, 'cancelled'); assert.equal(f.created.length, 0);
+  const pending = readFreshForm('owner', '966', 1); await flush();
+  assert.equal((await cancelFreshForm('owner', 2)).status, 'unavailable'); assert.equal(f.removed.length, 0);
+  const cancelled = cancelFreshForm('owner', 1); await settle(t, pending); await cancelled;
+  assert.deepEqual(f.removed, [77]);
+});
+
+test('cleanup failure is returned, blocks further reads, and can be retried or manually closed', async t => {
+  const f = fixture(t, { removeFail: true });
+  const response = await settle(t, readFreshForm('cleanup', '966', 1));
+  assert.equal(response.status, 'cleanup-failed'); assert.equal(response.leftoverTabId, 77); assert.equal(response.cleanup, 'failed');
+  assert.equal(freshFormState(1).status, 'cleanup-failed');
+  assert.equal(freshFormState(2).status, 'cleanup-failed', 'leftover helper remains visible in another own dashboard');
+  assert.equal((await readFreshForm('blocked', '966', 1)).status, 'cleanup-failed'); assert.equal(f.created.length, 1);
+  assert.equal((await cancelFreshForm('cleanup', 1)).cleanup, 'failed');
+  f.config.removeFail = false;
+  assert.equal((await cancelFreshForm('cleanup', 2)).cleanup, 'closed'); assert.equal(freshFormState(1).status, 'idle');
+  f.config.removeFail = true;
+  await settle(t, readFreshForm('manual-cleanup', '966', 1)); f.manualClose();
+  assert.equal(freshFormState(1).status, 'idle'); assert.equal(f.listeners.size, 0);
+});
+
+test('an apply that had nothing to do is not a failure', () => {
+  assert.equal(ppApplyStatus(0, 0, 7), 'applied');
+  assert.equal(ppApplyStatus(3, 0, 2), 'applied');
+  assert.equal(ppApplyStatus(2, 1, 0), 'partial');
+  assert.equal(ppApplyStatus(0, 1, 0), 'failed');
+  assert.equal(ppApplyStatus(0, 0, 0), 'failed');
+});
+
+test('a lane failure names the step and never echoes the admin session key', () => {
+  assert.match(ppLaneFailure('order', new Error('Read timed out')), /order step did not answer within 90 seconds/);
+  assert.match(ppLaneFailure('fill', new Error('Read timed out'), 200), /fill step did not answer within 200 seconds/);
+  const thrown = ppLaneFailure('fill', new Error('TypeError: cannot read x at ' + full));
+  assert.match(thrown, /fill step stopped with a script error/);
+  assert.doesNotMatch(thrown, /PRIVATE_SESSION/);
+  assert.match(thrown, /key\/\[redacted\]/);
+  assert.match(ppLaneFailure('remove', new Error('')), /remove step stopped with a script error\./);
+  assert.doesNotMatch(ppLaneFailure('fill', 'x'.repeat(400)), /x{300}/);
+});
+
+test('fresh messages reject non-dashboard senders before browser or settings access', async t => {
+  const f = fixture(t);
+  for (const type of ['READ_PP_FRESH_FORM', 'CANCEL_PP_FRESH_FORM', 'GET_PP_FRESH_FORM_STATE']) {
+    for (const senderUrl of [full, 'chrome-extension://other/dashboard.html', 'chrome-extension://fixture/sidepanel.html']) {
+      let response: PpFreshFormResponse | undefined;
+      assert.equal(handleUiMessage({ type, requestId: 'guard', entityId: '966' }, { senderUrl, senderFrameId: 0, sendResponse: raw => { response = raw as PpFreshFormResponse; } }), true);
+      assert.equal(response?.status, 'unavailable');
+    }
+  }
+  assert.equal(f.created.length, 0); assert.equal(f.removed.length, 0);
+});
+
+
+test('explicit exact-record address choice works with multiple open references and rejects a stale choice', async t => {
+  const f = fixture(t, { scenario: 'multiple-sources' });
+  const selection = { tabId: 88, selectionToken: await ppTabSelectionToken({ id: 88, url: full } as chrome.tabs.Tab) };
+  const response = await readFreshForm('selected-reference', '966', 1, 'exact-record', selection);
+  assert.equal(response.status, 'ok'); assert.equal(response.source, 'fresh-magento-form-load');
+  assert.equal(f.created.length, 1); assert.deepEqual(f.removed, [77]);
+  selection.selectionToken = 'a'.repeat(64);
+  const stale = await readFreshForm('stale-reference', '966', 1, 'exact-record', selection);
+  assert.equal(stale.status, 'unavailable'); assert.equal(f.created.length, 1);
+});
+
+// PP429 is UNCERTAIN (possibly partially applied) and PP601 is protected: Apply never touches them.
+const applyRows = [{ face: '1 Face', magentoFace: 'Face 1', technique: 'Laser Metal', catalogueId: '11' }];
+const changers = new Set<unknown>([applyPpPlanRows, removePpItemRows, placePpItemRows, activatePpOptionsTab]);
+
+test('background Apply refuses an unconfirmed request, PP429, PP601 and a missing code before any tab', async t => {
+  const f = fixture(t);
+  const cases: Array<[unknown, string, RegExp]> = [
+    [{ ppCode: '430' }, '966', /needs your confirmation/],
+    [{ ppCode: '430', confirm: 1 }, '966', /needs your confirmation/],
+    [{ ppCode: '429', confirm: true }, '966', /PP429 is UNCERTAIN/],
+    [{ ppCode: 'PP0601', confirm: true }, '966', /PP601 is protected/],
+    [{ ppCode: ' ', confirm: true }, '966', /paired Notion PP code is missing/],
+    [{ ppCode: '430', confirm: true }, '429', /Magento entity 429 is a protected PP record/],
+    [{ ppCode: '430', confirm: true }, '601', /Magento entity 601 is a protected PP record/],
+  ];
+  for (const [gate, entity, reason] of cases) {
+    for (const mode of ['add', 'remove', 'order', 'rebuild'] as const) {
+      const response = await applyPpPlan('apply-1', entity, undefined, 'exact-record', undefined, applyRows, mode, gate as any, true);
+      assert.equal(response.status, 'invalid');
+      assert.match(response.reason, reason);
+      assert.equal(response.keptOpen, false);
+    }
+  }
+  assert.equal(f.created.length, 0); assert.equal(f.queries.length, 0); assert.equal(f.injected.length, 0);
+});
+
+for (const [title, code] of [['PP 429 Aventais', '429'], ['AS>PP0601_CANETAS', '601']] as const) {
+  test(`background Apply closes the helper when the Magento form title names PP${code}, before any change`, async t => {
+    const f = fixture(t);
+    f.nativeData.general.option_title = title;
+    const response = await settle(t, applyPpPlan('apply-2', '966', undefined, 'exact-record', undefined, applyRows, 'add', { ppCode: '430', confirm: true }, true));
+    assert.equal(response.status, 'invalid');
+    assert.match(response.reason, new RegExp(`the Magento form title names PP${code}`));
+    assert.equal(response.keptOpen, false);
+    assert.deepEqual(f.removed, [77]);
+    assert.equal(f.injected.some(options => changers.has(options.func)), false);
+  });
+}
+
+test('background Apply refuses a helper form it cannot read for its PP code', async t => {
+  const f = fixture(t, { scenario: 'scan-throws' });
+  const response = await settle(t, applyPpPlan('apply-3', '966', undefined, 'exact-record', undefined, applyRows, 'add', { ppCode: '430', confirm: true }, true));
+  assert.equal(response.status, 'unavailable');
+  assert.match(response.reason, /could not be read to check its PP code/);
+  assert.deepEqual(f.removed, [77]);
+  assert.equal(f.injected.some(options => changers.has(options.func)), false);
+});
+
+// The PP Apply/Save lane is switched off for this release. With the switch off the handler answers
+// at once: no storage, tab or script call of any kind.
+const lockedChrome = (allowed: Record<string, unknown> = {}): { touched: string[]; restore: () => void } => {
+  const globals = globalThis as any, previous = globals.chrome, touched: string[] = [];
+  const trap = (path: string): any => new Proxy(() => undefined, {
+    get: (_target, key) => {
+      const next = path ? `${path}.${String(key)}` : String(key);
+      if (next in allowed) return allowed[next];
+      touched.push(next);
+      return trap(next);
+    },
+    apply: () => { touched.push(path + '()'); throw new Error('chrome call while PP writes are off: ' + path); },
+  });
+  globals.chrome = trap('');
+  return { touched, restore: () => { globals.chrome = previous; } };
+};
+
+test('this release ships with the PP Apply/Save lane switched off', () => {
+  // Turning the lane on is a release decision: update this test together with the flag.
+  assert.equal(PP_WRITES_ENABLED, false);
+});
+
+test('background Apply refuses at once while the lane is off, before confirm and PP checks, with zero chrome calls', async () => {
+  const locked = lockedChrome();
+  try {
+    for (const gate of [{ ppCode: '430', confirm: true }, { ppCode: '429', confirm: true }, {}]) {
+      for (const response of [
+        await applyPpPlan('apply-off', '966', undefined, 'exact-record', undefined, applyRows, 'add', gate),
+        await applyPpPlan('apply-off', '966', undefined, 'exact-record', undefined, applyRows, 'remove', gate, false),
+      ]) {
+        assert.equal(response.status, 'invalid');
+        assert.equal(response.reason, PP_WRITES_OFF_REASON);
+        assert.equal(response.keptOpen, false);
+        assert.deepEqual(response.results, []);
+      }
+    }
+    assert.deepEqual(locked.touched, []);
+  } finally { locked.restore(); }
+});
+
+test('the APPLY_PP_PLAN and SAVE_PP_FORM messages are refused while the lane is off, with no tab or script call', async () => {
+  const locked = lockedChrome({ 'runtime': { getURL: () => 'chrome-extension://fixture/dashboard.html' } });
+  try {
+    const send = (message: any): Promise<any> => new Promise(resolve => handleUiMessage(message,
+      { senderUrl: 'chrome-extension://fixture/dashboard.html', senderFrameId: 0, senderTabId: 3, sendResponse: resolve } as any));
+    const applied = await send({ type: 'APPLY_PP_PLAN', requestId: 'apply-msg', entityId: '966', referenceSource: 'exact-record',
+      rows: applyRows, mode: 'add', ppCode: '430', confirm: true });
+    assert.equal(applied.reason, PP_WRITES_OFF_REASON);
+    const saved = await send({ type: 'SAVE_PP_FORM', requestId: 'save-msg', entityId: '966', tabId: 77, rows: applyRows,
+      arrangement: 'append', ppCode: '430', confirm: true });
+    assert.equal(saved.source, 'pp-save');
+    assert.equal(saved.reason, PP_WRITES_OFF_REASON);
+    assert.deepEqual(locked.touched, []);
+  } finally { locked.restore(); }
+});

@@ -1,0 +1,5 @@
+# LF on every OS. sync-toolkit --check compares generated copies byte for byte,
+# so CRLF checkouts on Windows would fail typecheck, check:ui and zip.
+* text=auto eol=lf
+# Windows batch files need CRLF; cmd.exe can misparse LF-only scripts.
+*.cmd text eol=crlf

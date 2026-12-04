@@ -6,3 +6,18 @@ build.log
 typecheck.log
 src/lib/_json_check.json
 src/lib/_test2.txt
+
+# local secrets
+.env
+.env.*
+!.env.example
+
+# local evidence, scratch and session records (removed from the branch 2026-12-03;
+# history kept in tag archive/experimental-2026-12-03)
+/tmp/
+/coordination/
+/records/
+
+# Claude Code: per-PC settings and worktrees
+.claude/settings.local.json
+.claude/worktrees/

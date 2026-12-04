@@ -7,6 +7,12 @@
 // honor this flag, so the pause cannot be bypassed by a stray message.
 export const WRITES_ENABLED = false;
 
+// PP Apply/Save lane (2026-12-04): off until PP429/PP601 entity ids and a live test are done.
+// When false, the background refuses APPLY_PP_PLAN and SAVE_PP_FORM before any other check or tab
+// call, and PP Preview disables its Apply, Save, Remove and Order controls (preview only). The
+// PP429/PP601 guards stay in place for when this is turned back on.
+export const PP_WRITES_ENABLED = false;
+
 // Notion writes (board direction, 2026-10-19): Listing Errors rows may be
 // created only, never updated/deleted/appended. The background handler is the
 // only writer, and every push also requires an explicit `confirm: true` from
@@ -102,3 +108,9 @@ export const ENHANCE_CATEGORY_TREE = true;
 // goes back to the stock strip under the title. The capability is kept intact,
 // so switching it back on re-enables the header placement.
 export const MOVE_PAGE_ACTIONS = false;
+
+// Options Items panel (2026-11-17): the "Grouped UI" panel that replaces the native
+// Options Items table on the custom-option edit page is switched off on request. The
+// native table, its handlers and Save stay exactly as Magento renders them; the panel
+// code is kept intact, so setting this back to true restores both view buttons.
+export const ENHANCE_OPTIONS_ITEMS_UI = false;

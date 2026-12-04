@@ -1,5 +1,7 @@
 # Project handoff — 2026-11-05
 
+> Historical. Superseded on 2026-12-03 by [HANDOFF.md](HANDOFF.md). The feature freeze described here was lifted on 2026-12-03, and `develop` no longer exists.
+
 ## Repository
 
 - GitHub: `ggmbrinde-stack/magento-helper-wxt`

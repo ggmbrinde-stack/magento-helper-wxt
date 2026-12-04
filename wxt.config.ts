@@ -6,9 +6,11 @@ export default defineConfig({
   srcDir: 'src',
   manifest: {
     name: 'BOG Helper',
+    // Public key only: pins the extension ID so unpacked installs keep their
+    // settings across updates. The private key stays outside the repository.
+    key: 'MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAtIVMc99ZzImka2DEmxn+jV7EXklnEX2+W1vp+itiPZHwZeYj/dLbO2hMvw+SZLMnEL/oED6ZbuGkE0UEOWEFeg+p/rBAkJWQjp1zzsoWCqFsQpQRGPFmKp5nrkj5QBYAJIEDmtqVir1+OeySQivHbdGeJTFCGE0KAMJ5RmAUXNUfJjdjP/kdfD+Ce5v2/0Cx0N/8ciLd8Vd9+3jpKGEc0m9u5AZ1SXeL23hwsK73dCSF5Jn8GEU+E0piBW2bvDspPKr6bi8hbc1o0teCiWCLkccPdIrOy4fMXFArlHootuqPzi0YNYV1XIfyF5gcMAmdmSf1ZFcOeLRYXnfQhF/vEQIDAQAB',
     description:
       'BestOfGifts admin helper: reads Notion fix data and assists Magento listing fixes.',
-    version: '0.2.0',
     permissions: [
       'alarms',
       'clipboardWrite',
@@ -58,6 +60,8 @@ export default defineConfig({
       'https://integrate.api.nvidia.com/*',
       'https://api.mistral.ai/*',
       'https://api.openai.com/*',
+      // Drime Cloud API for BOG Studio image storage
+      'https://app.drime.cloud/*',
     ],
     optional_host_permissions: ['https://*/*', 'http://*/*'],
     // The single UI-toolkit stylesheet, loaded as a <link> by ensureUi()

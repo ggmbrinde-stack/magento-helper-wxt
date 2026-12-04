@@ -1,5 +1,7 @@
 import { h, Fragment } from 'preact';
 import { useEffect, useState } from 'preact/hooks';
+import { browser } from 'wxt/browser';
+import { PP_WRITES_ENABLED } from '../../shared/flags';
 // Sections are grouped by the lane that owns them: an audit screen and an
 // automation screen never sit in the same folder, so two agents can work on
 // them without touching one file. `ui/` is the extension's own surfaces.
@@ -14,6 +16,7 @@ import { ModelBridge } from '../sections/automation/ModelBridge';
 import { EnableFlow } from '../sections/ui/EnableFlow';
 import { Overview } from '../sections/ui/Overview';
 import { Settings } from '../sections/ui/Settings';
+import { PpPreview } from '../sections/ui/PpPreview';
 
 export type SectionId =
   | 'overview'
@@ -23,6 +26,7 @@ export type SectionId =
   | 'batch'
   | 'resolver'
   | 'enable'
+  | 'ppPreview'
   | 'images'
   | 'text'
   | 'push'
@@ -48,6 +52,7 @@ const NAV: { group: string; items: SectionDef[] }[] = [
       { id: 'batch', label: 'Run audit', hint: 'Run the full pipeline as steps' },
       { id: 'resolver', label: 'Resolve SKU', hint: 'Product data, variants & Magento links' },
       { id: 'enable', label: 'Enable flow', hint: 'Disabled SKU → sale ready' },
+      { id: 'ppPreview', label: 'PP Preview', hint: PP_WRITES_ENABLED ? 'Compare with Notion; Apply/Save writes to Magento after your confirmation' : 'Compare with Notion; preview only in this version' },
     ],
   },
   {
@@ -141,7 +146,7 @@ export function Dashboard() {
           ))}
         </nav>
         <div class="db-side-foot">
-          v0.2.0 — Listing Errors create-only · Library updates enabled
+          v{browser.runtime.getManifest().version} · Listing Errors create-only · Library updates enabled
         </div>
       </aside>
 
@@ -155,6 +160,7 @@ export function Dashboard() {
           {section === 'batch' ? <Batch /> : null}
           {section === 'resolver' ? <Resolver onOpen={(id) => setSection(id as SectionId)} /> : null}
           {section === 'enable' ? <EnableFlow onOpen={(id) => setSection(id as SectionId)} /> : null}
+          {section === 'ppPreview' ? <PpPreview /> : null}
           {section === 'images' ? <ImageAudit /> : null}
           {section === 'text' ? <TextAudit /> : null}
           {section === 'push' ? <Push /> : null}
