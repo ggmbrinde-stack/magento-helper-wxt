@@ -193,7 +193,7 @@ try {
 
   # 12 remove
   $r = Run $e5 '-Action Remove -Yes'
-  Check 'remove: current and versions gone, logs kept' ($r.Code -eq 0 -and -not (Test-Path "$($e5.Root)\current") -and -not (Test-Path "$($e5.Root)\versions") -and (Test-Path "$($e5.Root)\logs\bog-helper.log") -and $r.Out -match 'Remover \(Remove\)')
+  Check 'remove: current and versions gone, logs kept' ($r.Code -eq 0 -and -not (Test-Path "$($e5.Root)\current") -and -not (Test-Path "$($e5.Root)\versions") -and (Test-Path "$($e5.Root)\logs\bog-helper.log") -and ($r.Out -match 'Remover \(Remove\)' -or $r.Out -match 'já não está carregado'))
   # remove refuses junctions
   $e6 = New-Env; New-ReleasesJson $e6.Rel @('0.2.1'); [void](Run $e6)
   $outside = Join-Path $e6.Dir 'outside'; New-Item -ItemType Directory $outside | Out-Null; Write-Text "$outside\keep.txt" 'keep'
@@ -251,16 +251,19 @@ try {
   # 16 Chrome profile read (fake User Data)
   $e10 = New-Env; New-ReleasesJson $e10.Rel @('0.2.1'); [void](Run $e10)
   $cur10 = Join-Path $e10.Root 'current'
-  New-Item -ItemType Directory -Force "$($e10.Chrome)\Default", "$($e10.Chrome)\Profile 1", "$($e10.Chrome)\Profile 2" | Out-Null
+  New-Item -ItemType Directory -Force "$($e10.Chrome)\Default", "$($e10.Chrome)\Profile 1", "$($e10.Chrome)\Profile 2", "$($e10.Chrome)\Profile 7", "$($e10.Dir)\elsewhere\BOG-Helper\current", "$($e10.Dir)\oldbuild\BOG-Helper\old" | Out-Null
+  foreach ($d in @("$($e10.Dir)\elsewhere\BOG-Helper\current", "$($e10.Dir)\oldbuild\BOG-Helper\old")) { Write-Text "$d\manifest.json" '{"manifest_version":3,"name":"BOG Helper","version":"0.1.0"}' }
   $prefs = @{ extensions = @{ settings = [ordered]@{
         $ExtId = @{ path = $cur10; location = 4; manifest = @{ name = 'BOG Helper' } }
-        'oldoldoldoldoldoldoldoldoldoldol' = @{ path = 'C:\Users\x\Videos\BOG-Helper\old'; location = 4; manifest = @{ name = 'BOG Helper' } }
+        'oldoldoldoldoldoldoldoldoldoldol' = @{ path = "$($e10.Dir)\oldbuild\BOG-Helper\old"; location = 4; manifest = @{ name = 'BOG Helper' } }
         'zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz' = @{ path = 'C:\Secret\OtherExt'; location = 4; manifest = @{ name = 'SecretOtherExtension' } }
       } } }
   Write-Text "$($e10.Chrome)\Default\Preferences" (ConvertTo-Json $prefs -Depth 8)
-  $sec = @{ extensions = @{ settings = @{ $ExtId = @{ path = 'D:\elsewhere\BOG-Helper\current'; location = 4 } } } }
+  $sec = @{ extensions = @{ settings = @{ $ExtId = @{ path = "$($e10.Dir)\elsewhere\BOG-Helper\current"; location = 4; manifest = @{ name = 'BOG Helper' } } } } }
   Write-Text "$($e10.Chrome)\Profile 1\Secure Preferences" (ConvertTo-Json $sec -Depth 8)
   Write-Text "$($e10.Chrome)\Profile 2\Preferences" '{"extensions":{"settings":{}}}'
+  # a stale record as on the real PC: old ID, Secure Preferences only, no name, path missing
+  Write-Text "$($e10.Chrome)\Profile 7\Secure Preferences" (ConvertTo-Json @{ extensions = @{ settings = @{ 'staleoldstaleoldstaleoldstaleol' = @{ path = "$($e10.Dir)\gone\bog-studio\.output\chrome-mv3"; location = 4 } } } } -Depth 8)
   # hold the file open with shared access as Chrome would
   $hold = [IO.File]::Open("$($e10.Chrome)\Default\Preferences", 'Open', 'Read', 'ReadWrite')
   $r = Run $e10 '-Action Check'
@@ -268,8 +271,70 @@ try {
   Check 'chrome scan: profile loading our ID reported with its path' ($r.Out -match "Perfil 'Default' carrega o BOG Helper de: .*current")
   Check 'chrome scan: other path in another profile flagged' ($r.Out -match "Perfil 'Profile 1' carrega a extensão de outra pasta" -or $r.Out -match "Profile 1.*elsewhere")
   Check 'chrome scan: old BOG Helper with another ID flagged' ($r.Out -match 'oldoldoldold' -and $r.Code -eq 3)
+  Check 'chrome scan: stale Secure Preferences record with a missing path is ignored' ($r.Out -notmatch 'staleold' -and $r.Out -notmatch 'Profile 7' -and ((Get-Content -Raw "$($e10.Root)\logs\bog-helper.log") -match 'obsoletos do Chrome ignorados: [1-9]'))
   Check 'chrome scan: nothing about other extensions printed or logged' ($r.Out -notmatch 'Secret' -and ((Get-Content -Raw "$($e10.Root)\logs\bog-helper.log") -notmatch 'Secret'))
   $r = Run $e10 '' "0`n"; Check 'menu warns about the old install' ($r.Out -match 'AVISO: Há uma instalação antiga')
+
+  # 24 chrome rule: a real entry vs stale ones; Secure-Preferences-only needs a name/manifest and an existing path
+  $e19 = New-Env; New-ReleasesJson $e19.Rel @('0.2.1'); [void](Run $e19)
+  New-Item -ItemType Directory -Force "$($e19.Chrome)\Profile 7", "$($e19.Chrome)\Profile 8", "$($e19.Chrome)\Profile 9" | Out-Null
+  $c19 = "$($e19.Root)\current"
+  Write-Text "$($e19.Chrome)\Profile 7\Secure Preferences" (ConvertTo-Json @{ extensions = @{ settings = @{ $ExtId = @{ path = "$($e19.Dir)\gone"; location = 4 } } } } -Depth 8)
+  Write-Text "$($e19.Chrome)\Profile 8\Secure Preferences" (ConvertTo-Json @{ extensions = @{ settings = @{ $ExtId = @{ path = $c19; location = 4 } } } } -Depth 8)
+  Write-Text "$($e19.Chrome)\Profile 9\Preferences" (ConvertTo-Json @{ extensions = @{ settings = @{ $ExtId = @{ path = $c19; location = 4; manifest = @{ name = 'BOG Helper' } } } } } -Depth 8)
+  $r = Run $e19 '-Action Check'
+  Check 'chrome: stale (missing path) entry of our own ID ignored; real ones (Secure-only or Preferences) reported' ($r.Out -notmatch "Profile 7" -and $r.Out -match "Perfil 'Profile 9' carrega" -and $r.Out -match "Perfil 'Profile 8' carrega")
+  Remove-Item "$($e19.Chrome)\Profile 8\Secure Preferences", "$($e19.Chrome)\Profile 9\Preferences" -Force
+  $r = Run $e19 '' "0`n"
+  Check 'menu header: no warning when only a stale record exists' ($r.Out -notmatch 'AVISO')
+  # remove: names the profile that really loads it, otherwise says it is not loaded
+  New-Item -ItemType Directory -Force "$($e19.Chrome)\Profile 3" | Out-Null
+  Write-Text "$($e19.Chrome)\Profile 3\Preferences" (ConvertTo-Json @{ extensions = @{ settings = @{ $ExtId = @{ path = $c19; location = 4; manifest = @{ name = 'BOG Helper' } } } } } -Depth 8)
+  $r = Run $e19 '-Action Remove -Yes'
+  Check 'remove names the profile that loads the extension' ($r.Code -eq 0 -and $r.Out -match 'Falta remover a extensão no Chrome \(perfil: Profile 3\)')
+  $r = Run $e19 '-Action Remove -Yes'
+  Check 'second remove: not installed, nothing changed, no "removido"' ($r.Code -eq 0 -and $r.Out -match 'não está instalado neste computador\. Nada foi alterado' -and $r.Out -notmatch 'removido deste computador' -and -not (Test-Path "$($e19.Root)\BOG-Helper.cmd"))
+  $e20 = New-Env; New-ReleasesJson $e20.Rel @('0.2.1'); [void](Run $e20)
+  New-Item -ItemType Directory -Force "$($e20.Chrome)\Profile 7" | Out-Null
+  Write-Text "$($e20.Chrome)\Profile 7\Secure Preferences" (ConvertTo-Json @{ extensions = @{ settings = @{ 'staleoldstaleoldstaleoldstaleol' = @{ path = "$($e20.Dir)\gone"; location = 4 } } } } -Depth 8)
+  $r = Run $e20 '-Action Remove -Yes'
+  Check 'remove with no profile loading it: says it is no longer loaded, no "Falta remover"' ($r.Code -eq 0 -and $r.Out -match 'já não está carregado em nenhum perfil' -and $r.Out -notmatch 'Falta remover')
+
+  # 24b real Chrome format: unpacked entries only in Secure Preferences, no manifest or name
+  $e22 = New-Env; New-ReleasesJson $e22.Rel @('0.2.1'); [void](Run $e22)
+  $c22 = "$($e22.Root)\current"
+  New-Item -ItemType Directory -Force "$($e22.Chrome)\Profile 11", "$($e22.Chrome)\Profile 12", "$($e22.Chrome)\Profile 13", "$($e22.Dir)\oldbuild\random\old", "$($e22.Dir)\other\ext" | Out-Null
+  Write-Text "$($e22.Dir)\oldbuild\random\old\manifest.json" '{"manifest_version":3,"name":"BOG Helper","version":"0.1.0"}'
+  Write-Text "$($e22.Dir)\other\ext\manifest.json" '{"manifest_version":3,"name":"SecretOtherExtension","version":"1.0"}'
+  Write-Text "$($e22.Chrome)\Profile 11\Secure Preferences" (ConvertTo-Json @{ extensions = @{ settings = @{ $ExtId = @{ path = $c22; location = 4 } } } } -Depth 8)
+  Write-Text "$($e22.Chrome)\Profile 12\Secure Preferences" (ConvertTo-Json @{ extensions = @{ settings = @{
+          'oldnameoldnameoldnameoldnameoldn' = @{ path = "$($e22.Dir)\oldbuild\random\old"; location = 4 }
+          'otherotherotherotherotherotherot' = @{ path = "$($e22.Dir)\other\ext"; location = 4 } } } } -Depth 8)
+  Write-Text "$($e22.Chrome)\Profile 13\Secure Preferences" (ConvertTo-Json @{ extensions = @{ settings = @{ $ExtId = @{ path = $c22; location = 4; disable_reasons = @(1); state = 0 } } } } -Depth 8)
+  $r = Run $e22 '-Action Check'
+  Check 'chrome: Secure-only, name-less entry with an existing path and manifest.json is a real install' ($r.Out -match "Perfil 'Profile 11' carrega o BOG Helper de: .*current")
+  Check 'chrome: old-ID look-alike found by the name in manifest.json on disk' ($r.Out -match "Perfil 'Profile 12': outra instalação do BOG Helper \(id oldnameold")
+  Check 'chrome: unrelated unpacked extension never printed or logged' ($r.Out -notmatch 'Secret|otherother' -and (Get-Content -Raw "$($e22.Root)\logs\bog-helper.log") -notmatch 'Secret|otherother')
+  Check 'chrome: disabled entry reported as disabled, not as not loaded' ($r.Out -match "Perfil 'Profile 13' tem o BOG Helper instalado mas desativado" -and $r.Out -match 'está desativado no perfil')
+  Remove-Item "$($e22.Dir)\oldbuild\random\old\manifest.json" -Force
+  $r = Run $e22 '-Action Check'
+  Check 'chrome: same entry with its manifest.json missing is not reported' ($r.Out -notmatch 'Profile 12')
+  Remove-Item "$($e22.Chrome)\Profile 13" -Recurse -Force
+  $r = Run $e22 '-Action Remove -Yes'
+  Check 'remove names Profile 11 for a Secure-only entry' ($r.Code -eq 0 -and $r.Out -match 'Falta remover a extensão no Chrome \(perfil: Profile 11\)' -and $r.Out -notmatch 'já não está carregado')
+  $e23 = New-Env; New-ReleasesJson $e23.Rel @('0.2.1'); [void](Run $e23); [void](Run $e23 '-Action Remove -Yes')
+  $empty23 = Join-Path $e23.Dir 'empty.json'; Write-Text $empty23 '[]'
+  $r = Run $e23 '-Action Install' $null $empty23
+  Check 'error footer without an installation says just "Nada foi alterado."' ($r.Code -eq 1 -and $r.Out -match 'Nada foi alterado\.' -and $r.Out -notmatch 'instalação existente')
+
+  # 25 GitHub answers with zero usable releases: "nenhuma versão publicada", not "sem ligação"
+  $e21 = New-Env; New-ReleasesJson $e21.Rel @('0.2.1'); [void](Run $e21)
+  $empty21 = Join-Path $e21.Dir 'empty.json'; Write-Text $empty21 '[]'
+  $r = Run $e21 '' "0`n" $empty21
+  Check 'empty release list: header says "nenhuma versão publicada", not "sem ligação"' ($r.Out -match 'Última versão no GitHub: nenhuma versão publicada' -and $r.Out -notmatch 'sem ligação')
+  Check 'empty release list: logged with the same wording' ((Get-Content -Raw "$($e21.Root)\logs\bog-helper.log") -match 'erro=none \(nenhuma versão publicada\)')
+  $r = Run $e21 '-Action Install' $null $empty21
+  Check 'empty release list: install path says no version published' ($r.Code -eq 1 -and $r.Out -match 'Ainda não existe nenhuma versão publicada' -and $r.Out -notmatch 'Sem ligação')
 
   # 17 test-only inputs need BOG_TEST=1
   $e11 = New-Env; $z = New-FixtureZip '0.2.1'; "$(Sha $z)  x" | Set-Content "$($e11.Dir)\z.sha256" -Encoding ascii
@@ -296,8 +361,9 @@ try {
 
   # 20 repair: Chrome-only issues need no swap; with current missing restore the LAST installed, not the highest
   $e10b = New-Env; New-ReleasesJson $e10b.Rel @('0.2.1'); [void](Run $e10b)
-  New-Item -ItemType Directory -Force "$($e10b.Chrome)\Default" | Out-Null
-  Write-Text "$($e10b.Chrome)\Default\Preferences" (ConvertTo-Json @{ extensions = @{ settings = @{ 'oldoldoldoldoldoldoldoldoldoldol' = @{ path = 'C:\x\BOG-Helper\old'; location = 4; manifest = @{ name = 'BOG Helper' } } } } } -Depth 8)
+  New-Item -ItemType Directory -Force "$($e10b.Chrome)\Default", "$($e10b.Dir)\oldbuild\BOG-Helper\old" | Out-Null
+  Write-Text "$($e10b.Chrome)\Default\Preferences" (ConvertTo-Json @{ extensions = @{ settings = @{ 'oldoldoldoldoldoldoldoldoldoldol' = @{ path = "$($e10b.Dir)\oldbuild\BOG-Helper\old"; location = 4; manifest = @{ name = 'BOG Helper' } } } } } -Depth 8)
+  Write-Text "$($e10b.Dir)\oldbuild\BOG-Helper\old\manifest.json" '{"manifest_version":3,"name":"BOG Helper","version":"0.1.0"}'
   $stamp = (Get-Item "$($e10b.Root)\current\manifest.json").LastWriteTimeUtc
   $r = Run $e10b '-Action Repair -Yes'
   Check 'repair with Chrome-only issues: hint, no swap' ($r.Code -eq 0 -and $r.Out -match 'problemas encontrados são no Chrome' -and $r.Out -notmatch 'A repor' -and $r.Out -notmatch 'descarregar' -and (Get-Item "$($e10b.Root)\current\manifest.json").LastWriteTimeUtc -eq $stamp -and -not (Test-Path "$($e10b.Root)\state.json.new")) $r.Out

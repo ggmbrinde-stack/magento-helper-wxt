@@ -308,7 +308,7 @@ function Get-Releases([int]$Timeout = 20, [bool]$Retry = $false) {
   }
   $script:Remote = $res
   $script:RemoteLoaded = $true
-  Write-Log ("GitHub: ok=" + $res.Ok + " erro=" + $res.Error + " versões=" + $res.Items.Count)
+  Write-Log ("GitHub: ok=" + $res.Ok + " erro=" + $res.Error + $(if ($res.Error -eq 'none') { ' (nenhuma versão publicada)' } elseif ($res.Error -eq 'offline') { ' (sem ligação)' } else { '' }) + " versões=" + $res.Items.Count)
   if ($res.Ok) { Invoke-SelfUpdate $res.Items[0] }
   return $res
 }
@@ -449,8 +449,10 @@ function Get-ChromeScan {
   try { Add-Type -AssemblyName System.Web.Extensions } catch {}
   $ser = New-Object System.Web.Script.Serialization.JavaScriptSerializer
   $ser.MaxJsonLength = [int]::MaxValue
+  $res.Stale = 0
   foreach ($prof in (Get-ChildItem -LiteralPath $ud -Directory -ErrorAction SilentlyContinue)) {
-    $seen = @{}
+    # Merge both preference files per extension id, then decide what is a real unpacked install.
+    $entries = @{}
     foreach ($fn in @('Preferences', 'Secure Preferences')) {
       $f = Join-Path $prof.FullName $fn
       if (-not (Test-Path -LiteralPath $f)) { continue }
@@ -460,18 +462,42 @@ function Get-ChromeScan {
         if ($settings -isnot [System.Collections.IDictionary]) { continue }
         foreach ($id in @($settings.Keys)) {
           $e = $settings[$id]
-          $path = [string](Get-Key $e 'path')
-          if ($id -eq $ExtId) {
-            if (-not $seen.ContainsKey("L|$path")) { $seen["L|$path"] = 1; $res.Loaded += [pscustomobject]@{ Profile = $prof.Name; Path = $path } }
-            continue
-          }
-          $name = [string](Get-Key (Get-Key $e 'manifest') 'name')
-          $unpacked = ((Get-Key $e 'location') -eq 4)
-          if (($name -match 'BOG Helper|Magento Helper') -or ($unpacked -and $path -match 'BOG-Helper|magento-helper|bog-studio')) {
-            if (-not $seen.ContainsKey("O|$id|$path")) { $seen["O|$id|$path"] = 1; $res.Others += [pscustomobject]@{ Profile = $prof.Name; Id = $id; Path = $path } }
+          if (-not $entries.ContainsKey($id)) { $entries[$id] = @{ Path = ''; Name = ''; HasManifest = $false; InPrefs = $false; Unpacked = $false; Disabled = $false } }
+          $m = $entries[$id]
+          $p = [string](Get-Key $e 'path'); if ($p -and -not $m.Path) { $m.Path = $p }
+          $mf = Get-Key $e 'manifest'
+          if ($mf -is [System.Collections.IDictionary]) { $m.HasManifest = $true; $n = [string](Get-Key $mf 'name'); if ($n -and -not $m.Name) { $m.Name = $n } }
+          if ($fn -eq 'Preferences') { $m.InPrefs = $true }
+          if ((Get-Key $e 'location') -eq 4) { $m.Unpacked = $true }
+          $st = Get-Key $e 'state'
+          if ($null -ne $st -and ($st -is [int] -or $st -is [long]) -and $st -eq 0) { $m.Disabled = $true }
+          $dr = Get-Key $e 'disable_reasons'
+          if ($null -ne $dr) {
+            if (($dr -is [int] -or $dr -is [long]) -and $dr -gt 0) { $m.Disabled = $true }
+            elseif ($dr -isnot [string] -and $dr -is [System.Collections.IEnumerable] -and @($dr).Count -gt 0) { $m.Disabled = $true }
           }
         }
       } catch { $res.Errors++; $res.LastErr = $_.Exception.Message }
+    }
+    foreach ($id in $entries.Keys) {
+      $m = $entries[$id]
+      $isOurs = ($id -eq $ExtId)
+      $looksBog = ($m.Name -match 'BOG Helper|Magento Helper') -or ($m.Unpacked -and $m.Path -match 'BOG-Helper|magento-helper|bog-studio')
+      # Real unpacked install: the path is a folder that holds a manifest.json (Chrome keeps no manifest or
+      # name for unpacked extensions any more, and may list them only in Secure Preferences).
+      $mfPath = $null
+      try { if ($m.Path -and (Test-Path -LiteralPath $m.Path -PathType Container)) { $c = Join-Path $m.Path 'manifest.json'; if (Test-Path -LiteralPath $c -PathType Leaf) { $mfPath = $c } } } catch {}
+      if (-not $isOurs -and -not $looksBog) {
+        # An unrelated unpacked extension: only its manifest name decides, and nothing about it is kept unless it is BOG Helper.
+        if ($m.Unpacked -and $mfPath) {
+          $mj = Read-Json $mfPath
+          if ($mj -and ([string]$mj.name) -match 'BOG Helper|Magento Helper') { $looksBog = $true }
+        }
+        if (-not $looksBog) { continue }
+      }
+      if (-not $mfPath) { $res.Stale++; continue }
+      if ($isOurs) { $res.Loaded += [pscustomobject]@{ Profile = $prof.Name; Path = $m.Path; Disabled = $m.Disabled } }
+      else { $res.Others += [pscustomobject]@{ Profile = $prof.Name; Id = $id; Path = $m.Path; Disabled = $m.Disabled } }
     }
   }
   return $res
@@ -517,11 +543,17 @@ function Invoke-Check([bool]$Quiet = $false) {
     Say ''; Say 'Perfis do Chrome (só leitura)' 'Cyan'
     if (-not $scan.Exists) { Say '  Não encontrei a pasta de dados do Chrome.' }
     elseif ($scan.Loaded.Count -eq 0) { Say '  Nenhum perfil tem o BOG Helper carregado (ainda não foi carregado, ou foi removido).' 'Yellow' }
-    else { foreach ($l in $scan.Loaded) { Say "  [OK]  Perfil '$($l.Profile)' carrega o BOG Helper de: $($l.Path)" 'Green' } }
+    else {
+      foreach ($l in $scan.Loaded) {
+        if ($l.Disabled) { Say "  [!!]  Perfil '$($l.Profile)' tem o BOG Helper instalado mas desativado (pasta: $($l.Path))" 'Yellow' }
+        else { Say "  [OK]  Perfil '$($l.Profile)' carrega o BOG Helper de: $($l.Path)" 'Green' }
+      }
+    }
     foreach ($o in $scan.Others) { Say "  [!!]  Perfil '$($o.Profile)': outra instalação do BOG Helper (id $($o.Id)): $($o.Path)" 'Yellow' }
     if ($scan.Errors) { Say '  Alguns ficheiros de preferências não puderam ser lidos.' }
   }
   foreach ($l in $scan.Loaded) {
+    if ($l.Disabled) { & $bc "O BOG Helper está desativado no perfil '$($l.Profile)': ative-o em chrome://extensions." }
     $same = $true
     try { $same = ([IO.Path]::GetFullPath($l.Path).TrimEnd('\') -ieq [IO.Path]::GetFullPath($Current).TrimEnd('\')) } catch {}
     if (-not $same) {
@@ -538,7 +570,7 @@ function Invoke-Check([bool]$Quiet = $false) {
       Say 'Remova a instalação antiga em chrome://extensions e deixe só a que carrega a pasta "current".'
     }
   }
-  Write-Log ("verificação: " + $issues.Count + " problema(s)")
+  Write-Log ("verificação: " + $issues.Count + " problema(s); registos obsoletos do Chrome ignorados: " + $scan.Stale)
   return @{ Issues = $issues; FileIssues = $fileIssues; ChromeIssues = $chromeIssues; Version = $curVer; Scan = $scan }
 }
 
@@ -863,7 +895,9 @@ function Invoke-RepairAction {
   return 0
 }
 function Invoke-RemoveAction {
-  if (-not (Test-Path -LiteralPath $Root)) { Say 'Nada para remover.'; return 0 }
+  $present = @('current', 'versions', 'state.json', 'BOG-Helper.cmd') | Where-Object { Test-Path -LiteralPath (Join-Path $Root $_) }
+  if (-not (Test-Path -LiteralPath $Root) -or -not $present) { Say 'O BOG Helper não está instalado neste computador. Nada foi alterado.'; return 0 }
+  $pre = Get-ChromeScan
   Say ''
   Say "Vai apagar a instalação e as versões guardadas em $Root (o ficheiro de registo (log) fica)." 'Yellow'
   if (-not (Confirm-Action 'Remover o BOG Helper deste computador?')) { Say 'Cancelado.'; return 0 }
@@ -880,7 +914,12 @@ function Invoke-RemoveAction {
   Write-Log 'BOG Helper removido'
   Say ''
   Say 'BOG Helper removido deste computador.' 'Green'
-  Say 'Falta remover a extensão no Chrome: em chrome://extensions, clique em "Remover (Remove)" no BOG Helper.'
+  if ($pre.Loaded.Count) {
+    $profs = @($pre.Loaded | ForEach-Object { $_.Profile } | Select-Object -Unique) -join ', '
+    Say "Falta remover a extensão no Chrome (perfil: $profs): em chrome://extensions, clique em ""Remover (Remove)"" no BOG Helper."
+  } else {
+    Say 'O BOG Helper já não está carregado em nenhum perfil do Chrome.'
+  }
   return 0
 }
 function Invoke-OpenFolder {
@@ -907,7 +946,7 @@ function Invoke-Action([scriptblock]$block) {
         Say "  $Root"
         Say '  Fale com quem gere a extensão.' 'Red'
       } else {
-        Say 'Nada foi alterado na instalação existente.' 'Red'
+        Say 'Nada foi alterado.' 'Red'
       }
     }
     Write-Log "erro: $msg"
@@ -934,7 +973,7 @@ function Show-Menu {
       Write-Host ''
       Write-Host '  BOG Helper' -ForegroundColor Cyan
       Write-Host ("  Versão instalada: " + $(if ($installed) { $installed } else { 'nenhuma' }))
-      Write-Host ("  Última versão no GitHub: " + $(if ($latest) { $latest } else { 'sem ligação' }) + $(if ($update) { '  (há atualização)' } else { '' }))
+      Write-Host ("  Última versão no GitHub: " + $(if ($latest) { $latest } elseif ($r.Error -eq 'none') { 'nenhuma versão publicada' } elseif ($r.Error -eq 'ratelimit') { 'limite de pedidos do GitHub' } else { 'sem ligação' }) + $(if ($update) { '  (há atualização)' } else { '' }))
       foreach ($n in $notes) { Write-Host "  AVISO: $n" -ForegroundColor Yellow }
       Write-Host ''
     }
@@ -993,7 +1032,7 @@ try {
   Write-Log "início (ação: $(if ($Action) { $Action } else { 'menu' }))"
   try {
     Invoke-Recovery
-    if ($Action -ne 'Check') { Invoke-Migration; Invoke-SelfPlacement }
+    if ($Action -ne 'Check' -and $Action -ne 'Remove') { Invoke-Migration; Invoke-SelfPlacement }
   } catch {
     $kind = $_.Exception.Data['bog']
     Write-Host ''
