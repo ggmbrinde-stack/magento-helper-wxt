@@ -112,6 +112,7 @@ files or reading docs) that nobody needs to talk to; its result goes into your o
 | Complex Coding | `coder.md` | Opus 5.5 | high | Critical paths (QA 3) |
 | Reviewer | `reviewer.md` | Opus 5.5 | medium | Read-only review after QA 2-3 changes |
 | Release | `release.md` | Opus 5.5 | medium | `main`, tags, releases, repo settings; release days only |
+| REA | `rea.md` | Opus 5.5 | medium | Read-only runtime evidence on live pages (REA MCP, Claude in Chrome); on demand |
 
 A session cannot start another at a higher effort than its own: start Complex Coding, then raise its
 effort with the user's approval. Archiving a session also archives the idle sessions nested under it.
@@ -124,6 +125,7 @@ A project specialist (for example Magento/PP) and a UI/UX chat are added only wh
 | **Command Center** | Markdown (`*.md`, `docs/**`) outside `src/`, `tests/`, `scripts/`; `.claude/**`, `.codex/**`, `.gitignore`, `.gitattributes`; commits and pushes on `experimental` with the user's yes | Large code changes when a specialist fits; `main`, tags, releases |
 | **Coding / Complex Coding** | `src/**`, `tests/**`, `scripts/**`, `public/**`, `wxt.config.ts`, `tsconfig.json`, `package.json` and `package-lock.json` except their `version` field (dependency changes need approval) | Docs, CI, the version field, Git |
 | **Reviewer** | Nothing (read-only by instruction; it still has a shell) | Edits, Git writes |
+| **REA** | Nothing in the repo; evidence in `C:\Users\User\Videos\GGM\evidence\rea\` | Edits, Git writes, Magento or Notion changes, logins |
 | **Release** | `main`, tags, GitHub releases and repo settings (each with the user's yes); `.github/workflows/**`; at release time the `version` in `package.json` and `package-lock.json` | Product code, docs other than release notes in the PR |
 
 Coding and Complex Coding are one role at two levels: the Command Center gives a task to exactly one
