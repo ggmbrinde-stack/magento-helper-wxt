@@ -266,17 +266,59 @@ export function ppPreviewRows(desired: PpCatalogResponse, current: ScanPpDraftRe
   ];
 }
 
-/** Notion body tables pair a face label with the options written for that face. */
-export function ppLocationRows(definition: PpCatalogDefinition): Array<{ face: string; options: string[] }> {
+export interface PpLocationTables {
+  rows: Array<{ face: string; options: string[] }>;
+  /** Every "Face / local" header in the body. */
+  tables: number;
+  /** Tables skipped because they sit under an Old heading. */
+  oldTables: number;
+  /** Whether a table was used for the rows. */
+  used: boolean;
+}
+
+export const PP_IGNORED_LOCATION_TABLE_WARNING = 'The Notion body has more than one "Face / local" table. ' +
+  'Only one is used for the plan, the order check and the extra copies: the first one that is not under an Old heading. ' +
+  'The others were ignored (on converted pages that is the Old table).';
+
+export const PP_OLD_ONLY_LOCATION_TABLE_WARNING = 'The Notion body has only an Old "Face / local" table. ' +
+  'Nothing from Old is planned, so there are no location rows to compare.';
+
+/**
+ * The section a body line opens. Converted pages head their tables "New (proposta)" and
+ * "Old (original)", but other lines can sit between that heading and the table (a callout under
+ * New, "Locais e personalização" under Old), so the section is the last line that starts with
+ * New or Old, not simply the last line before the table.
+ */
+const ppSectionOf = (line: string): 'new' | 'old' | null => {
+  const match = /^(new|old)\b/i.exec(line.trim());
+  return match ? (match[1]!.toLowerCase() as 'new' | 'old') : null;
+};
+
+/**
+ * Notion body tables pair a face label with the options written for that face. Only one
+ * "Face / local" table counts: the first one that is not under an Old heading. Converted pages
+ * carry a New table and an Old one, and merging them would plan the Old options as well. A body
+ * with only an Old table gives no rows. Rows of the same face inside the used table are merged.
+ */
+export function ppLocationTables(definition: PpCatalogDefinition): PpLocationTables {
   const rows: Array<{ face: string; options: string[] }> = [];
   const index = new Map<string, number>();
-  let inTable = false, columns = 0;
+  let inTable = false, columns = 0, tables = 0, oldTables = 0, used = false, done = false;
+  let section: 'new' | 'old' | null = null;
   for (const line of definition.body) {
     const text = String(line);
     const cut = text.indexOf('|');
-    if (cut < 0) { inTable = false; continue; }
+    if (cut < 0) { inTable = false; section = ppSectionOf(text) ?? section; continue; }
     const face = text.slice(0, cut).trim();
-    if (ppNormal(face) === 'facelocal') { columns = text.split('|').length; inTable = true; continue; }
+    if (ppNormal(face) === 'facelocal') {
+      tables += 1;
+      inTable = false;
+      if (done) continue;
+      if (section === 'old') { oldTables += 1; continue; }
+      // Rows stop at the end of this table; any later table is counted and ignored.
+      if (used) { done = true; continue; }
+      used = true; columns = text.split('|').length; inTable = true; continue;
+    }
     if (!inTable) continue;
     if (!face) continue;
     // Option labels carry their own pipe ("... BLOCOS PEQUENOS | OUTROS"), so the row cannot be
@@ -294,7 +336,32 @@ export function ppLocationRows(definition: PpCatalogDefinition): Array<{ face: s
     if (existing === undefined) { index.set(key, rows.length); rows.push({ face, options }); }
     else rows[existing]!.options.push(...options);
   }
-  return rows;
+  return { rows, tables, oldTables, used };
+}
+
+export function ppLocationRows(definition: PpCatalogDefinition): Array<{ face: string; options: string[] }> {
+  return ppLocationTables(definition).rows;
+}
+
+/** How many "Face / local" location tables the Notion body holds. */
+export function ppLocationTableCount(definition: PpCatalogDefinition): number {
+  return ppLocationTables(definition).tables;
+}
+
+/**
+ * The reference with definition-level warnings added when a location table was ignored or only
+ * an Old one exists. The warning list is copied, never changed in place.
+ */
+export function ppWithLocationWarnings(desired: PpCatalogResponse): PpCatalogResponse {
+  const definition = desired.definition;
+  if (!definition) return desired;
+  const found = ppLocationTables(definition);
+  const add: string[] = [];
+  if (!found.used && found.oldTables > 0) add.push(PP_OLD_ONLY_LOCATION_TABLE_WARNING);
+  else if (found.tables > 1) add.push(PP_IGNORED_LOCATION_TABLE_WARNING);
+  const missing = add.filter(warning => !definition.warnings.includes(warning));
+  if (!missing.length) return desired;
+  return { ...desired, definition: { ...definition, warnings: [...definition.warnings, ...missing] } };
 }
 
 /** Lowercase letters and digits only, so accents, spaces and punctuation do not block a match. */

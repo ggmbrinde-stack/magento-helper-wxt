@@ -73,6 +73,12 @@ function count(value: unknown): number | null {
     ? prop.number : null;
 }
 
+/**
+ * Media blocks hold a file or a link, not body text, so having no text line is expected and does
+ * not make the body partial. Unsupported blocks, unreadable rich text and the caps still do.
+ */
+const MEDIA_BLOCKS: readonly string[] = ['image', 'file', 'pdf', 'video', 'audio', 'embed', 'bookmark'];
+
 /** Only the selected page's body, with explicit coverage limits and no inference. */
 async function readBody(token: string, pageId: string): Promise<{ lines: string[]; partial: boolean }> {
   const lines: string[] = [];
@@ -92,9 +98,9 @@ async function readBody(token: string, pageId: string): Promise<{ lines: string[
         const value = record(block[String(block.type)]);
         let line = text(value.rich_text);
         if (typeof block.type !== 'string' || ('rich_text' in value && line === null)) partial = true;
-        // Only known containers and dividers can legitimately omit readable text.
+        // Only known containers, dividers and media blocks can legitimately omit readable text.
         if (block.type === 'unsupported' || (line === null && block.type !== 'table_row' &&
-          !['table', 'column_list', 'column', 'divider'].includes(String(block.type)))) partial = true;
+          !['table', 'column_list', 'column', 'divider', ...MEDIA_BLOCKS].includes(String(block.type)))) partial = true;
         if (block.type === 'table_row' && !Array.isArray(value.cells)) partial = true;
         if (block.type === 'table_row' && Array.isArray(value.cells)) {
           const cells = value.cells.map(cellText);

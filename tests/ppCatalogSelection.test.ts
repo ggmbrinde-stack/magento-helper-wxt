@@ -5,6 +5,8 @@ import { act } from 'preact/test-utils';
 // @ts-expect-error - untyped transitive dependency
 import { JSDOM } from 'jsdom';
 import { PpPreview } from '../src/dashboard/sections/ui/PpPreview';
+import { PpBatchWork, ppPreviewBatchResult, type PpBatchResult } from '../src/dashboard/sections/ui/PpBatchWork';
+import { PP_IGNORED_LOCATION_TABLE_WARNING } from '../src/dashboard/sections/ui/ppPreviewModel';
 import { catalogProblems, loadPpIndex } from '../src/dashboard/sections/ui/ppPreviewModel';
 import { handleAuditMessage } from '../src/entrypoints/background/routers/audit';
 import type { PpCatalogIndexRow, PpCatalogResponse } from '../src/shared/ppCatalog';
@@ -383,7 +385,7 @@ test('the batch tab queues the ticked codes and hands each one to the single-PP 
     const tab = (text: string) => Array.from(f.root.querySelectorAll<HTMLElement>('[role="tab"]'))
       .find(node => node.textContent!.startsWith(text))!;
     act(() => tab('Batch progress').click());
-    assert.match(f.root.textContent!, /Batch progress 0 of 2 saved/);
+    assert.match(f.root.textContent!, /Batch progress 0 of 2 previewed/);
     assert.match(f.root.textContent!, /2 queued/);
     assert.match(f.root.textContent!, /2 left/);
     // The current code is the first queued one, and it is only a handoff, never a write.
@@ -436,4 +438,109 @@ test('with the PP lane switched off, Preview still works and every Apply, Save, 
     // Preview itself stays usable.
     assert.equal(named(/^Refresh$/)[0]!.disabled, false);
   } finally { f.close(); }
+});
+
+const tabNamed = (root: HTMLElement, text: string) => Array.from(root.querySelectorAll<HTMLElement>('[role="tab"]'))
+  .find(node => node.textContent!.startsWith(text))!;
+const queueStatus = (root: HTMLElement) => Array.from(root.querySelectorAll('tbody tr'))
+  .map(tr => [tr.children[1]!.textContent, tr.children[4]!.querySelector('.db-pill')!.textContent]);
+
+test('a successful preview marks the code it ran for as Previewed, and the queue moves on while writes are off', async () => {
+  const f = fixture();
+  try {
+    await f.prepare();
+    f.click('Preview selected PP');
+    // A converted page with a New and an Old table: the reference carries the ignored-table warning.
+    await f.resolve('FETCH_PP_PREVIEW_CATALOG', { ...desired(), definition: { ...desired().definition!, body: [
+      'Face / local | Opções', 'Face 1 | Laser Metal', 'Face / local | Opções', 'Face 1 | Tampografia'] } });
+    const request = f.pending.find(p => p.message.type === 'READ_PP_FRESH_FORM')!.message;
+    await f.resolve('READ_PP_FRESH_FORM', fresh(request.requestId));
+    assert.ok(f.root.textContent!.includes(PP_IGNORED_LOCATION_TABLE_WARNING));
+    assert.match(f.root.textContent!, /Notion reference details and warnings \(2\)/);
+    // Choosing another code afterwards does not move the mark to it.
+    f.change('Selected Notion record', row(2).pageId!);
+    act(() => tabNamed(f.root, 'Batch progress').click());
+    assert.match(f.root.textContent!, /Batch progress 1 of 2 previewed/);
+    assert.deepEqual(queueStatus(f.root), [[' 0049 ', 'Previewed'], ['50', 'Waiting']]);
+    assert.match(f.root.textContent!, /Previewed with incomplete coverage\. Nothing was changed\./);
+    // Preview only: a previewed code is done, so the current code moves on to the next one.
+    assert.match(f.root.textContent!, /1 previewed/);
+    assert.match(f.root.textContent!, /1 left/);
+    assert.match(f.root.textContent!, /PP 50/);
+    assert.match(f.root.textContent!, /Apply and Save are switched off in this version, so a code is done once it is previewed/);
+    assert.doesNotMatch(f.root.textContent!, /preview, apply, order and save/);
+    f.noWrites();
+  } finally { f.close(); }
+});
+
+test('a preview that does not complete records nothing in the queue', async () => {
+  const f = fixture();
+  try {
+    await f.prepare();
+    f.click('Preview selected PP');
+    await f.resolve('FETCH_PP_PREVIEW_CATALOG', { status: 'not-found', code: ' 0049 ', checkedAt: '2026-11-16T10:00:00Z', reason: 'No catalogue record matched' });
+    act(() => tabNamed(f.root, 'Batch progress').click());
+    assert.match(f.root.textContent!, /Batch progress 0 of 2 previewed/);
+    assert.deepEqual(queueStatus(f.root), [[' 0049 ', 'Waiting'], ['50', 'Waiting']]);
+  } finally { f.close(); }
+});
+
+test('the picked queue row is kept by page id when codes are ticked or unticked', () => {
+  const dom = new JSDOM('<!doctype html><div id="app"></div>');
+  const previous = new Map<string, PropertyDescriptor | undefined>();
+  for (const key of ['window', 'document', 'Event', 'HTMLElement']) { previous.set(key, Object.getOwnPropertyDescriptor(globalThis, key)); Object.defineProperty(globalThis, key, { configurable: true, value: dom.window[key] }); }
+  const root: HTMLElement = dom.window.document.getElementById('app')!;
+  const [a, b, c] = [row(11, '11'), row(12, '12'), row(13, '13')];
+  const opened: string[] = [];
+  const view = (rows: PpCatalogIndexRow[], results: Record<string, PpBatchResult> = {}) => act(() => render(h(PpBatchWork, {
+    rows, results, onOpen: r => opened.push(r.code!), onSkip: () => {}, onBrowse: () => {} }), root));
+  const current = () => root.querySelector('section:nth-of-type(2) p strong')!.textContent;
+  const selected = () => root.querySelector('tr.db-row--selected')!.children[1]!.textContent;
+  const pickRow = (code: string) => act(() => Array.from(root.querySelectorAll<HTMLElement>('tbody tr'))
+    .find(tr => tr.children[1]!.textContent === code)!.click());
+  try {
+    view([a, b, c]);
+    assert.match(current()!, /^11 /);
+    pickRow('12');
+    assert.match(current()!, /^12 /);
+    // Unticking 11 shifts every position; the current code stays PP 12 instead of jumping to 13.
+    view([b, c]);
+    assert.match(current()!, /^12 /); assert.equal(selected(), '12');
+    view([a, b, c]);
+    assert.match(current()!, /^12 /); assert.equal(selected(), '12');
+    pickRow('13');
+    // Unticking 12 leaves 13 at position 1: it stays the current code.
+    view([a, c]);
+    assert.match(current()!, /^13 /); assert.equal(selected(), '13');
+    act(() => Array.from(root.querySelectorAll('button')).find(x => x.textContent === 'Open this code in Single progress')!.click());
+    assert.deepEqual(opened, ['13']);
+    // A picked code that leaves the queue falls back to the first open one.
+    view([a, b]);
+    assert.match(current()!, /^11 /);
+    pickRow('11');
+    // A picked row stays current even when it is done; Next code moves past the finished ones.
+    view([a, b, c], { [a.pageId!]: { status: 'previewed', note: 'Previewed. Nothing was changed.', at: 1 } });
+    assert.match(current()!, /^11 /, 'the picked row is still 11 by id');
+    act(() => Array.from(root.querySelectorAll('button')).find(x => x.textContent === 'Next code')!.click());
+    assert.match(current()!, /^12 /);
+    assert.match(root.textContent!, /1 previewed/); assert.match(root.textContent!, /2 left/);
+  } finally {
+    act(() => render(null, root)); dom.window.close();
+    for (const [key, descriptor] of previous) { if (descriptor) Object.defineProperty(globalThis, key, descriptor); else Reflect.deleteProperty(globalThis, key); }
+  }
+});
+
+test('a preview is recorded in the queue only while writes are off, and never over a saved code', () => {
+  const at = 5;
+  const was = (status: PpBatchResult['status']): PpBatchResult => ({ status, note: 'earlier', at: 1 });
+  // Writes off (this release): waiting, applied, attention and skipped become Previewed; saved stays.
+  assert.deepEqual(ppPreviewBatchResult(undefined, 'Previewed.', at), { status: 'previewed', note: 'Previewed.', at });
+  for (const status of ['waiting', 'previewed', 'applied', 'attention', 'skipped'] as const) {
+    assert.equal(ppPreviewBatchResult(was(status), 'Previewed.', at, false)!.status, 'previewed', status);
+  }
+  assert.equal(ppPreviewBatchResult(was('saved'), 'Previewed.', at, false), null);
+  // Writes on: a preview records nothing, so "Applied, unsaved" and "Needs attention" stay visible.
+  for (const previous of [undefined, was('waiting'), was('applied'), was('attention'), was('saved'), was('skipped')]) {
+    assert.equal(ppPreviewBatchResult(previous, 'Previewed.', at, true), null, previous?.status ?? 'none');
+  }
 });

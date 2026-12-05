@@ -32,6 +32,7 @@ async function settle<T>(t: TestContext, promise: Promise<T>): Promise<T> {
 function fixture(t: TestContext, config: {
   code?: string; token?: string; rows?: readonly unknown[]; more?: boolean; schema?: string;
   status?: number; network?: boolean; bodyStatus?: number; cappedBody?: boolean; malformed?: boolean; bodyBlocks?: unknown[];
+  pagedBody?: unknown[];
 } = {}) {
   t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: now += 2_000_000 });
   const globals = globalThis as unknown as Record<string, unknown>;
@@ -55,6 +56,11 @@ function fixture(t: TestContext, config: {
     });
     if (config.bodyStatus) return Response.json({ code: 'restricted_resource' }, { status: config.bodyStatus });
     if (config.bodyBlocks) return Response.json({ results: config.bodyBlocks, has_more: false });
+    // Every body page says there is more, with a new cursor each time, so only the request cap stops it.
+    if (config.pagedBody) {
+      const at = Number(new URL(url).searchParams.get('start_cursor')?.slice(5) ?? '0');
+      return Response.json({ results: config.pagedBody, has_more: true, next_cursor: 'page-' + (at + 1) });
+    }
     if (config.cappedBody) return Response.json({ results: [], has_more: true, next_cursor: 'repeated' });
     if (url.includes(`/blocks/${tableId}/children`)) return Response.json({ results: [{
       type: 'table_row', table_row: { cells: [rich('Face 1 / Face 2'), rich('Distribution unconfirmed')] },
@@ -229,3 +235,41 @@ for (const [code, expected] of [
     }
   });
 }
+
+const media = [
+  { type: 'image', image: { caption: [], type: 'file', file: { url: 'https://files.example/fixture.png' } }, has_children: false },
+  { type: 'file', file: { caption: [], type: 'file', file: { url: 'https://files.example/fixture.csv' }, name: 'fixture.csv' }, has_children: false },
+  { type: 'pdf', pdf: { caption: [], type: 'file', file: { url: 'https://files.example/fixture.pdf' } }, has_children: false },
+  { type: 'video', video: { caption: [], type: 'external', external: { url: 'https://video.example/fixture' } }, has_children: false },
+  { type: 'audio', audio: { caption: [], type: 'external', external: { url: 'https://audio.example/fixture' } }, has_children: false },
+  { type: 'embed', embed: { caption: [], url: 'https://embed.example/fixture' }, has_children: false },
+  { type: 'bookmark', bookmark: { caption: [], url: 'https://bookmark.example/fixture' }, has_children: false },
+];
+
+test('image, file, pdf and other media blocks are expected without text and keep the body complete', async t => {
+  fixture(t, { bodyBlocks: [
+    { type: 'heading_2', heading_2: { rich_text: rich('Imagens') } }, ...media,
+    { type: 'table_row', table_row: { cells: [rich('Face / local'), rich('Opções')] } },
+  ] });
+  const result = await settle(t, loadPpCatalog('49'));
+  assert.equal(result.status, 'found');
+  assert.deepEqual(result.definition!.body, ['Imagens', 'Face / local | Opções']);
+  assert.equal(result.definition!.warnings.some(warning => /coverage/.test(warning)), false);
+});
+
+test('media blocks do not hide unreadable text: a media block beside an unsupported one is still partial', async t => {
+  fixture(t, { bodyBlocks: [...media, { type: 'unsupported', unsupported: {}, has_children: false }] });
+  const result = await settle(t, loadPpCatalog('49'));
+  assert.equal(result.status, 'partial');
+  assert.match(result.definition!.warnings.join(' '), /coverage limit/);
+});
+
+test('the body request cap still makes the body partial, media blocks or not', async t => {
+  const calls = fixture(t, { pagedBody: [...media, { type: 'paragraph', paragraph: { rich_text: rich('Readable line') } }] });
+  const result = await settle(t, loadPpCatalog('49'));
+  assert.equal(result.status, 'partial');
+  assert.equal(calls.filter(call => call.url.includes('/blocks/')).length, 8, 'stopped at the 8-request cap');
+  assert.equal(result.definition!.body.length, 8);
+  assert.match(result.definition!.warnings.join(' '), /coverage limit/);
+  assert.match(result.reason, /incomplete body coverage/);
+});

@@ -8,7 +8,7 @@ import { JSDOM } from 'jsdom';
 import type { PpPreviewTab, ScanPpDraftResponse, RouterContext } from '../src/core/messages';
 import { PP_CATALOG_DATABASE, type PpCatalogResponse } from '../src/shared/ppCatalog';
 import { PpPreview } from '../src/dashboard/sections/ui/PpPreview';
-import { attributeSetConsistency, ppCell, ppExtraCopies, ppFaceRows, ppHandledRows, ppSaveRows, ppLanguage, ppMatchesSearch, ppLocationRows, ppNotionLists, ppApplyPlannedOrder, ppDropRemovedRows, ppMergeReadBack, ppOptionRows, ppOrderCheck, ppPartialMatches, ppPreviewRows, ppSearchMode, ppSearchRows, PP_SEARCH_CAP, ppSnapshotSummary, ppStoreValues, ppUpdatePlan, readPreviewResponses } from '../src/dashboard/sections/ui/ppPreviewModel';
+import { attributeSetConsistency, ppCell, ppExtraCopies, ppFaceRows, ppHandledRows, ppSaveRows, ppLanguage, ppMatchesSearch, ppLocationRows, ppNotionLists, ppApplyPlannedOrder, ppDropRemovedRows, ppMergeReadBack, ppOptionRows, ppOrderCheck, ppPartialMatches, ppPreviewRows, ppSearchMode, ppSearchRows, PP_SEARCH_CAP, ppSnapshotSummary, ppStoreValues, ppUpdatePlan, readPreviewResponses, ppLocationTableCount, ppLocationTables, ppWithLocationWarnings, PP_IGNORED_LOCATION_TABLE_WARNING, PP_OLD_ONLY_LOCATION_TABLE_WARNING } from '../src/dashboard/sections/ui/ppPreviewModel';
 import { isPpPreviewSender, ppPreviewTab } from '../src/entrypoints/background/ppPreview';
 import { handleUiMessage } from '../src/entrypoints/background/routers/ui';
 import { handleAuditMessage } from '../src/entrypoints/background/routers/audit';
@@ -587,4 +587,70 @@ test('the panel places a repeated technique as often as the plan names it', () =
   // With one stored copy the second occurrence has nowhere to go; the other rows keep their order.
   const once = ppApplyPlannedOrder(caixa(['7', '5', '19']), rows);
   assert.deepEqual(ppOptionRows(once).map(option => option.catalogueId), ['19', '5', '7']);
+});
+
+test('only the New "Face / local" table is used, in either order; the Old table is ignored with a warning', () => {
+  // PP429-shaped body as the reader returns it: New first, then Old, each cell's lines kept apart.
+  const newRows = ['Face / local | Opções completas e especificações',
+    'Face 1 | Estamparia - Até A4 - 1 Cor\nDTF - Até A4 (21x29,7cm)\nBordado - Até 600 cm2 - Até 24,5x24,5cm aprox. - A4'];
+  const oldRows = ['Face / local | Opções completas e especificações',
+    'Face 1 | Estamparia - Até A4 - 4 Cores\nDTF - Até A5 (14,8x21,0 cm)\nDTF - Até A4 (21x29,7cm)\nBordado - Até 120 cm2 - Até 11x11cm\nTransfer - Até 126 cm2'];
+  const notion = desired();
+  const newOnly = ['Estamparia - Até A4 - 1 Cor', 'DTF - Até A4 (21x29,7cm)', 'Bordado - Até 600 cm2 - Até 24,5x24,5cm aprox. - A4'];
+  for (const body of [
+    ['New (proposta)', ...newRows, 'Old (original)', ...oldRows],
+    // PP430 as read live (4 Dec 2026): a callout sits between New and its table, and a
+    // "Locais e personalização" heading between Old and its table.
+    ['New (proposta)', 'Para revisão. Proposta preparada com as decisões do responsável.', ...newRows, 'Pendências técnicas',
+      'Old (original)', 'Locais e personalização', ...oldRows, 'Fonte e original do Excel'],
+    // Old before New: the Old table is skipped and the New one is used.
+    ['Old (original)', 'Locais e personalização', ...oldRows, 'New (proposta)', ...newRows],
+    // Two tables back to back, with no heading between them, are still two tables.
+    [...newRows, ...oldRows],
+  ]) {
+    notion.definition = { ...desired().definition!, body };
+    assert.equal(ppLocationTableCount(notion.definition), 2);
+    assert.deepEqual(ppLocationRows(notion.definition), [{ face: 'Face 1', options: newOnly }]);
+    const current = snapshot();
+    current.locations = { state: 'available', truncated: false, identifierGaps: 0, skippedPositions: [], rows: [
+      { position: 0, values: { key_id: 'k1', name: 'Face 1' }, translations: {} } ] };
+    current.catalogue = [{ id: '1', label: 'Estamparia - Até A4 - 4 Cores' }];
+    const plan = ppUpdatePlan(notion, current)!;
+    assert.equal(plan.rows.length, 3, 'the Old options are not planned');
+    assert.deepEqual(plan.rows.map(row => row.technique), newOnly);
+    const warned = ppWithLocationWarnings(notion);
+    assert.notEqual(warned, notion);
+    assert.equal(warned.definition!.warnings.filter(w => w === PP_IGNORED_LOCATION_TABLE_WARNING).length, 1);
+    assert.equal(notion.definition.warnings.includes(PP_IGNORED_LOCATION_TABLE_WARNING), false, 'the input is not changed');
+    assert.equal(ppWithLocationWarnings(warned), warned, 'the warning is added once');
+  }
+  // A body with one location table (PP 42 shape) gets no warning.
+  notion.definition = { ...desired().definition!, body: ['Locais e personalização', ...newRows, 'Notas finais'] };
+  assert.equal(ppLocationTableCount(notion.definition), 1);
+  assert.equal(ppWithLocationWarnings(notion), notion);
+  assert.deepEqual(ppLocationRows(notion.definition), [{ face: 'Face 1', options: newOnly }]);
+});
+
+test('a body with only an Old location table gives no rows and says so', () => {
+  const oldRows = ['Face / local | Opções completas e especificações', 'Face 1 | Estamparia - Até A4 - 4 Cores\nDTF - Até A5 (14,8x21,0 cm)'];
+  const notion = desired();
+  for (const body of [
+    ['Old (original)', ...oldRows],
+    [' old (original) ', 'Locais e personalização', ...oldRows, 'Notas'],
+  ]) {
+    notion.definition = { ...desired().definition!, body };
+    assert.deepEqual(ppLocationTables(notion.definition), { rows: [], tables: 1, oldTables: 1, used: false });
+    assert.deepEqual(ppLocationRows(notion.definition), []);
+    const current = snapshot();
+    current.locations = { state: 'available', truncated: false, identifierGaps: 0, skippedPositions: [], rows: [
+      { position: 0, values: { key_id: 'k1', name: 'Face 1' }, translations: {} } ] };
+    assert.equal(ppUpdatePlan(notion, current), null, 'nothing from Old is planned');
+    const warned = ppWithLocationWarnings(notion);
+    assert.deepEqual(warned.definition!.warnings.slice(-1), [PP_OLD_ONLY_LOCATION_TABLE_WARNING]);
+    assert.equal(warned.definition!.warnings.includes(PP_IGNORED_LOCATION_TABLE_WARNING), false);
+    assert.equal(ppWithLocationWarnings(warned), warned);
+  }
+  // A word that only starts like Old is not an Old heading.
+  notion.definition = { ...desired().definition!, body: ['Older notes', ...oldRows] };
+  assert.equal(ppLocationTables(notion.definition).used, true);
 });

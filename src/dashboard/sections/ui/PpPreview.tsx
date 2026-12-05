@@ -5,8 +5,8 @@ import { PP_WRITES_ENABLED } from '../../../shared/flags';
 import { PP_CATALOG_DATABASE, PpCatalogResponseSchema, type PpCatalogResponse, type PpCatalogIndexRow } from '../../../shared/ppCatalog';
 import { isPpDraftScanResponse } from '../../../entrypoints/background/ppPreview';
 import type { PpOrderDiagnostics } from '../../../page/features/pp-scan/apply';
-import { attributeSetConsistency, catalogProblems, loadPpIndex, ppApplyPlannedOrder, ppCell, ppDropRemovedRows, ppExtraCopies, ppFaceRows, ppMergeReadBack, ppLanguage, ppNotionLists, ppOptionRows, ppOrderCheck, ppPartialMatches, ppPreviewRows, ppSearchMode, ppSearchRows, PP_SEARCH_CAP, ppRemovedVerification, ppReviewLabel, ppSaveRows, ppSavedVerification, ppSnapshotSummary, ppUpdatePlan, PP_STORE_LANGUAGES, type PpIndexLoad } from './ppPreviewModel';
-import { PpBatchWork, type PpBatchResult, type PpBatchStatus } from './PpBatchWork';
+import { attributeSetConsistency, catalogProblems, loadPpIndex, ppApplyPlannedOrder, ppCell, ppDropRemovedRows, ppExtraCopies, ppFaceRows, ppMergeReadBack, ppLanguage, ppNotionLists, ppOptionRows, ppOrderCheck, ppPartialMatches, ppPreviewRows, ppSearchMode, ppSearchRows, PP_SEARCH_CAP, ppRemovedVerification, ppReviewLabel, ppSaveRows, ppSavedVerification, ppSnapshotSummary, ppUpdatePlan, ppWithLocationWarnings, PP_STORE_LANGUAGES, type PpIndexLoad } from './ppPreviewModel';
+import { PpBatchWork, ppPreviewBatchResult, type PpBatchResult, type PpBatchStatus } from './PpBatchWork';
 import { PpReconcile } from './PpReconcile';
 import { ppPlanFaces } from './ppReconcileModel';
 
@@ -178,6 +178,8 @@ export function PpPreview() {
   const read = async (): Promise<void> => {
     if (connection?.status !== 'ready' || !selection || checking || previewJob.current || busy || !chosen || chosenProblem || !paired || !/^[1-9]\d{0,15}$/.test(entityId) || helper.status !== 'idle') return;
     const request = ++generation.current;
+    // The queue entry belongs to the record this read runs for, not to whatever is selected later.
+    const batchId = chosen.pageId;
     const job: PreviewRequest = { id: crypto.randomUUID(), stopped: false }; previewJob.current = job;
     setBusy(true); setResult(null); setApplyState({ phase: 'idle' }); setReadBackAt(null);
     // A fresh read replaces the rows these ticks referred to, so stale ticks cannot be sent
@@ -198,7 +200,7 @@ export function PpPreview() {
         (parsed.data.definition.pageId !== chosen.pageId || parsed.data.definition.code !== chosen.code))) {
         setNotice('The exact detail response does not match the selected Notion record. Cancelling the Magento read.'); return;
       }
-      const desired = parsed.data;
+      const desired = ppWithLocationWarnings(parsed.data);
       if (!['found', 'partial'].includes(desired.status) || !desired.definition) {
         setResult({ desired }); setNotice(desired.reason); return;
       }
@@ -222,6 +224,10 @@ export function PpPreview() {
       if (response.cleanup !== 'failed') setHelper({ status: 'idle' });
       completed = true;
       setResult({ desired, current: response });
+      if (['ok', 'partial'].includes(response.status)) {
+        rememberPreview(batchId, response.status === 'partial' || desired.status === 'partial'
+          ? 'Previewed with incomplete coverage. Nothing was changed.' : 'Previewed. Nothing was changed.');
+      }
       setNotice(referenceSource === 'current-draft' ? 'Manual pairing only. CURRENT OPEN-PAGE DRAFT includes unsaved edits, not a fresh load or saved-server snapshot. Source changes require a new preview.' : 'Manual pairing only, not a verified association. Fresh Magento form load, not a certified saved-server snapshot. Source changes require a new preview.');
     } catch {
       if (current()) setNotice('The selected preview could not complete. Retry explicitly; no data was saved.');
@@ -252,6 +258,14 @@ export function PpPreview() {
   const rememberBatch = (pageId: string | null | undefined, status: PpBatchStatus, note: string): void => {
     if (!pageId) return;
     setBatchResults(previous => ({ ...previous, [pageId]: { status, note, at: Date.now() } }));
+  };
+  // Recorded only while Apply and Save are off, and never over a saved code (ppPreviewBatchResult).
+  const rememberPreview = (pageId: string | null | undefined, note: string): void => {
+    if (!pageId) return;
+    setBatchResults(previous => {
+      const next = ppPreviewBatchResult(previous[pageId], note, Date.now());
+      return next ? { ...previous, [pageId]: next } : previous;
+    });
   };
   const applyPlan = async (kind: 'add' | 'remove' | 'order' | 'rebuild' = 'add'): Promise<void> => {
     if (writesOff || !plan || busy || applyState.phase === 'applying' || helper.status !== 'idle' || referenceSource === 'current-draft') return;
@@ -449,11 +463,13 @@ export function PpPreview() {
     : saveState.response ? 'Save ' + saveState.response.status
       : applyState.response && ['applied', 'partial'].includes(applyState.response.status) ? 'Applied, unsaved'
         : plan ? plan.add + ' to add' : result ? 'Read only' : 'No preview';
-  const batchSaved = batchRows.filter(row => !!row.pageId && batchResults[row.pageId]?.status === 'saved').length;
+  // With Apply and Save switched off, a previewed code is as far as a code can go.
+  const batchDone = batchRows.filter(row => !!row.pageId &&
+    batchResults[row.pageId]?.status === (writesOff ? 'previewed' : 'saved')).length;
   return <div class="db-stack">
     <div class="db-tabs" role="tablist" aria-label="PP Preview progress">
       <button type="button" role="tab" aria-selected={mode === 'single'} class="db-tab" onClick={() => setMode('single')}>Single progress <span class="db-pill">{singleStatus}</span></button>
-      <button type="button" role="tab" aria-selected={mode === 'batch'} class="db-tab" onClick={() => setMode('batch')}>Batch progress <span class="db-pill">{batchSaved} of {batchRows.length} saved</span></button>
+      <button type="button" role="tab" aria-selected={mode === 'batch'} class="db-tab" onClick={() => setMode('batch')}>Batch progress <span class="db-pill">{batchDone} of {batchRows.length} {writesOff ? 'previewed' : 'saved'}</span></button>
     </div>
     {mode === 'single' && result ? <div class="db-pills">
       <span class="db-pill">PP {desired?.code ?? 'unknown'}</span>

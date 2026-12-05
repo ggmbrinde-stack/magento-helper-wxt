@@ -1,27 +1,48 @@
 import { h, Fragment } from 'preact';
 import { useState } from 'preact/hooks';
+import { PP_WRITES_ENABLED } from '../../../shared/flags';
 import type { PpCatalogIndexRow } from '../../../shared/ppCatalog';
 import { ppReviewLabel } from './ppPreviewModel';
+
+// With Apply and Save switched off, a code is as far as it can go once it is previewed.
+const writesOff = !PP_WRITES_ENABLED;
 
 /**
  * Where a queued code stands. Only the single-PP lane writes these: this screen reads them and
  * never sends a preview, apply, order or save request of its own.
  */
-export type PpBatchStatus = 'waiting' | 'applied' | 'saved' | 'attention' | 'skipped';
+export type PpBatchStatus = 'waiting' | 'previewed' | 'applied' | 'saved' | 'attention' | 'skipped';
 export interface PpBatchResult { status: PpBatchStatus; note: string; at: number }
 
 const PP_BATCH_LABEL: Record<PpBatchStatus, string> = {
   waiting: 'Waiting',
+  previewed: 'Previewed',
   applied: 'Applied, unsaved',
   saved: 'Saved',
   attention: 'Needs attention',
   skipped: 'Skipped',
 };
 
-/** A code the operator is finished with, either because it was saved or because they skipped it. */
-const terminal = (status: PpBatchStatus | undefined): boolean => status === 'saved' || status === 'skipped';
+/**
+ * What a successful preview records for a queued code, or null to leave it as it is. A preview is
+ * recorded only while Apply and Save are switched off: with them on, the queue keeps exactly its
+ * earlier behaviour, so "Applied, unsaved" and "Needs attention" are never hidden by a re-read.
+ * A saved code is never marked previewed.
+ */
+export function ppPreviewBatchResult(previous: PpBatchResult | undefined, note: string, at: number,
+  writesEnabled: boolean = PP_WRITES_ENABLED): PpBatchResult | null {
+  if (writesEnabled || previous?.status === 'saved') return null;
+  return { status: 'previewed', note, at };
+}
 
-const tone = (status: PpBatchStatus): string => status === 'saved' ? ' db-pill--ok'
+/**
+ * A code the operator is finished with: saved or skipped, or previewed while Apply and Save are
+ * switched off, so the queue moves on in preview-only mode too.
+ */
+const terminal = (status: PpBatchStatus | undefined): boolean => status === 'saved' || status === 'skipped' ||
+  (writesOff && status === 'previewed');
+
+const tone = (status: PpBatchStatus): string => status === 'saved' || (writesOff && status === 'previewed') ? ' db-pill--ok'
   : status === 'attention' ? ' db-pill--warn' : '';
 
 export function PpBatchWork({ rows, results, onOpen, onSkip, onBrowse }: {
@@ -31,32 +52,39 @@ export function PpBatchWork({ rows, results, onOpen, onSkip, onBrowse }: {
   onSkip: (row: PpCatalogIndexRow) => void;
   onBrowse: () => void;
 }) {
-  const [picked, setPicked] = useState<number | null>(null);
+  // The picked row is kept by its Notion page id, not its position, so ticking or unticking codes
+  // never turns the current code into another PP. A picked code that leaves the queue falls back
+  // to the first open one.
+  const [pickedId, setPickedId] = useState<string | null>(null);
   const resultOf = (row: PpCatalogIndexRow | undefined): PpBatchResult | undefined =>
     row?.pageId ? results[row.pageId] : undefined;
-  // The current code is the first one that is neither saved nor skipped, so the queue moves on by
+  // The current code is the first one the operator is not finished with, so the queue moves on by
   // itself as codes finish. Selecting a row overrides that until the operator finishes with it.
   const firstOpen = rows.findIndex(row => !terminal(resultOf(row)?.status));
-  const position = picked !== null && picked < rows.length ? picked : (firstOpen === -1 ? 0 : firstOpen);
+  const pickedAt = pickedId === null ? -1 : rows.findIndex(row => row.pageId === pickedId);
+  const position = pickedAt !== -1 ? pickedAt : (firstOpen === -1 ? 0 : firstOpen);
   const current = rows[position];
   const currentResult = resultOf(current);
+  const pick = (index: number): void => setPickedId(rows[index]?.pageId ?? null);
   const step = (from: number): void => {
     for (let index = from + 1; index < rows.length; index += 1) {
-      if (!terminal(resultOf(rows[index])?.status)) { setPicked(index); return; }
+      if (!terminal(resultOf(rows[index])?.status)) { pick(index); return; }
     }
-    setPicked(from + 1 < rows.length ? from + 1 : from);
+    pick(from + 1 < rows.length ? from + 1 : from);
   };
-  const saved = rows.filter(row => resultOf(row)?.status === 'saved').length;
+  const done = rows.filter(row => resultOf(row)?.status === (writesOff ? 'previewed' : 'saved')).length;
   const attention = rows.filter(row => resultOf(row)?.status === 'attention').length;
   const left = rows.filter(row => !terminal(resultOf(row)?.status)).length;
   return <>
     <section class="db-card">
       <div class="db-card-head"><h2>Batch work</h2><span class="db-badge">One code at a time</span></div>
-      <p class="db-note">Work through the ticked codes in order. Opening a code hands it to One PP at a time, where preview, apply, order and save stay the same single-PP steps with their own confirmations. This screen sends no Magento or Notion request and saves nothing.</p>
+      <p class="db-note">{writesOff
+        ? 'Work through the ticked codes in order. Opening a code hands it to One PP at a time, where you preview it. Apply and Save are switched off in this version, so a code is done once it is previewed. This screen sends no Magento or Notion request and saves nothing.'
+        : 'Work through the ticked codes in order. Opening a code hands it to One PP at a time, where preview, apply, order and save stay the same single-PP steps with their own confirmations. This screen sends no Magento or Notion request and saves nothing.'}</p>
       <div class="db-pills">
         <span class="db-pill">{rows.length} queued</span>
         <span class="db-pill">{left} left</span>
-        <span class={'db-pill' + (saved ? ' db-pill--ok' : '')}>{saved} saved</span>
+        <span class={'db-pill' + (done ? ' db-pill--ok' : '')}>{done} {writesOff ? 'previewed' : 'saved'}</span>
         {attention ? <span class="db-pill db-pill--warn">{attention} need attention</span> : null}
       </div>
       <div class="db-actions">
@@ -79,7 +107,9 @@ export function PpBatchWork({ rows, results, onOpen, onSkip, onBrowse }: {
           <button type="button" class="db-btn" onClick={() => { onSkip(current); step(position); }}>Skip this code</button>
           <button type="button" class="db-btn" disabled={rows.length < 2} onClick={() => step(position)}>Next code</button>
         </div>
-        <p class="db-hint">Opening a code only selects it in the single-PP flow. The pairing, the connection check and every confirmation there are still yours.</p>
+        <p class="db-hint">{writesOff
+          ? 'Opening a code only selects it in the single-PP flow. The pairing and the connection check there are still yours; previewing changes no Magento or Notion data.'
+          : 'Opening a code only selects it in the single-PP flow. The pairing, the connection check and every confirmation there are still yours.'}</p>
       </> : <p class="db-empty">No codes queued. Tick PP records in the catalogue first.</p>}
     </section>
     <section class="db-card">
@@ -92,7 +122,7 @@ export function PpBatchWork({ rows, results, onOpen, onSkip, onBrowse }: {
             const result = resultOf(row);
             const status = result?.status ?? 'waiting';
             return <tr key={row.pageId ?? index} class={index === position ? 'db-row--selected' : undefined}
-              onClick={() => setPicked(index)}>
+              onClick={() => pick(index)}>
               <td>{index + 1}</td>
               <td class="db-mono">{row.code ?? 'Unknown'}</td>
               <td>{row.name ?? 'Unknown'}</td>
