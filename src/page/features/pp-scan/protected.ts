@@ -11,9 +11,11 @@ import type { ScanPpDraftResponse } from '../../../core/messages';
 export const PROTECTED_PP_CODE_LIST: readonly string[] = ['429', '601'];
 
 /**
- * Protected Magento custom-option entity ids. 429 and 601 stay because parts of the lane name a
- * record `PP <entity id>`; the real record ids of PP429 and PP601 are added here when known.
- * Changing this list means changing the three `<pp-guard>` copies too.
+ * Protected Magento custom-option entity ids. Live evidence of 2026-12-07 (REA, read-only, the
+ * Options Grid list) shows label `AS>PP0429` on entity 429 and `AS>PP0601` on entity 601, with no
+ * other record for either code, so these are the real record ids. A later record with another id
+ * is still refused by its label and title. Changing this list means changing the three
+ * `<pp-guard>` copies too.
  */
 export const PROTECTED_PP_ENTITY_IDS: readonly string[] = ['429', '601'];
 

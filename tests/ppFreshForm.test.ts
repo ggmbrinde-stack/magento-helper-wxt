@@ -10,6 +10,8 @@ import { ppTabSelectionToken } from '../src/entrypoints/background/ppPreview';
 import { handleUiMessage } from '../src/entrypoints/background/routers/ui';
 import type { PpFreshFormResponse } from '../src/core/messages';
 import { readPpReadiness } from '../src/page/features/pp-scan/readiness';
+// The PP list read tests run in this bundle (test:pp-selection).
+import './ppList.test';
 
 const base = 'https://bestofgifts.pt/admin_fixture';
 const full = base + '/toogas_attributesetcustomoptions/attributesetcustomoptions/edit/attributesetcustomoptions_id/966/key/PRIVATE_SESSION/';

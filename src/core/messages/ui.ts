@@ -232,8 +232,46 @@ export interface PpGridCoverage {
   pageSize?: number;
   filtered?: boolean;
 }
+/**
+ * One row of Magento's own Options Grid list (the admin `mui/index/render` GET), without its
+ * action links: those carry session keys and never leave the Magento page.
+ */
+export interface PpListRecord {
+  /** `attributesetcustomoptions_id`, a positive integer as text. */
+  entityId: string;
+  /** `attribute_set_name`, such as `AS>PP0042_<title>`. Display and code mapping only. */
+  label: string;
+  /** Business code from `^AS>PP(\d{4})`, without leading zeros; null when the label has none. */
+  code: string | null;
+  /** The row's own form fields (title, attribute set, translations and so on), raw. */
+  fields: Record<string, PpDraftValue>;
+  /** The row's `options` JSON string, parsed only when a preview needs it. */
+  options: string | null;
+}
+/** Read the whole PP list from an open Magento admin tab. Read only; `catalogue` also reads the technique labels once. */
+export interface ReadPpListRequest {
+  type: 'READ_PP_LIST'; catalogue?: boolean;
+  /** The host whose labels the dashboard already holds: labels are read again for any other host. */
+  labelsFor?: string;
+}
+export interface PpListResponse {
+  source: 'magento-options-list';
+  /** `blocked`: the request failed before Magento answered; `signed-out`: Magento answered with anything but the list. */
+  status: 'ok' | 'signed-out' | 'blocked' | 'incomplete' | 'no-admin-tab' | 'no-key' | 'invalid' | 'unavailable';
+  reason: string;
+  /** From the tab's own address, never from the page. */
+  host?: string;
+  readAt?: number;
+  totalRecords?: number;
+  records?: PpListRecord[];
+  /** List rows without a usable entity id, left out of `records`. */
+  skipped?: number;
+  /** The `name_option` value→label catalogue from one PP edit page's embedded form JSON. */
+  catalogue?: { status: 'ok' | 'unavailable'; reason: string; entityId?: string; entries?: Array<{ id: string; label: string }> };
+}
+
 export interface PpFreshFormResponse {
-  source: 'fresh-magento-form-load' | 'current-open-page-draft';
+  source: 'fresh-magento-form-load' | 'current-open-page-draft' | 'magento-options-list';
   requestId: string;
   entityId: string;
   status: 'ok' | 'partial' | 'cancelled' | 'busy' | 'invalid' | 'unavailable' | 'auth' | 'cleanup-failed';

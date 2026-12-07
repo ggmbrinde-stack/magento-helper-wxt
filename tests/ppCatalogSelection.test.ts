@@ -11,6 +11,7 @@ import { catalogProblems, loadPpIndex, ppCatalogueStatus, ppCatalogueReason, PP_
 import { handleAuditMessage } from '../src/entrypoints/background/routers/audit';
 import type { PpCatalogIndexRow, PpCatalogResponse } from '../src/shared/ppCatalog';
 import type { PpFreshFormResponse } from '../src/core/messages';
+import { listItem, listRead, respond } from './ppListFixture';
 
 const row = (n: number, code = String(n)): PpCatalogIndexRow => ({ pageId: '00000000-0000-0000-0000-' + String(n).padStart(12, '0'), code, name: 'PP ' + n, reviewStatus: 'A rever' });
 const page = (rows: PpCatalogIndexRow[], next: string | null = null) => ({ status: 'page', rows, hasMore: !!next, nextCursor: next, checkedAt: '2026-11-16T10:00:00Z', reason: 'Summary page' });
@@ -92,7 +93,8 @@ test('index request requires the exact extension dashboard sender', async () => 
   } finally { globals.chrome = old; }
 });
 
-function fixture(connectionResult?: any) {
+// The old helper-tab form read is the fallback now; these tests reach it through its toggle.
+function fixture(connectionResult?: any, mode: 'form' | 'list' = 'form') {
   const dom = new JSDOM('<!doctype html><div id="app"></div>', { url: 'chrome-extension://fixture/dashboard.html#/ppPreview' });
   const globals = globalThis as any, previous = new Map<string, PropertyDescriptor | undefined>();
   for (const key of ['window', 'document', 'Event', 'HTMLElement']) { previous.set(key, Object.getOwnPropertyDescriptor(globalThis, key)); Object.defineProperty(globalThis, key, { configurable: true, value: dom.window[key] }); }
@@ -106,6 +108,7 @@ function fixture(connectionResult?: any) {
   } } };
   const root = document.getElementById('app')!;
   act(() => render(h(PpPreview, {}), root));
+  if (mode === 'form') act(() => Array.from(root.querySelectorAll('button')).find(b => b.textContent === 'Use the old form read')!.click());
   const button = (text: string) => Array.from(root.querySelectorAll('button')).find(b => b.textContent === text)!;
   const click = (text: string) => act(() => button(text).click());
   const resolve = async (type: string, value: any, occurrence = 0) => { const item = pending.filter(p => p.message.type === type)[occurrence]!;
@@ -772,5 +775,134 @@ test('the folded How box keeps the key safety lines', async () => {
     assert.match(box, /Unsaved edits are read/);
     assert.match(box, /never navigated, reloaded or closed/);
     assert.match(f.root.textContent!, /Pair this PP with this Magento entity \(not verified\)/);
+  } finally { f.close(); }
+});
+
+// The list read (default): one Magento record per code, confirmed once; no tab pairing, no helper.
+const listReply = (items: Record<string, unknown>[], extra: Record<string, unknown> = {}) =>
+  respond(listRead([{ status: 200, contentType: 'application/json', redirected: false, json: { items, totalRecords: items.length } }], extra), 1_900_000_000_000);
+const listItems = () => [listItem(49, 'AS>PP0049_Mug'), listItem(50, 'AS>PP0050_Pen'), listItem(365, 'AS>PP0365_Bag'), listItem(605, 'AS>PP0365_Bag copy'),
+  listItem(429, 'AS>PP0429_Old')];
+async function listFixture() {
+  const f = fixture(undefined, 'list');
+  f.click('Load PP catalogue');
+  await f.resolve('FETCH_PP_CATALOG_INDEX_PAGE', page([row(1, ' 0049 '), row(2, '50'), row(3, '365'), row(4, '429'), row(5, '77')]));
+  return f;
+}
+const readList = async (f: ReturnType<typeof fixture>, reply: unknown, occurrence = 0) => {
+  f.click('Read the Magento list');
+  await f.resolve('READ_PP_LIST', reply, occurrence);
+};
+const confirmBox = (f: ReturnType<typeof fixture>) => f.root.querySelector<HTMLInputElement>('label.db-pair input[type="checkbox"]');
+
+test('list read: PP 49 maps to record 49, confirmed once, previewed without a tab check or helper', async () => {
+  const f = await listFixture();
+  try {
+    assert.match(f.root.textContent!, /Match in Magento/);
+    assert.doesNotMatch(f.root.textContent!, /Exact Magento custom-option entity ID/);
+    f.pickRow(0);
+    assert.match(f.root.textContent!, /Next: Read the Magento list in step 2/);
+    await readList(f, listReply(listItems(), { catalogue: { state: 'ok', entityId: '49', options: [{ value: '12', label: 'Laser' }] } }));
+    assert.deepEqual(f.pending.find(p => p.message.type === 'READ_PP_LIST')!.message, { type: 'READ_PP_LIST', catalogue: true });
+    assert.match(f.root.textContent!, /PP 49 → record 49 \(AS>PP0049_Mug\)/);
+    assert.match(f.root.textContent!, /1 technique labels read from record 49/);
+    assert.equal(f.previewDisabled(), true);
+    assert.match(f.root.textContent!, /Next: Confirm the Magento record in step 2/);
+    f.pair();
+    assert.equal(confirmBox(f)!.checked, true);
+    assert.equal(f.previewDisabled(), false);
+    f.click('Preview selected PP');
+    const reads = f.pending.filter(p => p.message.type === 'READ_PP_LIST');
+    assert.equal(reads.length, 2); assert.deepEqual(reads[1]!.message, { type: 'READ_PP_LIST', catalogue: true, labelsFor: 'bestofgifts.pt' }, 'labels are read once per host');
+    await f.resolve('FETCH_PP_PREVIEW_CATALOG', desired(row(1, ' 0049 ')));
+    await f.resolve('READ_PP_LIST', listReply(listItems()), 1);
+    assert.match(f.root.textContent!, /Preview summary/);
+    assert.match(f.root.textContent!, /Entity 49/);
+    assert.match(f.root.textContent!, /Magento Options Grid list \(saved data\)/);
+    assert.match(f.root.textContent!, /Previewing changes nothing/);
+    assert.equal(f.messages.some(m => ['CHECK_PP_CONNECTION', 'READ_PP_FRESH_FORM'].includes(m.type)), false);
+    f.noWrites();
+    // Picking another code drops the confirmation and the preview; the list stays for the session.
+    f.pickRow(1);
+    assert.doesNotMatch(f.root.textContent!, /Preview summary/);
+    assert.match(f.root.textContent!, /PP 50 → record 50/);
+    assert.equal(confirmBox(f)!.checked, false);
+    assert.equal(f.previewDisabled(), true);
+  } finally { f.close(); }
+});
+
+test('list read: duplicate records, a missing record and protected codes stop before any preview', async () => {
+  const f = await listFixture();
+  try {
+    f.pickRow(2);
+    await readList(f, listReply(listItems()));
+    assert.match(f.root.textContent!, /PP 365 has 2 Magento records \(365, 605\)\. Needs review/);
+    assert.equal(confirmBox(f), null); assert.equal(f.previewDisabled(), true);
+    f.pickRow(3);
+    assert.match(f.root.textContent!, /Refused: PP429 is protected/);
+    assert.equal(confirmBox(f), null); assert.equal(f.previewDisabled(), true);
+    f.pickRow(4);
+    assert.match(f.root.textContent!, /No Magento record is labelled AS>PP0077\. Needs review/);
+    assert.equal(confirmBox(f), null); assert.equal(f.previewDisabled(), true);
+    assert.equal(f.messages.some(m => m.type === 'FETCH_PP_PREVIEW_CATALOG'), false);
+  } finally { f.close(); }
+});
+
+test('list read: a sign-in reply never reads as an empty list', async () => {
+  const f = await listFixture();
+  try {
+    f.pickRow(0);
+    await readList(f, respond(listRead([{ status: 200, contentType: 'text/html', redirected: false, parseError: true }]), 1));
+    assert.match(f.root.textContent!, /Sign in to Magento/);
+    assert.doesNotMatch(f.root.textContent!, /0 records/);
+    assert.equal(confirmBox(f), null); assert.equal(f.previewDisabled(), true);
+    await readList(f, { source: 'magento-options-list', status: 'ok', reason: 'forged', host: 'bestofgifts.pt', readAt: 1, totalRecords: 1, records: [] }, 1);
+    assert.match(f.root.textContent!, /Invalid Magento list reply/);
+    assert.equal(f.previewDisabled(), true);
+  } finally { f.close(); }
+});
+
+test('list read: a record that changed between confirmation and preview is not compared', async () => {
+  const f = await listFixture();
+  try {
+    f.pickRow(0);
+    await readList(f, listReply(listItems()));
+    f.pair();
+    f.click('Preview selected PP');
+    await f.resolve('FETCH_PP_PREVIEW_CATALOG', desired(row(1, ' 0049 ')));
+    await f.resolve('READ_PP_LIST', listReply([listItem(49, 'AS>PP0049_Mug renamed'), listItem(50, 'AS>PP0050_Pen')]), 1);
+    assert.match(f.root.textContent!, /The Magento list changed for this PP\. Confirm the record again/);
+    assert.doesNotMatch(f.root.textContent!, /Preview summary/);
+    assert.equal(confirmBox(f)!.checked, false);
+    f.noWrites();
+  } finally { f.close(); }
+});
+
+test('list read: the old form read stays reachable behind its toggle', async () => {
+  const f = await listFixture();
+  try {
+    f.click('Use the old form read');
+    assert.match(f.root.textContent!, /Exact Magento custom-option entity ID/);
+    f.click('Use the Magento list read');
+    assert.match(f.root.textContent!, /Match in Magento/);
+  } finally { f.close(); }
+});
+
+test('list read: technique labels from one host are never used for another', async () => {
+  const f = await listFixture();
+  try {
+    f.pickRow(0);
+    await readList(f, listReply(listItems(), { catalogue: { state: 'ok', entityId: '49', options: [{ value: '12', label: 'Laser' }] } }));
+    assert.match(f.root.textContent!, /Read once this session for bestofgifts\.pt/);
+    f.pair();
+    f.click('Preview selected PP');
+    assert.deepEqual(f.pending.filter(p => p.message.type === 'READ_PP_LIST')[1]!.message, { type: 'READ_PP_LIST', catalogue: true, labelsFor: 'bestofgifts.pt' });
+    await f.resolve('FETCH_PP_PREVIEW_CATALOG', desired(row(1, ' 0049 ')));
+    // The second read came from the QA host and brought no labels: the production labels stay out.
+    await f.resolve('READ_PP_LIST', respond(listRead([{ status: 200, contentType: 'application/json', redirected: false, json: { items: listItems(), totalRecords: 5 } }]),
+      1_900_000_000_000, 'bestofgifts-pt-qa.toogas.net'), 1);
+    assert.match(f.root.textContent!, /Preview summary/);
+    assert.match(f.root.textContent!, /No label: the technique labels were not read/);
+    assert.doesNotMatch(f.root.textContent!, /Frente\s*12\s*Laser/);
   } finally { f.close(); }
 });

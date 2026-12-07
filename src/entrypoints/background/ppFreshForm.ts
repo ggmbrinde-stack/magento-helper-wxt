@@ -8,10 +8,10 @@ import { isPpDraftScanResponse, ppTabSelectionToken } from './ppPreview';
 import { pressPpSave, readPpItemPairs, readPpSaveOutcome, ppItemPair, ppSortCapture, type PpSaveOutcome, type PpSavePress } from '../../page/features/pp-scan/save';
 import { ppBusinessCode, protectedPpInSnapshot, protectedPpRefusal, protectedPpRequest } from '../../page/features/pp-scan/protected';
 import { PP_WRITES_ENABLED } from '../../shared/flags';
+import { PP_ADMIN_HOSTS as HOSTS } from '../../shared/ppHosts';
 
 export const PP_WRITES_OFF_REASON = 'PP Apply/Save is switched off in this version (preview only). Nothing was changed in Magento.';
 
-const HOSTS = new Set(['bestofgifts.pt', 'bestofgifts.eu', 'bestofgifts.es', 'bestofgifts.fr', 'bestofgifts-pt-qa.toogas.net']);
 const BASE_RULE = 'Use https on bestofgifts.pt, bestofgifts.eu, bestofgifts.es, bestofgifts.fr or bestofgifts-pt-qa.toogas.net, with one admin path segment such as /admin_xxx, and no port, query, key or extra path.';
 const MAX_WAIT = 30_000, MAX_INJECTIONS = 10;
 // A shorter poll only shortens the wait for a page that is already ready; it does not add
