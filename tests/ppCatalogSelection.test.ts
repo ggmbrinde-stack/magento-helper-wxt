@@ -944,3 +944,95 @@ test('a leading "code —" is dropped from the Notion title only when it is the 
   assert.equal(ppTitleWithoutCode('661—Brinde', '661'), '661—Brinde');
   assert.equal(ppTitleWithoutCode(null, '661'), '');
 });
+
+async function batchListFixture(ticks: number[]) {
+  const f = fixture(undefined, 'list');
+  f.click('Load PP catalogue');
+  await f.resolve('FETCH_PP_CATALOG_INDEX_PAGE', page([row(1, ' 0049 '), row(2, '50'), row(3, '365'), row(4, '429'), row(5, '77')]));
+  for (const n of ticks) f.checkRow(n);
+  const tab = (text: string) => Array.from(f.root.querySelectorAll<HTMLElement>('[role="tab"]')).find(node => node.textContent!.startsWith(text))!;
+  const toBatch = () => act(() => tab('Batch').click());
+  const queue = () => queueStatus(f.root);
+  const select = (n: number) => act(() => f.root.querySelectorAll<HTMLElement>('tbody tr')[n]!.click());
+  return { f, toBatch, queue, select };
+}
+
+test('batch with the list read: three ticked codes previewed in turn end at "3 of 3 done", reusing the one list read', async () => {
+  const { f, toBatch, queue } = await batchListFixture([0, 1, 4]);
+  try {
+    const items = [...listItems(), listItem(77, 'AS>PP0077_Cup')];
+    const rows = [row(1, ' 0049 '), row(2, '50'), row(5, '77')];
+    toBatch();
+    assert.match(f.root.textContent!, /3 queued/); assert.match(f.root.textContent!, /0 of 3 done/);
+    for (let i = 0; i < 3; i++) {
+      f.click('Open this code in Single');
+      // The list is read once, for the first code; the others find their record in it and still ask for the confirmation.
+      if (i === 0) await readList(f, listReply(items)); else {
+        assert.equal(f.pending.filter(p => p.message.type === 'READ_PP_LIST').length, i + 1, 'no extra list read before the preview');
+        assert.match(f.root.textContent!, /→ record/); assert.equal(confirmBox(f)!.checked, false); assert.equal(f.previewDisabled(), true);
+      }
+      f.pair(); assert.equal(f.previewDisabled(), false);
+      f.click('Preview selected PP');
+      await f.resolve('FETCH_PP_PREVIEW_CATALOG', desired(rows[i]), i);
+      await f.resolve('READ_PP_LIST', listReply(items), i + 1);
+      assert.match(f.root.textContent!, /Magento record \d+ ·/);
+      toBatch();
+      assert.match(f.root.textContent!, new RegExp(i + 1 + ' of 3 done'));
+    }
+    assert.deepEqual(queue(), [[' 0049 ', 'Previewed'], ['50', 'Previewed'], ['77', 'Previewed']]);
+    f.noWrites();
+  } finally { f.close(); }
+});
+
+test('batch with the list read: several records, a protected code and a missing record are marked "Needs attention" with the reason', async () => {
+  const { f, toBatch, queue, select } = await batchListFixture([2, 3, 4]);
+  try {
+    toBatch();
+    f.click('Open this code in Single');
+    await readList(f, listReply(listItems()));
+    toBatch(); select(1); f.click('Open this code in Single');
+    toBatch(); select(2); f.click('Open this code in Single');
+    toBatch();
+    assert.deepEqual(queue().map(entry => entry[1]), ['Needs attention', 'Needs attention', 'Needs attention']);
+    assert.match(f.root.textContent!, /PP 365 has 2 Magento records\. Needs review/);
+    assert.match(f.root.textContent!, /Refused: PP429 is protected/);
+    assert.match(f.root.textContent!, /No Magento record for this PP\. Needs review/);
+    assert.match(f.root.textContent!, /0 of 3 done/); assert.match(f.root.textContent!, /3 need attention/);
+    f.noWrites();
+  } finally { f.close(); }
+});
+
+test('batch with the list read: an attention code whose block is cleared and then previewed becomes "Previewed" and counts as done', async () => {
+  const { f, toBatch, queue } = await batchListFixture([2]);
+  try {
+    toBatch(); f.click('Open this code in Single');
+    await readList(f, listReply(listItems()));
+    toBatch();
+    assert.deepEqual(queue(), [['365', 'Needs attention']]); assert.match(f.root.textContent!, /0 of 1 done/);
+    // The duplicate record is gone from the list: one record is left for 365.
+    const fixed = listItems().filter(item => (item as { id?: unknown }).id !== 605 && !JSON.stringify(item).includes('PP0365_Bag copy'));
+    f.click('Open this code in Single');
+    f.click('Read the Magento list again'); await f.resolve('READ_PP_LIST', listReply(fixed), 1);
+    f.pair();
+    f.click('Preview selected PP');
+    await f.resolve('FETCH_PP_PREVIEW_CATALOG', desired(row(3, '365')), 0);
+    await f.resolve('READ_PP_LIST', listReply(fixed), 2);
+    assert.match(f.root.textContent!, /Magento record 365/);
+    toBatch();
+    assert.deepEqual(queue(), [['365', 'Previewed']]); assert.match(f.root.textContent!, /1 of 1 done/);
+    f.noWrites();
+  } finally { f.close(); }
+});
+
+test('batch with the list read: skipping an attention code counts it as skipped', async () => {
+  const { f, toBatch, queue } = await batchListFixture([2, 4]);
+  try {
+    toBatch(); f.click('Open this code in Single');
+    await readList(f, listReply(listItems()));
+    toBatch();
+    assert.equal(queue()[0]![1], 'Needs attention');
+    f.click('Skip this code');
+    assert.deepEqual(queue(), [['365', 'Skipped'], ['77', 'Waiting']]);
+    assert.match(f.root.textContent!, /1 of 2 done \(1 skipped\)/);
+  } finally { f.close(); }
+});

@@ -609,6 +609,23 @@ export function PpPreview() {
     : helper.status !== 'idle' ? 'Close the open helper tab first.'
     : !paired ? 'Tick the pairing box.'
     : '';
+  // A queued code the list read cannot preview (protected, several records, no record) is marked
+  // "Needs attention" with the reason, so the queue shows why it stays open until it is skipped.
+  const batchBlock = readMode !== 'list' || !chosen?.pageId || !checked.includes(chosen.pageId) ? null
+    : protectedHit ? ppListRefusal(protectedHit)
+      : list?.status !== 'ok' ? null
+        : match?.status === 'duplicate' ? 'PP ' + chosenCode + ' has ' + match.records.length + ' Magento records. Needs review.'
+          : !matchRecord ? 'No Magento record for this PP. Needs review.' : null;
+  useEffect(() => {
+    const id = chosen?.pageId;
+    if (!id || !batchBlock) return;
+    setBatchResults(previous => {
+      const old = previous[id];
+      if (old && old.status !== 'waiting' && old.status !== 'attention') return previous;
+      if (old?.status === 'attention' && old.note === batchBlock) return previous;
+      return { ...previous, [id]: { status: 'attention', note: batchBlock, at: Date.now() } };
+    });
+  }, [chosen?.pageId, batchBlock]);
   // The batch queue is the checked catalogue selection, in catalogue order.
   const batchRows = index.rows.filter(row => row.pageId && checked.includes(row.pageId));
   // One progress line per tab: where the current single PP stands, and how much of the batch is
@@ -647,7 +664,7 @@ export function PpPreview() {
           <li>Options Grid reads only rows already loaded. Filter and page it yourself; freshness is not verified.</li>
           <li>Exact-record: keep one edit tab open for the entity. Only its address is copied, privately, to a fresh helper. Your draft is never read or reloaded.</li>
           <li>Current draft: select the open edit tab. Unsaved edits are read. The tab is never navigated, reloaded or closed.</li>
-          <li>Opening a Batch code keeps the source and tab; a different code starts without entity ID, pairing or check.</li>
+          <li>Opening a Batch code keeps the Magento list; confirm its record again for each code. The old read starts a different code without entity ID, pairing or check.</li>
           <li>A ready address proves the tab and the entity ID only, not a business-code match.</li>
           <li>Search filters the list, not the exact code used for lookup. Digits match the exact code only.</li>
           <li>Uniqueness is certain only once the catalogue is complete; the detail lookup rechecks it.</li>
