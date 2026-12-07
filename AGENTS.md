@@ -95,13 +95,13 @@ bigger work into task briefs, hands them to specialists, checks the results and 
 
 **Specialists are sessions**, not subagents: `BOG Studio · <Role>` in the sidebar section
 `BOG_Studio`, started by the Command Center so they nest under it, each following its role file in
-`.claude/agents/`. Briefs and reports go by `SendMessage` (`notify_when_idle` does not reach them).
-The user can chat with any session. Never use the Agent tool for project work; only a quick read-only
-lookup whose result goes into your own report. Nobody messages the Boss unless the user says so.
+`.claude/agents/`. Briefs and reports go by `SendMessage` (`notify_when_idle` does not reach them). The
+user can chat with any session. Never use the Agent tool for project work; only a quick read-only lookup
+whose result goes into your own report. Nobody messages the Global Boss or a Boss unless the user says so.
 
 | Session (`BOG Studio · …`) | Area | Role file | Model | Effort | Job |
 |---|---|---|---|---|---|
-| Boss | Global | (none) | Opus 5.5 | high | Sets up and audits this system with the user; nobody else messages it |
+| Boss | Global | (none) | Opus 5.5 | high | On demand: a deep decision inside this project. The Global Boss, outside this repo, oversees all projects |
 | Command Center | Global | (this file) | Opus 5.5 | medium | Talks to the user, plans, briefs, verifies, reports; small fixes |
 | Coding | Coding | `coder.md` | Sonnet 5.5 | medium | Simple and small tasks: routine code, tests, small fixes (QA 1-2) |
 | Complex Coding | Coding | `coder.md` | Opus 5.5 | high | Critical paths (QA 3) |
@@ -113,8 +113,8 @@ lookup whose result goes into your own report. Nobody messages the Boss unless t
 
 `.claude/team.json` holds the same list for the team board; keep both in step. Every role reads its
 own block in `SKILLS.md` (the map) before its first task and loads nothing from the "Do not load" list.
-At most the Boss, the Command Center and one specialist are live; on-demand roles are started when
-needed and archived when their task is accepted.
+At most the Command Center and one specialist are live (the Global Boss lives outside this project);
+on-demand roles are started when needed and archived when their task is accepted.
 
 A session cannot start another at a higher effort than its own: start Complex Coding, then raise its
 effort with the user's approval. Archiving a session also archives the idle sessions nested under it.
