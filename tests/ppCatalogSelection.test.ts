@@ -4,10 +4,10 @@ import { h, render } from 'preact';
 import { act } from 'preact/test-utils';
 // @ts-expect-error - untyped transitive dependency
 import { JSDOM } from 'jsdom';
-import { PpPreview } from '../src/dashboard/sections/ui/PpPreview';
+import { PpPreview, ppVerdict, type PpVerdictInput } from '../src/dashboard/sections/ui/PpPreview';
 import { PpBatchWork, ppBatchCounts, ppPreviewBatchResult, type PpBatchResult } from '../src/dashboard/sections/ui/PpBatchWork';
 import { PP_IGNORED_LOCATION_TABLE_WARNING } from '../src/dashboard/sections/ui/ppPreviewModel';
-import { catalogProblems, loadPpIndex, ppCatalogueStatus, ppCatalogueReason, PP_NEUTRAL_NOTICE, PP_NOT_LOADED } from '../src/dashboard/sections/ui/ppPreviewModel';
+import { ppReviewLabel, catalogProblems, loadPpIndex, ppCatalogueStatus, ppCatalogueReason, PP_NEUTRAL_NOTICE, PP_NOT_LOADED } from '../src/dashboard/sections/ui/ppPreviewModel';
 import { handleAuditMessage } from '../src/entrypoints/background/routers/audit';
 import type { PpCatalogIndexRow, PpCatalogResponse } from '../src/shared/ppCatalog';
 import type { PpFreshFormResponse } from '../src/core/messages';
@@ -141,7 +141,7 @@ test('multi-selection preserves exact identities during parallel reads and rende
     assert.doesNotMatch(f.root.textContent!, /No existing Magento edit tab is needed/);
     await f.prepare(); assert.match(f.root.textContent!, /Picked  0049  · 2 ticked for Batch/);
     assert.doesNotMatch(f.root.textContent!, /Selection changed/, 'no stale notice before any preview');
-    f.change('Search loaded codes or titles', '50'); assert.match(f.root.textContent!, /2 ticked for Batch · 1 match\(es\) · 1 visible/);
+    f.change('Search loaded codes or titles', '50'); assert.match(f.root.textContent!, /Picked  0049  · 2 ticked for Batch/); assert.match(f.root.textContent!, /1 match\(es\), 1 visible/);
     f.change('Search loaded codes or titles', ''); assert.equal(f.root.querySelectorAll('table input:checked').length, 2);
     f.click('Preview selected PP');
     assert.deepEqual(f.pending.find(p => p.message.type === 'FETCH_PP_PREVIEW_CATALOG')!.message, { type: 'FETCH_PP_PREVIEW_CATALOG', code: ' 0049 ' });
@@ -155,7 +155,7 @@ test('multi-selection preserves exact identities during parallel reads and rende
     assert.match(f.root.textContent!, /Fresh form load, not a saved-server snapshot/);
     assert.match(f.root.textContent!, /Fresh native title/); assert.match(f.root.textContent!, /A rever/);
     assert.match(f.root.textContent!, /Magento fresh form/); assert.match(f.root.textContent!, /<img src=x onerror=alert\(1\)>/);
-    assert.match(f.root.textContent!, /Notion PP Catalog V2 \(global lists\)/); assert.equal(f.root.querySelector('img'), null);
+    assert.match(f.root.textContent!, /Notion lists \(property values/); assert.equal(f.root.querySelector('img'), null);
     assert.equal(f.root.querySelector('img'), null); assert.match(f.root.textContent!, /<img src=x/);
     assert.ok(Array.from(f.root.querySelectorAll('button')).every(b => b.type === 'button'));
     f.noWrites();
@@ -359,13 +359,13 @@ test('draft fallback requires an explicit tab and labels unsaved state throughou
     response.reference = { kind: 'current-draft' }; response.snapshot!.general.option_title = 'Unsaved edit';
     await f.resolve('READ_PP_FRESH_FORM', response);
     assert.match(f.root.textContent!, /This is the open draft, with unsaved edits/);
-    assert.match(f.root.textContent!, /Unsaved edit<img/);
+    assert.match(f.root.textContent!, /Magento title: Unsaved edit/);
     assert.match(f.root.textContent!, /This is the open draft, with unsaved edits. Source changes need a new preview/);
     assert.match(f.root.textContent!, /Magento current draft/);
     assert.doesNotMatch(f.root.textContent!, /Current: FRESH MAGENTO FORM LOAD|Not an existing user draft/);
     assert.ok(Array.from(f.root.querySelectorAll('details summary')).some(node => node.textContent === 'Show raw Magento snapshot'));
     f.change('Magento address source', 'options-grid');
-    assert.doesNotMatch(f.root.textContent!, /Unsaved edit<img/);
+    assert.doesNotMatch(f.root.textContent!, /Magento title: Unsaved edit/);
     assert.equal(f.previewDisabled(), true);
   } finally { f.close(); }
 });
@@ -543,7 +543,7 @@ test('picking another record while a preview is reading cancels that read and ac
     await f.resolve('FETCH_PP_PREVIEW_CATALOG', desired());
     await f.resolve('READ_PP_FRESH_FORM', fresh(request.requestId));
     await f.resolve('CANCEL_PP_FRESH_FORM', cancelled(request.requestId));
-    assert.doesNotMatch(f.root.textContent!, /Fresh native title|Preview summary/);
+    assert.doesNotMatch(f.root.textContent!, /Fresh native title|Magento record \d+ ·/);
     assert.match(f.root.textContent!, /Picked 50 · /);
     assert.equal((f.field('Exact Magento custom-option entity ID') as HTMLInputElement).value, '');
     assert.equal(f.previewDisabled(), true);
@@ -599,7 +599,11 @@ test('with the PP lane switched off, Preview still works and every Apply, Save, 
       items: { state: 'available', rows: [item(0, 'r1', '2', '1'), item(1, 'r2', '1', '2'), item(2, 'r3', '1', '3')], skippedPositions: [], identifierGaps: 0, truncated: false },
       catalogue: [{ id: '1', label: 'Tampografia' }, { id: '2', label: 'Serigrafia' }, { id: '11', label: 'Laser Metal' }], warnings: [] } });
     assert.match(f.root.textContent!, /Planned changes/);
-    assert.match(f.root.textContent!, /1 missing in Magento · 2 present/);
+    assert.match(f.root.textContent!, /1 missing in Magento.*2 already present/);
+    assert.match(f.root.querySelector('.db-verdict')!.textContent!, /1 missing/); assert.doesNotMatch(f.root.querySelector('.db-verdict')!.textContent!, /Matches Notion/);
+    assert.ok(Array.from(f.root.querySelectorAll('th')).some(th => th.textContent === 'Notion option'), 'the per-face table');
+    assert.match(f.root.querySelector('.db-verdict')!.textContent!, /1 extra in Magento/);
+    assert.match(f.root.textContent!, /Also in Magento, not in Notion: 1 row \(id 1\)/);
     assert.match(f.root.textContent!, /Apply and Save are switched off in this version \(preview only\)\./);
     const named = (pattern: RegExp) => Array.from(f.root.querySelectorAll('button')).filter(b => pattern.test(b.textContent!));
     const writers = named(/missing technique|Notion does not ask for|Set the row order|Rebuild row order|^Remove \d|Save PP|^Confirm:/);
@@ -610,7 +614,7 @@ test('with the PP lane switched off, Preview still works and every Apply, Save, 
     assert.doesNotMatch(f.root.textContent!, /Confirm: fill the form|Reconcile sources|duplicate-and-reduce/i);
     f.noWrites();
     // Preview itself stays usable.
-    assert.equal(named(/^Refresh$/)[0]!.disabled, false);
+    assert.equal(named(/^Refresh$/).length, 0, 'the duplicate Refresh is gone'); assert.equal(f.previewDisabled(), false);
   } finally { f.close(); }
 });
 
@@ -816,15 +820,15 @@ test('list read: PP 49 maps to record 49, confirmed once, previewed without a ta
     assert.equal(reads.length, 2); assert.deepEqual(reads[1]!.message, { type: 'READ_PP_LIST', catalogue: true, labelsFor: 'bestofgifts.pt' }, 'labels are read once per host');
     await f.resolve('FETCH_PP_PREVIEW_CATALOG', desired(row(1, ' 0049 ')));
     await f.resolve('READ_PP_LIST', listReply(listItems()), 1);
-    assert.match(f.root.textContent!, /Preview summary/);
-    assert.match(f.root.textContent!, /Entity 49/);
+    assert.match(f.root.textContent!, /Magento record \d+ ·/);
+    assert.match(f.root.textContent!, /Magento record 49/);
     assert.match(f.root.textContent!, /Magento Options Grid list \(saved data\)/);
     assert.match(f.root.textContent!, /Previewing changes nothing/);
     assert.equal(f.messages.some(m => ['CHECK_PP_CONNECTION', 'READ_PP_FRESH_FORM'].includes(m.type)), false);
     f.noWrites();
     // Picking another code drops the confirmation and the preview; the list stays for the session.
     f.pickRow(1);
-    assert.doesNotMatch(f.root.textContent!, /Preview summary/);
+    assert.doesNotMatch(f.root.textContent!, /Magento record \d+ ·/);
     assert.match(f.root.textContent!, /PP 50 → record 50/);
     assert.equal(confirmBox(f)!.checked, false);
     assert.equal(f.previewDisabled(), true);
@@ -872,7 +876,7 @@ test('list read: a record that changed between confirmation and preview is not c
     await f.resolve('FETCH_PP_PREVIEW_CATALOG', desired(row(1, ' 0049 ')));
     await f.resolve('READ_PP_LIST', listReply([listItem(49, 'AS>PP0049_Mug renamed'), listItem(50, 'AS>PP0050_Pen')]), 1);
     assert.match(f.root.textContent!, /The Magento list changed for this PP\. Confirm the record again/);
-    assert.doesNotMatch(f.root.textContent!, /Preview summary/);
+    assert.doesNotMatch(f.root.textContent!, /Magento record \d+ ·/);
     assert.equal(confirmBox(f)!.checked, false);
     f.noWrites();
   } finally { f.close(); }
@@ -901,8 +905,31 @@ test('list read: technique labels from one host are never used for another', asy
     // The second read came from the QA host and brought no labels: the production labels stay out.
     await f.resolve('READ_PP_LIST', respond(listRead([{ status: 200, contentType: 'application/json', redirected: false, json: { items: listItems(), totalRecords: 5 } }]),
       1_900_000_000_000, 'bestofgifts-pt-qa.toogas.net'), 1);
-    assert.match(f.root.textContent!, /Preview summary/);
-    assert.match(f.root.textContent!, /No label: the technique labels were not read/);
+    assert.match(f.root.textContent!, /Magento record \d+ ·/);
+    assert.match(f.root.textContent!, /No labels: the technique labels were not read/);
     assert.doesNotMatch(f.root.textContent!, /Frente\s*12\s*Laser/);
   } finally { f.close(); }
+});
+
+test('the verdict is green only when nothing is off, and otherwise lists what is, worst first', () => {
+  const clean: PpVerdictInput = { magento: 'ok', notion: 'found', notionReview: 'Approved', setConsistency: 'matching', hasPlan: true, add: 0, review: 0, extras: 0, orderOk: true, warnings: 0 };
+  assert.deepEqual(ppVerdict(clean), { ok: true, text: 'Matches Notion' });
+  for (const [change, text] of [
+    [{ magento: 'partial' }, 'Magento read partial'], [{ notion: 'partial' }, 'Notion partial'], [{ notionReview: 'Needs review' }, 'Notion needs review'], [{ notionReview: 'Partial' }, 'Notion review partial'], [{ notionReview: 'Unknown' }, 'Notion review unknown'],
+    [{ hasPlan: false }, 'no comparison'], [{ add: 2 }, '2 missing'], [{ review: 1 }, '1 need review'], [{ extras: 3 }, '3 extra in Magento'],
+    [{ orderOk: false }, 'order off'], [{ setConsistency: 'different' }, 'attribute set differs'], [{ setConsistency: 'unknown' }, 'attribute set unknown'], [{ warnings: 1 }, '1 warning'],
+  ] as Array<[Partial<PpVerdictInput>, string]>) {
+    const verdict = ppVerdict({ ...clean, ...change });
+    assert.equal(verdict.ok, false, text); assert.equal(verdict.text, text);
+  }
+  assert.equal(ppVerdict({ ...clean, magento: 'partial', add: 2, extras: 1, orderOk: false }).text, 'Magento read partial · 2 missing · 1 extra in Magento · order off');
+});
+
+test('Notion review "Validado" counts as approved, and a Validado PP with everything matching gets the green verdict', () => {
+  for (const raw of ['Validado', ' validado ', 'Validated', 'Aprovado']) assert.equal(ppReviewLabel(raw).label, 'Approved', raw);
+  assert.equal(ppReviewLabel('Validado').raw, 'Validado');
+  assert.equal(ppReviewLabel('A rever').label, 'Needs review');
+  const verdict = ppVerdict({ magento: 'ok', notion: 'found', notionReview: ppReviewLabel('Validado').label, setConsistency: 'matching',
+    hasPlan: true, add: 0, review: 0, extras: 0, orderOk: true, warnings: 0 });
+  assert.deepEqual(verdict, { ok: true, text: 'Matches Notion' });
 });

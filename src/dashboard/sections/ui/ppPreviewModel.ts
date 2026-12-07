@@ -830,7 +830,7 @@ export function ppReviewLabel(value: string | null | undefined): { label: string
   const key = ppNormal(raw);
   if (!key) return { label: 'Unknown', raw };
   if (key === 'arever' || key === 'rever' || key === 'toreview') return { label: 'Needs review', raw };
-  if (key === 'aprovado' || key === 'approved' || key === 'ok') return { label: 'Approved', raw };
+  if (key === 'aprovado' || key === 'validado' || key === 'validated' || key === 'approved' || key === 'ok') return { label: 'Approved', raw };
   if (key === 'parcial' || key === 'partial') return { label: 'Partial', raw };
   return { label: raw, raw };
 }

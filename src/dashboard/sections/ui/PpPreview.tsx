@@ -7,13 +7,48 @@ import { isPpDraftScanResponse } from '../../../entrypoints/background/ppPreview
 import { isPpListResponse, ppListMatch, ppListProtected, ppListRefusal, ppListSnapshot } from '../../../entrypoints/background/ppList';
 import { ppBusinessCode, PROTECTED_PP_CODE_LIST } from '../../../page/features/pp-scan/protected';
 import type { PpOrderDiagnostics } from '../../../page/features/pp-scan/apply';
-import { attributeSetConsistency, catalogProblems, loadPpIndex, ppApplyPlannedOrder, ppCatalogueReason, ppCatalogueStatus, ppCell, PP_NEUTRAL_NOTICE, PP_NOT_LOADED, ppDropRemovedRows, ppExtraCopies, ppFaceRows, ppMergeReadBack, ppLanguage, ppNotionLists, ppOptionRows, ppOrderCheck, ppPartialMatches, ppPreviewRows, ppSearchMode, ppSearchRows, PP_SEARCH_CAP, ppRemovedVerification, ppReviewLabel, ppSaveRows, ppSavedVerification, ppSnapshotSummary, ppUpdatePlan, ppWithLocationWarnings, PP_STORE_LANGUAGES, type PpIndexLoad } from './ppPreviewModel';
+import { attributeSetConsistency, catalogProblems, loadPpIndex, ppApplyPlannedOrder, ppCatalogueReason, ppCatalogueStatus, ppCell, PP_NEUTRAL_NOTICE, PP_NOT_LOADED, ppDropRemovedRows, ppExtraCopies, ppFaceRows, ppMergeReadBack, ppLanguage, ppNotionLists, ppOptionRows, ppOrderCheck, ppPartialMatches, ppSearchMode, ppSearchRows, PP_SEARCH_CAP, ppRemovedVerification, ppReviewLabel, ppSaveRows, ppSavedVerification, ppSnapshotSummary, ppUpdatePlan, ppWithLocationWarnings, PP_STORE_LANGUAGES, type PpIndexLoad } from './ppPreviewModel';
 import { PpBatchWork, ppBatchCounts, ppPreviewBatchResult, type PpBatchResult, type PpBatchStatus } from './PpBatchWork';
 import { ppPlanFaces } from './ppReconcileModel';
 
 // Apply, Save, Remove and Order are switched off in this build; Preview keeps working.
 const writesOff = !PP_WRITES_ENABLED;
 export const PP_WRITES_OFF_NOTE = 'Apply and Save are switched off in this version (preview only).';
+
+export interface PpVerdictInput {
+  magento: string | undefined; notion: string | undefined; notionReview: string | undefined; setConsistency: string | undefined; hasPlan: boolean;
+  add: number; review: number; extras: number; orderOk: boolean; warnings: number;
+}
+/** One line above the per-face tables. Green only when nothing at all is off; otherwise the worst first. */
+export function ppVerdict(input: PpVerdictInput): { ok: boolean; text: string } {
+  const off: string[] = [];
+  if (input.magento !== 'ok') off.push(input.magento ? 'Magento read ' + input.magento : 'Magento not read');
+  if (input.notion !== 'found') off.push(input.notion ? 'Notion ' + input.notion : 'Notion not read');
+  if (input.notionReview !== undefined && input.notionReview !== 'Approved') off.push(input.notionReview === 'Needs review' ? 'Notion needs review' : 'Notion review ' + input.notionReview.toLowerCase());
+  if (!input.hasPlan) off.push('no comparison');
+  if (input.review) off.push(input.review + ' need review');
+  if (input.add) off.push(input.add + ' missing');
+  if (input.extras) off.push(input.extras + ' extra in Magento');
+  if (!input.orderOk) off.push('order off');
+  if (input.setConsistency !== undefined && input.setConsistency !== 'matching') off.push(input.setConsistency === 'different' ? 'attribute set differs' : 'attribute set unknown');
+  if (input.warnings) off.push(input.warnings === 1 ? '1 warning' : input.warnings + ' warnings');
+  return off.length ? { ok: false, text: off.join(' · ') } : { ok: true, text: 'Matches Notion' };
+}
+/** Stored rows the Notion list does not claim, per face. Same counting as ppExtraCopies, but shown even when a row needs review. */
+function ppUnclaimedRows<T extends { face: string; catalogueId: string }>(plan: Array<{ magentoFace: string; catalogueId: string }>, stored: T[]): T[] {
+  const wanted = new Map<string, number>();
+  for (const row of plan) if (row.catalogueId) wanted.set(row.magentoFace + '|' + row.catalogueId, (wanted.get(row.magentoFace + '|' + row.catalogueId) ?? 0) + 1);
+  const used = new Map<string, number>();
+  return stored.filter(option => {
+    const key = option.face + '|' + option.catalogueId, taken = used.get(key) ?? 0;
+    if (taken < (wanted.get(key) ?? 0)) { used.set(key, taken + 1); return false; }
+    return true;
+  });
+}
+const sameEverywhere = (values: string[]): boolean => values.every(value => value === values[0]);
+const NO_MAGENTO_FACE = '(not found)';
+// The list read always adds this note; it is not a problem with the record.
+const LIST_READ_WARNING = 'Read from the Magento Options Grid list (saved data), not from an edit form.';
 
 const show = (value: unknown): string => value === undefined || value === null ? 'Unknown / not supplied' : JSON.stringify(value, null, 2);
 const time = (value: string | number | undefined | null): string => value == null ? 'Unknown' : new Date(value).toLocaleString();
@@ -503,7 +538,6 @@ export function PpPreview() {
   // The business code of the paired Notion record the plan comes from, sent with Apply and Save.
   const pairedCode = desired?.definition?.code ?? desired?.code ?? chosen?.code ?? '';
   const draft = form && ['ok', 'partial'].includes(form.status) ? form.snapshot : undefined;
-  const rows = desired && draft ? ppPreviewRows(desired, draft) : [];
   const faces = draft ? ppFaceRows(draft) : [];
   const options = draft ? ppOptionRows(draft) : [];
   const notionLists = desired?.definition ? ppNotionLists(desired.definition) : null;
@@ -538,6 +572,15 @@ export function PpPreview() {
       : plan ? plan.rows.filter(row => row.action === 'add' && row.catalogueId)
         .map(row => ({ magentoFace: row.magentoFace, technique: row.technique, catalogueId: row.catalogueId })) : [];
   const review = ppReviewLabel(desired?.definition?.reviewStatus ?? null);
+  const unclaimed = plan ? ppUnclaimedRows(plan.rows, options) : [];
+  const verdict = ppVerdict({
+    magento: form?.status, notion: desired?.status, notionReview: desired?.definition ? review.label : undefined,
+    hasPlan: !!plan, add: plan?.add ?? 0, review: plan?.review ?? 0, extras: unclaimed.length, orderOk: !order || order.ordered,
+    setConsistency: draft ? attributeSetConsistency(draft) : undefined,
+    warnings: draft ? draft.warnings.filter(warning => warning !== LIST_READ_WARNING).length : 0,
+  });
+  const matchedRows = plan ? plan.rows.filter(row => row.magentoFace !== NO_MAGENTO_FACE) : [];
+  const noFaceRows = plan ? plan.rows.filter(row => row.magentoFace === NO_MAGENTO_FACE) : [];
   const catalogueTone = loading ? 'warn' : index.coverage === 'complete' ? 'ok' : index.coverage === 'error' ? 'bad' : 'idle';
   const connectionTone = checking ? 'warn' : connection?.status === 'ready' ? 'ok' : connection ? 'warn' : 'idle';
   const listTone = listing ? 'warn' : list?.status === 'ok' ? 'ok' : list ? 'bad' : 'idle';
@@ -568,7 +611,7 @@ export function PpPreview() {
   const singleStatus = saveState.response?.status === 'saved' ? 'Saved'
     : saveState.response ? 'Save ' + saveState.response.status
       : applyState.response && ['applied', 'partial'].includes(applyState.response.status) ? 'Applied, unsaved'
-        : plan ? plan.add + ' missing in Magento' : result ? 'Read only' : 'No preview';
+        : plan ? 'Previewed' : result ? 'Read only' : 'No preview';
   // Skipped codes count as done; with Apply and Save off, a previewed code is as far as one can go.
   const batchCounts = ppBatchCounts(batchRows.map(row => row.pageId ? batchResults[row.pageId]?.status : undefined));
   return <div class="db-stack">
@@ -577,13 +620,6 @@ export function PpPreview() {
       <button type="button" role="tab" aria-selected={mode === 'single'} class="db-tab" onClick={() => setMode('single')}>Single <span class="db-pill">{singleStatus}</span></button>
       <button type="button" role="tab" aria-selected={mode === 'batch'} class="db-tab" onClick={() => setMode('batch')}>Batch <span class="db-pill">{batchCounts.label}</span></button>
     </div>
-    {mode === 'single' && result ? <div class="db-pills">
-      <span class="db-pill">PP {desired?.code ?? 'unknown'}</span>
-      <span class={'db-pill' + (singleStatus === 'Saved' ? ' db-pill--ok' : '')}>{singleStatus}</span>
-      {plan ? <span class="db-pill">{plan.add} missing in Magento · {plan.present} present · {plan.review} review</span> : null}
-      {order && order.faces.length ? <span class={'db-pill' + (order.ordered ? ' db-pill--ok' : ' db-pill--bad')}>{order.ordered ? 'Order follows Notion' : order.outOfPlace.length + ' row(s) out of order'}</span> : null}
-      {readBackAt ? <span class="db-pill">Read back {time(readBackAt)}</span> : null}
-    </div> : null}
     {mode === 'batch' ? <PpBatchWork rows={batchRows} results={batchResults} onBrowse={() => setMode('single')}
       onOpen={row => {
         if (!row.pageId) return;
@@ -600,7 +636,7 @@ export function PpPreview() {
     <section class="db-card">
       <h2><span class="db-step">1</span>Pick a Notion PP</h2>
       <p class="db-note">Load the list, click a PP. Tick rows for Batch.</p>
-      <details class="db-disclosure"><summary>How this works and its limits</summary>
+      <details class="db-disclosure"><summary aria-label="How this works and its limits" title="How this works and its limits">?</summary>
         <ul class="db-pp-list">
           <li>Magento list (default): reads the saved PP list from any open Magento admin tab. Exactly one record per code, which you confirm once.</li>
           <li>Options Grid reads only rows already loaded. Filter and page it yourself; freshness is not verified.</li>
@@ -615,13 +651,14 @@ export function PpPreview() {
       </details>
       <div class="db-actions">
         <button type="button" class="db-btn" disabled={loading} onClick={() => void load()}>Load PP catalogue</button>
-        <button type="button" class="db-btn" disabled={!loading} onClick={stopLoad}>Stop catalogue load</button>
+        {loading ? <button type="button" class="db-btn" onClick={stopLoad}>Stop catalogue load</button> : null}
         <span class={'db-pill db-pill--' + catalogueTone} role="status" aria-live="polite">{ppCatalogueStatus(index, loading)}</span>
       </div>
       {ppCatalogueReason(index, loading) ? <p class={index.coverage === 'error' ? 'db-warn' : 'db-note'} role={index.coverage === 'error' ? 'alert' : 'status'}>{index.reason}</p> : null}
       <label class="db-field"><span>Search loaded codes or titles</span><input value={filter} onInput={event => setFilter(event.currentTarget.value)} /></label>
-      <p class="db-meta">{chosen ? 'Picked ' + chosen.code + ' · ' : 'None picked · '}{checked.length} ticked for Batch · {search.matches} match(es) · {search.matches > visible.length ? `showing the first ${visible.length}; narrow the search to see the rest` : `${visible.length} visible`} · {searchHint ? ' · ' + searchHint : ''}</p>
-      <div class="db-table-wrap"><table class="db-table db-table--select"><thead><tr><th scope="col">Batch</th><th scope="col">Exact code</th><th scope="col">Notion title</th><th scope="col">Review</th><th scope="col">Identity status</th></tr></thead><tbody>
+      <p class="db-meta">{chosen ? 'Picked ' + chosen.code : 'None picked'} · {checked.length} ticked for Batch{search.matches > visible.length ? ` · showing the first ${visible.length} of ${search.matches}; narrow the search to see the rest` : ''}{searchHint ? ' · ' + searchHint : ''}</p>
+      {index.rows.length && index.coverage !== 'complete' ? <p class="db-note">Not yet checked (catalogue incomplete): a code may still repeat.</p> : null}
+      <div class="db-table-wrap"><table class="db-table db-table--select"><thead><tr><th scope="col">Batch</th><th scope="col">Exact code</th><th scope="col">Notion title</th><th scope="col">Review</th></tr></thead><tbody>
         {visible.map(({ row, position }) => {
           const selected = !!row.pageId && checked.includes(row.pageId);
           // A problem row has no safe identity, so it can be neither picked nor queued.
@@ -651,8 +688,8 @@ export function PpPreview() {
               event.preventDefault(); pickRecord(row.pageId!);
             }}>
             <td><input type="checkbox" aria-label={'Queue PP ' + (row.code ?? 'missing code') + ' for Batch'} disabled={!!problems[position]} checked={selected} onChange={event => setRow(row, event.currentTarget.checked)} /></td>
-            <td class="db-mono">{row.code === null ? 'Unknown' : row.code}</td><td>{row.name ?? 'Unknown'}</td>
-            <td title={row.reviewStatus ?? undefined}>{ppReviewLabel(row.reviewStatus ?? null).label}</td><td>{problems[position] ?? (index.coverage === 'complete' ? 'Unique code' : 'Not yet checked (catalogue incomplete)')}</td>
+            <td class="db-mono">{row.code === null ? 'Unknown' : row.code}</td><td>{row.name ?? 'Unknown'}{problems[position] ? <em class="db-warn"> {problems[position]}</em> : null}</td>
+            <td title={row.reviewStatus ?? undefined}>{ppReviewLabel(row.reviewStatus ?? null).label}</td>
           </tr>;
         })}
       </tbody></table></div>
@@ -687,7 +724,6 @@ export function PpPreview() {
           setConnection({ ...connection, status: 'changed', reason: 'Choose a detected tab; the connection is checked again when you pick one.' });
         }}><option value="">Choose a detected tab explicitly</option>{connection.tabs.map(tab => <option key={tab.tabId} value={tab.tabId}>Tab {tab.tabId} · {tab.host} · {tab.kind}{tab.loading ? ' · loading' : ''}</option>)}</select></label>
       </> : null}
-      <div class="db-actions"><button type="button" class="db-btn" disabled={busy || checking} onClick={() => switchMode('list')}>Use the Magento list read</button></div>
     </section>
     <section class="db-card">
       <h2><span class="db-step">3</span>Pair and preview</h2>
@@ -710,7 +746,7 @@ export function PpPreview() {
         <span class={'db-pill db-pill--' + listTone} role="status">{listing ? 'Reading' : !list ? 'Not read' : list.status === 'ok' ? `${list.records?.length ?? 0} records · ${list.host} · ${time(list.readAt)}` : 'Magento list ' + list.status}</span>
       </div>
       {list && list.status !== 'ok' ? <p class="db-note" role="alert">{list.reason}</p> : null}
-      {labels ? <p class="db-meta">{labels.entries ? labels.reason + ' Read once this session for ' + labels.host + '.' : 'Technique labels unavailable: ' + labels.reason + ' Catalogue ids are shown instead.'}</p> : null}
+      {labels && !labels.entries ? <p class="db-meta">{'Technique labels unavailable: ' + labels.reason + ' Catalogue ids are shown instead.'}</p> : null}
       {list?.status !== 'ok' ? null
         : !chosen ? <p class="db-hint">Pick a PP in step 1 to match it.</p>
         : protectedHit ? <p class="db-warn" role="alert">{ppListRefusal(protectedHit)}</p>
@@ -719,7 +755,6 @@ export function PpPreview() {
           <span>PP {chosenCode} → record {matchRecord.entityId} ({matchRecord.label || 'no label'}). This is the right Magento record.</span></label>
         : match?.status === 'duplicate' ? <p class="db-warn" role="alert">PP {chosenCode} has {match.records.length} Magento records ({match.records.map(record => record.entityId).join(', ')}). Needs review: no record is chosen for you.</p>
         : <p class="db-warn" role="alert">No Magento record is labelled AS&gt;PP{(chosenCode ?? '').padStart(4, '0')}. Needs review.</p>}
-      <div class="db-actions"><button type="button" class="db-btn" disabled={busy || listing} onClick={() => switchMode('form')}>Use the old form read</button></div>
     </section>
     <section class="db-card">
       <h2><span class="db-step">3</span>Preview</h2>
@@ -730,21 +765,17 @@ export function PpPreview() {
     </section>
     </>}
     {result ? <section class="db-card db-summary">
-      <div class="db-card-head"><h2>Preview summary</h2><span class="db-badge">Preview</span></div>
-      <p><strong>{desired?.definition?.name ?? 'Notion title not supplied'}</strong></p>
-      <div class="db-pills">
-        <span class="db-pill">PP {desired?.code ?? 'unknown'}</span>
-        <span class="db-pill">Entity {entityId}</span>
-        <span class="db-pill">{summary ? (summary.faces === 1 ? '1 face' : summary.faces + ' faces') : '0 faces'}</span>
-        <span class="db-pill">{summary ? (summary.options === 1 ? '1 option row' : summary.options + ' option rows') : '0 option rows'}</span>
-        {summary && summary.warnings ? <span class="db-pill db-pill--warn">{summary.warnings === 1 ? '1 warning' : summary.warnings + ' warnings'}</span> : null}
-      </div>
+      <h2>PP {desired?.code ?? 'unknown'} · {desired?.definition?.name ?? 'Notion title not supplied'}</h2>
+      <p class="db-meta">Magento record {entityId || 'unknown'} · Notion {desired?.status ?? 'not read'}</p>
+      <p class={'db-verdict db-verdict--' + (verdict.ok ? 'ok' : 'warn')} role="status">{verdict.text}</p>
+      <p class="db-meta">Magento {form?.source === 'current-open-page-draft' ? 'current draft' : form?.source === 'magento-options-list' ? 'saved list' : 'fresh form'} {form?.status ?? 'not read'} {time(form?.readAt)} · Notion {desired?.status ?? 'not read'} {time(desired?.checkedAt)}{review.label === 'Needs review' ? ' · ' + review.label : ''}{draft ? ' · ' + (attributeSetConsistency(draft) === 'matching' ? 'attribute set matches the form' : 'attribute set ' + attributeSetConsistency(draft)) : ''}{readBackAt ? ' · read back ' + time(readBackAt) : ''}</p>
+      {!draft ? <p class="db-warn" role="alert">No usable Magento snapshot. Check the connection, then preview again.</p> : null}
+      {!desired?.definition ? <p class="db-warn" role="alert">No unique desired definition. Comparison blocked.</p> : null}
+      {draft && desired?.definition && ppCell(draft.general.option_title).trim().toLowerCase() !== (desired.definition.name ?? '').trim().toLowerCase()
+        ? <p class="db-note">Magento title: {ppCell(draft.general.option_title)}</p> : null}
+      {options.length && options.every(option => !option.label) ? <p class="db-note">{form?.source === 'magento-options-list' ? 'No labels: the technique labels were not read. Catalogue ids are shown.' : 'No labels: Magento shows labels only after the Options tab is opened. Catalogue ids are shown.'}</p> : null}
     </section> : null}
-    {plan ? <section class="db-card"><div class="db-card-head"><h2>Planned changes <span class="db-badge">Existing record only</span></h2>
-      <button type="button" class="db-btn" disabled={!!previewBlocked || busy}
-        title={previewBlocked || 'Read the Notion reference and the Magento form again for this pairing'}
-        onClick={() => void (readMode === 'list' ? readFromList() : read())}>Refresh</button>
-    </div>
+    {plan ? <section class="db-card"><div class="db-card-head"><h2>Planned changes <span class="db-badge">Existing record only</span></h2></div>
       <div class="db-pills">
         <span class={'db-pill' + (plan.add ? ' db-pill--ok' : '')}>{plan.add} missing in Magento</span>
         <span class="db-pill">{plan.present} already present</span>
@@ -764,18 +795,35 @@ export function PpPreview() {
             onClick={() => setApplyState({ phase: 'confirming', kind: 'rebuild' })}>Rebuild row order</button>
           <span class="db-meta"> Removes out-of-order rows and re-adds them in Notion order, with new record IDs. Unsaved.</span>
         </div> : null}
-        {order.faces.map(face => <p key={face.face} class={face.outOfPlace.length ? 'db-warn' : 'db-note'} role={face.outOfPlace.length ? 'alert' : undefined}>
-          {face.face}: Notion {face.wanted.join(' → ')}. Form {face.actual.join(' → ')}.
-          {face.outOfPlace.length ? ' Out of order: ' + face.outOfPlace.join(', ') + '.' : ''}
+        {order.faces.filter(face => face.outOfPlace.length).map(face => <p key={face.face} class="db-warn" role="alert">
+          {face.face}: Out of order: {face.outOfPlace.join(', ')}. Notion {face.wanted.join(' → ')}. Form {face.actual.join(' → ')}.
         </p>)}
       </div> : null}
-      {ppPlanFaces(plan.rows).map(group => <details class="db-disclosure" key={group.face}>
-        <summary>{group.face || '(no face)'} · {group.add} missing in Magento · {group.present} already present{group.review ? ' · ' + group.review + ' review' : ''}</summary>
-        <div class="db-table-wrap"><table class="db-table"><thead><tr><th scope="col">Face (Notion)</th><th scope="col">Technique (Notion)</th><th scope="col">Catalogue id</th><th scope="col">Action</th><th scope="col">Note</th></tr></thead><tbody>
-          {group.rows.map((row, index) => <tr key={row.face + index}><td>{row.face}</td><td>{row.technique}</td><td>{row.catalogueId || '(none)'}</td><td>{row.action === 'add' ? <span class="db-pill db-pill--ok">Add</span> : row.action === 'present' ? <span class="db-pill">Already present</span> : <span class="db-pill db-pill--warn">Review</span>}</td><td>{row.note || '(none)'}</td></tr>)}
+      {ppPlanFaces(matchedRows).map(group => <div class="db-face" key={group.face}>
+        <h3>{group.face || '(no face)'} <span class="db-meta">· {group.add} missing in Magento · {group.present} already present{group.review ? ' · ' + group.review + ' review' : ''}</span></h3>
+        <div class="db-table-wrap"><table class="db-table"><thead><tr><th scope="col">Notion option</th><th scope="col">Magento row</th><th scope="col">Status</th></tr></thead><tbody>
+          {group.rows.map((row, index) => {
+            const label = row.catalogueId ? options.find(option => option.catalogueId === row.catalogueId && option.label)?.label : '';
+            return <tr key={row.face + index}><td>{row.technique}</td>
+              <td>{row.action === 'add' ? '(none)' : row.catalogueId ? (row.action === 'present' && label ? label + ' (id ' + row.catalogueId + ')' : 'id ' + row.catalogueId) : '(none)'}</td>
+              <td>{row.action === 'add' ? <span class="db-pill db-pill--ok">Add</span> : row.action === 'present' ? <span class="db-pill">Already present</span> : <span class="db-pill db-pill--warn">Review</span>}{row.note ? <em> {row.note}</em> : null}</td></tr>;
+          })}
         </tbody></table></div>
-      </details>)}
-      {plan.unlistedItems ? <p class="db-note">{plan.unlistedItems} Magento row(s) are not in this plan and stay untouched.</p> : null}
+        {(() => {
+          const extra = unclaimed.filter(option => option.face === group.face);
+          return extra.length ? <p class="db-warn">Also in Magento, not in Notion: {extra.length === 1 ? '1 row' : extra.length + ' rows'} ({extra.map(option => option.label || 'id ' + option.catalogueId).join(', ')})</p> : null;
+        })()}
+      </div>)}
+      {noFaceRows.length ? <div class="db-face">
+        <h3>Notion options with no Magento face</h3>
+        <ul class="db-pp-list">{Array.from(new Set(noFaceRows.map(row => row.face))).map(face =>
+          <li key={face}><strong>{face || '(no face)'}</strong>: {noFaceRows.filter(row => row.face === face).map(row => row.technique).join(', ')}</li>)}</ul>
+      </div> : null}
+      {(() => {
+        const inPlan = new Set(matchedRows.map(row => row.magentoFace));
+        const other = unclaimed.filter(option => !inPlan.has(option.face));
+        return other.length ? <p class="db-warn">Also in Magento, on faces Notion does not list: {other.map(option => option.face + ' · ' + (option.label || 'id ' + option.catalogueId)).join(', ')}</p> : null;
+      })()}
       {!writesOff && options.length && form?.source !== 'magento-options-list' ? <div class="db-remove">
         <h3>Remove existing rows <span class="db-badge">Manual</span></h3>
         <p class="db-note">Tick the exact rows to remove, one copy at a time. Notion never removes rows by itself. Save is separate.</p>
@@ -894,61 +942,50 @@ export function PpPreview() {
           .then(() => setSortCopy('Copied.'), () => setSortCopy('Clipboard unavailable. Select and copy the text above.'));
       }}>Copy diagnostic</button><span role="status">{sortCopy}</span></div>
     </section> : null}
-    {result ? <div class="db-grid">
-      <section class="db-card">
-        <div class="db-card-head"><h2>Magento read</h2>
-          <span class={'db-pill db-pill--' + (!form ? 'bad' : ['ok', 'partial'].includes(form.status) ? 'ok' : 'warn')}>{!form ? 'not read' : form.status}</span></div>
-        {draft ? <div class="db-pills">
-          <span class="db-pill">Entity {draft.entityId}</span>
-          <span class="db-pill">Attribute set {ppCell(draft.providerAttributeSetId)}</span>
-          <span class={'db-pill' + (attributeSetConsistency(draft) === 'matching' ? ' db-pill--ok' : ' db-pill--warn')}>{attributeSetConsistency(draft) === 'matching' ? 'Set matches the form' : 'Attribute set ' + attributeSetConsistency(draft)}</span>
-          {draft.warnings.length ? <span class="db-pill db-pill--warn">{draft.warnings.length === 1 ? '1 warning' : draft.warnings.length + ' warnings'}</span> : null}
-          <span class="db-pill">Read {time(form?.readAt)}</span>
-        </div> : null}
-        {!draft ? <p>No usable Magento snapshot. Check the connection, then preview again.</p> : null}
-      </section>
-      <section class="db-card">
-        <div class="db-card-head"><h2>Notion reference</h2>
-          <span class={'db-pill db-pill--' + (desired?.status === 'found' ? 'ok' : 'warn')}>{desired?.status ?? 'not read'}</span></div>
-        <p><strong>{desired?.definition?.name ?? 'No unique Notion definition'}</strong></p>
-        <div class="db-pills">
-          <span class="db-pill">Code {desired?.code ?? 'unknown'}</span>
-          {desired?.definition ? <span class={'db-pill' + (review.label === 'Needs review' ? ' db-pill--warn' : '')} title={review.raw || 'not supplied'}>{review.label}</span> : null}
-          <span class="db-pill">Read {time(desired?.checkedAt)}</span>
-          <span class="db-pill">Edited {time(desired?.definition?.lastEditedAt)}</span>
-        </div>
-        {!desired?.definition ? <p>No unique desired definition. Comparison blocked.</p> : null}
-      </section>
-    </div> : null}
-    {rows.length ? <section class="db-card"><h2>Side-by-side reference</h2>
-      {summary ? <p><strong>Magento</strong> entity {draft?.entityId} · Attribute set {summary.attributeSet || '(not supplied)'} · {summary.faces} face(s) · {summary.options} option row(s) · {summary.languages.length} language(s) · {summary.warnings} warning(s)</p> : null}
-      <div class="db-table-wrap"><table class="db-table"><thead><tr><th scope="col">Field</th><th scope="col">{form?.source === 'current-open-page-draft' ? 'Magento current draft' : form?.source === 'magento-options-list' ? 'Magento list (saved)' : 'Magento fresh form'}</th><th scope="col">Notion PP Catalog V2</th></tr></thead><tbody>
-        {rows.map(row => <tr key={row.field}><th scope="row">{row.field}</th><td>{row.magento}</td><td>{row.notion}</td></tr>)}
-      </tbody></table></div>
-      {faces.length ? <><h3>Magento faces (locations)</h3>
-        <div class="db-table-wrap"><table class="db-table"><thead><tr><th scope="col">Face</th>{languages.map(([, label]) => <th scope="col" key={label}>{label}</th>)}<th scope="col">Key</th><th scope="col">Sort</th><th scope="col">Price</th></tr></thead><tbody>
-          {faces.map(face => <tr key={face.position}><th scope="row">{face.name || '(blank)'}</th>
-            {languages.map(([store, label]) => <td key={label}>{face.translations[store] || '(blank)'}</td>)}
-            <td>{ppCell(face.keyId)}</td><td>{ppCell(face.sort)}</td><td>{ppCell(face.price)}</td></tr>)}
-        </tbody></table></div></> : null}
-      {options.length ? <><h3>Magento options (technique rows)</h3>
-        <div class="db-table-wrap"><table class="db-table"><thead><tr><th scope="col">#</th><th scope="col">Face</th><th scope="col">Catalogue id</th><th scope="col">Name (page label)</th><th scope="col">Sort</th><th scope="col">Store</th></tr></thead><tbody>
-          {options.map(option => <tr key={option.position}><td>{option.position}</td><td>{option.face}</td><td>{ppCell(option.catalogueId)}</td><td>{option.label || '(not read)'}</td><td>{ppCell(option.sort)}</td><td>{option.store ? ppLanguage(option.store) : '(blank)'}</td></tr>)}
-        </tbody></table></div></> : null}
-      {notionLists ? <><h3>Notion PP Catalog V2 (global lists)</h3>
+    {draft ? <section class="db-card"><details class="db-disclosure"><summary>All Magento faces, options and Notion lists</summary>
+      {summary ? <p class="db-note">Magento record {draft.entityId} · attribute set {summary.attributeSet || '(not supplied)'} · {summary.faces} face(s) · {summary.options} option row(s) · {summary.languages.length} language(s)</p> : null}
+      {faces.length ? (() => {
+        const columns = [['Key', faces.map(face => ppCell(face.keyId))], ['Sort', faces.map(face => ppCell(face.sort))], ['Price', faces.map(face => ppCell(face.price))]] as Array<[string, string[]]>;
+        const shown = columns.filter(([, values]) => !sameEverywhere(values)), hidden = columns.filter(([, values]) => sameEverywhere(values));
+        return <>
+          <h3>Magento faces (locations)</h3>
+          {hidden.length ? <p class="db-meta">{hidden.map(([name, values]) => name + ' ' + (values[0] ?? '')).join(' · ')} on every row</p> : null}
+          <div class="db-table-wrap"><table class="db-table"><thead><tr><th scope="col">Face</th>{languages.map(([, label]) => <th scope="col" key={label}>{label}</th>)}{shown.map(([name]) => <th scope="col" key={name}>{name}</th>)}</tr></thead><tbody>
+            {faces.map((face, at) => <tr key={face.position}><th scope="row">{face.name || '(blank)'}</th>
+              {languages.map(([store, label]) => <td key={label}>{face.translations[store] || '(blank)'}</td>)}
+              {shown.map(([name, values]) => <td key={name}>{values[at]}</td>)}</tr>)}
+          </tbody></table></div></>;
+      })() : null}
+      {options.length ? (() => {
+        const columns = [['Sort', options.map(option => ppCell(option.sort))], ['Store', options.map(option => option.store ? ppLanguage(option.store) : '(blank)')]] as Array<[string, string[]]>;
+        const shown = columns.filter(([, values]) => !sameEverywhere(values)), hidden = columns.filter(([, values]) => sameEverywhere(values));
+        return <>
+          <h3>Magento options (technique rows)</h3>
+          {hidden.length ? <p class="db-meta">{hidden.map(([name, values]) => name + ' ' + (values[0] ?? '')).join(' · ')} on every row</p> : null}
+          <div class="db-table-wrap"><table class="db-table"><thead><tr><th scope="col">#</th><th scope="col">Face</th><th scope="col">Catalogue id</th><th scope="col">Name (page label)</th>{shown.map(([name]) => <th scope="col" key={name}>{name}</th>)}</tr></thead><tbody>
+            {options.map((option, at) => <tr key={option.position}><td>{option.position}</td><td>{option.face}</td><td>{ppCell(option.catalogueId)}</td><td>{option.label || '(not read)'}</td>{shown.map(([name, values]) => <td key={name}>{values[at]}</td>)}</tr>)}
+          </tbody></table></div></>;
+      })() : null}
+      {notionLists ? <>
+        <h3>Notion lists (property values; the plan reads the body location table)</h3>
         <ul class="db-pp-list">
           <li><strong>Faces:</strong> {notionLists.faces}</li>
           <li><strong>Options:</strong> {notionLists.options}</li>
           <li><strong>Techniques:</strong> {notionLists.techniques}</li>
         </ul>
-</> : null}
-      <p class="db-note">Catalogue ids are raw Magento values; labels are display only.{options.length && options.every(option => !option.label) ? (form?.source === 'magento-options-list' ? ' No label: the technique labels were not read.' : ' No label: Magento shows labels only after the Options tab is opened.') : ''}</p>
-    </section> : null}
-    {index.checkedAt || index.reason !== 'Catalogue not loaded.' || connection || result ? <section class="db-card">
+      </> : null}
+      <p class="db-note">Catalogue ids are raw Magento values; labels are display only.</p>
+    </details></section> : null}
+    <section class="db-card">
       <div class="db-card-head"><h2>Diagnostics and details</h2><span class="db-badge">Read-only</span></div>
       <details class="db-disclosure"><summary>Catalogue</summary>
-        <p class="db-note">Coverage {index.coverage}. {index.rows.length} row(s). Read {time(index.checkedAt)}.</p>
+        <p class="db-note">Coverage {index.coverage}. {index.rows.length} row(s). Read {time(index.checkedAt)}. {search.matches} match(es), {visible.length} visible.</p>
         <p class="db-note">{index.reason}</p>
+      </details>
+      <details class="db-disclosure"><summary>Read mode</summary>
+        <p class="db-note">{readMode === 'list' ? 'Reading the saved PP list from an open Magento admin tab.' : 'Reading one edit form (old path).'}</p>
+        {labels?.entries ? <p class="db-note">{labels.reason + ' Read once this session for ' + labels.host + '.'}</p> : null}
+        <div class="db-actions"><button type="button" class="db-btn" disabled={busy || listing || checking} onClick={() => switchMode(readMode === 'list' ? 'form' : 'list')}>{readMode === 'list' ? 'Use the old form read' : 'Use the Magento list read'}</button></div>
       </details>
       {connection ? <details class="db-disclosure"><summary>Connection and helper</summary>
         <p class="db-note">Connection {connection.status}. {connection.reason}</p>
@@ -960,8 +997,8 @@ export function PpPreview() {
           : ' The helper form was read again at ' + time(readBackAt) + ', unsaved.') : ''} Read {time(form.readAt)}.</p>
         <p>Status: {form.status} · helper cleanup: {form.cleanup} · host {form.host}.</p>
         <p class="db-note">{form.reason}</p>
-        {form.reference ? <p class="db-note">Address source: {form.reference.kind}.{form.reference.grid ? <> Loaded Grid: {form.reference.grid.status}; rows {form.reference.grid.loadedRows ?? 'unknown'} of {form.reference.grid.totalRows ?? 'unknown'}; page {form.reference.grid.page ?? 'unknown'}, page size {form.reference.grid.pageSize ?? 'unknown'}. Loaded data only; filters or paging may hide other records.{form.reference.grid.detail ? <> Rejected: {form.reference.grid.detail}.</> : null}</> : null}</p> : null}
-        {form.readiness ? <div class="db-note">
+        {form.source !== 'magento-options-list' && form.reference ? <p class="db-note">Address source: {form.reference.kind}.{form.reference.grid ? <> Loaded Grid: {form.reference.grid.status}; rows {form.reference.grid.loadedRows ?? 'unknown'} of {form.reference.grid.totalRows ?? 'unknown'}; page {form.reference.grid.page ?? 'unknown'}, page size {form.reference.grid.pageSize ?? 'unknown'}. Loaded data only; filters or paging may hide other records.{form.reference.grid.detail ? <> Rejected: {form.reference.grid.detail}.</> : null}</> : null}</p> : null}
+        {form.source !== 'magento-options-list' && form.readiness ? <div class="db-note">
           <p>Readiness checks: {form.readiness.checks}. Full reads: {form.readiness.extractions}. Elapsed: {(form.readiness.elapsedMs / 1000).toFixed(1)}s.</p>
           <p>Last checkpoint: {form.readiness.last?.stage ?? 'none'}. Document: {form.readiness.last?.document ?? 'unknown'}. Registry: {form.readiness.last?.registry ?? 'unknown'}. Provider: {form.readiness.last?.provider ?? 'unknown'}. Data: {form.readiness.last?.data ?? 'unknown'}. Identity: {form.readiness.last?.identity ?? 'unknown'}.</p>
           <p>Last scan: {form.readiness.lastScanStatus ?? 'not attempted'}. Warning codes: {form.readiness.warningCodes.join(', ') || 'none'}.{form.readiness.last?.blockedAccessor ? ' An accessor was blocked.' : ''}</p>
@@ -987,7 +1024,7 @@ export function PpPreview() {
         <p class="db-note">{plan.catalogueSize} catalogue entries read. {plan.locations} location row(s) in Notion.</p>
       </details> : null}
       {draft ? <details><summary>Show raw Magento snapshot</summary><pre class="db-pp-data">{show(draft)}</pre></details> : null}
-    </section> : null}
+    </section>
     </>}
   </div>;
 }

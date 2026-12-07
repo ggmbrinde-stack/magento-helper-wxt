@@ -1111,3 +1111,26 @@ body {
   color: var(--db-ink);
   box-shadow: 0 1px 2px rgba(0, 0, 0, 0.08);
 }
+
+.db-verdict {
+  margin: 0 0 8px;
+  font-weight: 600;
+}
+
+.db-verdict--ok {
+  color: var(--mhx-ok);
+}
+
+.db-verdict--warn {
+  color: var(--mhx-bad);
+}
+
+.db-face h3 {
+  margin: 12px 0 6px;
+}
+
+.db-disclosure > summary[aria-label] {
+  cursor: pointer;
+  width: 1.6em;
+  text-align: center;
+}
