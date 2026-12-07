@@ -33,6 +33,22 @@ export interface PpIndexLoad {
   checkedAt?: string;
 }
 
+/** The step 1 status pill. A failed load reads as an error even when no page came back. */
+export function ppCatalogueStatus(index: Pick<PpIndexLoad, 'coverage' | 'checkedAt'>, loading: boolean): string {
+  return loading ? 'Loading catalogue' : index.coverage === 'error' ? 'Catalogue error'
+    : index.checkedAt ? 'Catalogue ' + index.coverage : 'Catalogue not loaded';
+}
+
+export const PP_NEUTRAL_NOTICE = 'Load the list, click a PP, point at Magento, pair, then preview.';
+const PP_NOT_LOADED_REASON = 'Catalogue not loaded.';
+export const PP_NOT_LOADED: PpIndexLoad = { rows: [], coverage: 'partial', reason: PP_NOT_LOADED_REASON };
+
+/** Why a finished load is not complete (error, partial, time limit, cancelled), or null when there is nothing to explain. */
+export function ppCatalogueReason(index: Pick<PpIndexLoad, 'coverage' | 'reason' | 'checkedAt'>, loading: boolean): string | null {
+  if (loading || index.coverage === 'complete') return null;
+  return index.coverage === 'partial' && !index.checkedAt && index.reason === PP_NOT_LOADED_REASON ? null : index.reason;
+}
+
 /** One page at a time; stopping never schedules another queued Notion request. */
 export async function loadPpIndex(
   fetchPage: (cursor?: string) => Promise<unknown>,

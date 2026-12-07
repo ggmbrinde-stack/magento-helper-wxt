@@ -431,15 +431,6 @@ body {
   font-size: 13px;
 }
 
-/*
- * A narrow card squeezes every column to min-content, which turns a long reason
- * cell into a 600px-tall ribbon. Keep a readable width and let the existing
- * `.db-table-wrap` scroll instead.
- */
-.db-table--reconcile {
-  min-width: 720px;
-}
-
 .db-table-wrap {
   overflow-x: auto;
 }
@@ -1066,6 +1057,11 @@ body {
 
 .db-table--select tbody tr.db-row--selected td {
   background: var(--db-tint);
+}
+
+.db-table--select tbody tr:focus-visible {
+  outline: 2px solid var(--db-accent);
+  outline-offset: -2px;
 }
 
 .db-save {

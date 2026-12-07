@@ -8,7 +8,7 @@ import { ppReviewLabel } from './ppPreviewModel';
 const writesOff = !PP_WRITES_ENABLED;
 
 /**
- * Where a queued code stands. Only the single-PP lane writes these: this screen reads them and
+ * Where a queued code stands. Only the Single screen writes these: this screen reads them and
  * never sends a preview, apply, order or save request of its own.
  */
 export type PpBatchStatus = 'waiting' | 'previewed' | 'applied' | 'saved' | 'attention' | 'skipped';
@@ -45,6 +45,14 @@ const terminal = (status: PpBatchStatus | undefined): boolean => status === 'sav
 const tone = (status: PpBatchStatus): string => status === 'saved' || (writesOff && status === 'previewed') ? ' db-pill--ok'
   : status === 'attention' ? ' db-pill--warn' : '';
 
+/** Codes the operator is finished with, for the counter: saved (previewed while writes are off) or skipped. */
+export function ppBatchCounts(statuses: Array<PpBatchStatus | undefined>, writesEnabled: boolean = PP_WRITES_ENABLED):
+  { queued: number; skipped: number; done: number; label: string } {
+  const skipped = statuses.filter(status => status === 'skipped').length;
+  const done = statuses.filter(status => status === (writesEnabled ? 'saved' : 'previewed')).length + skipped;
+  return { queued: statuses.length, skipped, done, label: done + ' of ' + statuses.length + ' done' + (skipped ? ' (' + skipped + ' skipped)' : '') };
+}
+
 export function PpBatchWork({ rows, results, onOpen, onSkip, onBrowse }: {
   rows: PpCatalogIndexRow[];
   results: Record<string, PpBatchResult>;
@@ -72,23 +80,21 @@ export function PpBatchWork({ rows, results, onOpen, onSkip, onBrowse }: {
     }
     pick(from + 1 < rows.length ? from + 1 : from);
   };
-  const done = rows.filter(row => resultOf(row)?.status === (writesOff ? 'previewed' : 'saved')).length;
+  const counts = ppBatchCounts(rows.map(row => resultOf(row)?.status));
   const attention = rows.filter(row => resultOf(row)?.status === 'attention').length;
   const left = rows.filter(row => !terminal(resultOf(row)?.status)).length;
   return <>
     <section class="db-card">
-      <div class="db-card-head"><h2>Batch work</h2><span class="db-badge">One code at a time</span></div>
-      <p class="db-note">{writesOff
-        ? 'Work through the ticked codes in order. Opening a code hands it to One PP at a time, where you preview it. Apply and Save are switched off in this version, so a code is done once it is previewed. This screen sends no Magento or Notion request and saves nothing.'
-        : 'Work through the ticked codes in order. Opening a code hands it to One PP at a time, where preview, apply, order and save stay the same single-PP steps with their own confirmations. This screen sends no Magento or Notion request and saves nothing.'}</p>
+      <div class="db-card-head"><h2>Batch work</h2><span class="db-badge">Batch</span></div>
+      <p class="db-note">{writesOff ? 'Open a code to preview it in Single. A code is done once previewed.' : 'Open a code to work on it in Single.'}</p>
       <div class="db-pills">
         <span class="db-pill">{rows.length} queued</span>
         <span class="db-pill">{left} left</span>
-        <span class={'db-pill' + (done ? ' db-pill--ok' : '')}>{done} {writesOff ? 'previewed' : 'saved'}</span>
+        <span class={'db-pill' + (counts.done ? ' db-pill--ok' : '')}>{counts.label}</span>
         {attention ? <span class="db-pill db-pill--warn">{attention} need attention</span> : null}
       </div>
       <div class="db-actions">
-        <button type="button" class="db-btn" onClick={onBrowse}>Choose codes in One PP at a time</button>
+        <button type="button" class="db-btn" onClick={onBrowse}>Choose codes in Single</button>
       </div>
     </section>
     <section class="db-card">
@@ -101,20 +107,17 @@ export function PpBatchWork({ rows, results, onOpen, onSkip, onBrowse }: {
           <span class="db-pill">Queued {position + 1} of {rows.length}</span>
           <span class={'db-pill' + (currentResult ? tone(currentResult.status) : '')}>{PP_BATCH_LABEL[currentResult?.status ?? 'waiting']}</span>
         </div>
-        <p class="db-note">{currentResult?.note ?? 'Not opened yet. The other queued codes are untouched while this one is worked on.'}</p>
+        <p class="db-note">{currentResult?.note ?? 'Not opened yet.'}</p>
         <div class="db-actions">
-          <button type="button" class="db-btn db-btn--primary" onClick={() => onOpen(current)}>Open this code in Single progress</button>
+          <button type="button" class="db-btn db-btn--primary" onClick={() => onOpen(current)}>Open this code in Single</button>
           <button type="button" class="db-btn" onClick={() => { onSkip(current); step(position); }}>Skip this code</button>
           <button type="button" class="db-btn" disabled={rows.length < 2} onClick={() => step(position)}>Next code</button>
         </div>
-        <p class="db-hint">{writesOff
-          ? 'Opening a code only selects it in the single-PP flow. The pairing and the connection check there are still yours; previewing changes no Magento or Notion data.'
-          : 'Opening a code only selects it in the single-PP flow. The pairing, the connection check and every confirmation there are still yours.'}</p>
-      </> : <p class="db-empty">No codes queued. Tick PP records in the catalogue first.</p>}
+      </> : <p class="db-empty">No codes queued. Tick PP rows in Single first.</p>}
     </section>
     <section class="db-card">
       <h2>Queue</h2>
-      <p class="db-note">Read-only order. Select a row to make it the current code.</p>
+      <p class="db-note">Select a row to make it current.</p>
       <div class="db-table-wrap"><table class="db-table db-table--select">
         <thead><tr><th scope="col">Order</th><th scope="col">Code</th><th scope="col">Title</th><th scope="col">Review</th><th scope="col">Status</th></tr></thead>
         <tbody>
@@ -133,7 +136,7 @@ export function PpBatchWork({ rows, results, onOpen, onSkip, onBrowse }: {
           })}
         </tbody>
       </table></div>
-      {rows.length ? null : <p class="db-empty">The queue fills from the catalogue selection.</p>}
+      {rows.length ? null : <p class="db-empty">Tick PP rows in Single to fill the queue.</p>}
     </section>
   </>;
 }

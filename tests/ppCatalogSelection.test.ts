@@ -5,9 +5,9 @@ import { act } from 'preact/test-utils';
 // @ts-expect-error - untyped transitive dependency
 import { JSDOM } from 'jsdom';
 import { PpPreview } from '../src/dashboard/sections/ui/PpPreview';
-import { PpBatchWork, ppPreviewBatchResult, type PpBatchResult } from '../src/dashboard/sections/ui/PpBatchWork';
+import { PpBatchWork, ppBatchCounts, ppPreviewBatchResult, type PpBatchResult } from '../src/dashboard/sections/ui/PpBatchWork';
 import { PP_IGNORED_LOCATION_TABLE_WARNING } from '../src/dashboard/sections/ui/ppPreviewModel';
-import { catalogProblems, loadPpIndex } from '../src/dashboard/sections/ui/ppPreviewModel';
+import { catalogProblems, loadPpIndex, ppCatalogueStatus, ppCatalogueReason, PP_NEUTRAL_NOTICE, PP_NOT_LOADED } from '../src/dashboard/sections/ui/ppPreviewModel';
 import { handleAuditMessage } from '../src/entrypoints/background/routers/audit';
 import type { PpCatalogIndexRow, PpCatalogResponse } from '../src/shared/ppCatalog';
 import type { PpFreshFormResponse } from '../src/core/messages';
@@ -115,13 +115,17 @@ function fixture(connectionResult?: any) {
   const field = (name: string) => Array.from(root.querySelectorAll('label')).find(label => label.textContent!.startsWith(name))!.querySelector<HTMLInputElement | HTMLSelectElement>('input,select')!;
   const change = (name: string, value: string) => act(() => { const control = field(name); control.value = value; control.dispatchEvent(new dom.window.Event(control.tagName === 'SELECT' ? 'change' : 'input', { bubbles: true })); });
   const checkRow = (n: number) => act(() => root.querySelectorAll<HTMLInputElement>('table input[type="checkbox"]')[n]!.click());
+  // Clicks the title cell of a step 1 row, which picks that record for Single.
+  const catalogueRows = () => Array.from(root.querySelectorAll<HTMLTableRowElement>('table.db-table--select tbody tr'));
+  const pickRow = (n: number) => act(() => (catalogueRows()[n]!.children[2] as HTMLElement).click());
+  const flush = async () => { await act(async () => { for (let i = 0; i < 30; i++) await Promise.resolve(); }); };
   const pair = () => act(() => root.querySelector<HTMLInputElement>('input[type="checkbox"]:not([aria-label])')!.click());
   const connect = async () => { await act(async () => { button('Check Magento connection').click(); for (let i = 0; i < 30; i++) await Promise.resolve(); }); };
   const prepare = async () => { click('Load PP catalogue'); await resolve('FETCH_PP_CATALOG_INDEX_PAGE', page([row(1, ' 0049 '), row(2, '50')])); checkRow(0); checkRow(1);
-    change('Selected Notion record', row(1).pageId!); change('Exact Magento custom-option entity ID', '966'); await connect(); pair(); };
+    pickRow(0); change('Exact Magento custom-option entity ID', '966'); await connect(); pair(); };
   const noWrites = () => assert.equal(messages.some(message => message.type === 'APPLY_PP_PLAN' || message.type === 'SAVE_PP_FORM'), false);
   const previewDisabled = () => root.querySelector<HTMLButtonElement>('button[aria-busy]')!.disabled;
-  return { root, pending, messages, click, button, resolve, reject, noWrites, previewDisabled, change, checkRow, pair, prepare, connect,
+  return { root, pending, messages, click, button, resolve, reject, noWrites, previewDisabled, change, checkRow, pickRow, catalogueRows, flush, field, pair, prepare, connect,
     unmount: () => act(() => render(null, root)),
     close: () => { act(() => render(null, root)); globals.chrome = oldChrome; dom.window.close(); for (const [key, descriptor] of previous) { if (descriptor) Object.defineProperty(globalThis, key, descriptor); else Reflect.deleteProperty(globalThis, key); } } };
 }
@@ -130,10 +134,11 @@ test('multi-selection preserves exact identities during parallel reads and rende
   const f = fixture();
   try {
     assert.equal(f.pending.length, 0); assert.equal(f.previewDisabled(), true);
-    assert.match(f.root.textContent!, /Keep one Options Grid open/);
+    assert.match(f.root.textContent!, /Reads loaded Grid rows only/);
     assert.doesNotMatch(f.root.textContent!, /No existing Magento edit tab is needed/);
-    await f.prepare(); assert.match(f.root.textContent!, /2 selected/);
-    f.change('Search loaded codes or titles', '50'); assert.match(f.root.textContent!, /2 selected · 1 match\(es\) · 1 visible/);
+    await f.prepare(); assert.match(f.root.textContent!, /Picked  0049  · 2 ticked for Batch/);
+    assert.doesNotMatch(f.root.textContent!, /Selection changed/, 'no stale notice before any preview');
+    f.change('Search loaded codes or titles', '50'); assert.match(f.root.textContent!, /2 ticked for Batch · 1 match\(es\) · 1 visible/);
     f.change('Search loaded codes or titles', ''); assert.equal(f.root.querySelectorAll('table input:checked').length, 2);
     f.click('Preview selected PP');
     assert.deepEqual(f.pending.find(p => p.message.type === 'FETCH_PP_PREVIEW_CATALOG')!.message, { type: 'FETCH_PP_PREVIEW_CATALOG', code: ' 0049 ' });
@@ -144,7 +149,7 @@ test('multi-selection preserves exact identities during parallel reads and rende
     assert.equal(request.entityId, '966'); assert.equal('tabId' in request, false);
     assert.equal(request.referenceSource, 'options-grid');
     await f.resolve('READ_PP_FRESH_FORM', fresh(request.requestId));
-    assert.match(f.root.textContent!, /Fresh Magento form load, not a certified saved-server snapshot/);
+    assert.match(f.root.textContent!, /Fresh form load, not a saved-server snapshot/);
     assert.match(f.root.textContent!, /Fresh native title/); assert.match(f.root.textContent!, /A rever/);
     assert.match(f.root.textContent!, /Magento fresh form/); assert.match(f.root.textContent!, /<img src=x onerror=alert\(1\)>/);
     assert.match(f.root.textContent!, /Notion PP Catalog V2 \(global lists\)/); assert.equal(f.root.querySelector('img'), null);
@@ -165,7 +170,7 @@ test('duplicate/missing catalogue rows are blocked; new loads clear selections a
     assert.doesNotMatch(f.root.textContent!, /OLD/); assert.match(f.root.textContent!, /Duplicate exact business code|Missing business code/);
     assert.ok(Array.from(f.root.querySelectorAll<HTMLInputElement>('table input')).every(input => input.disabled));
     f.click('Load PP catalogue'); await f.resolve('FETCH_PP_CATALOG_INDEX_PAGE', page([row(1)]), 2); f.checkRow(0);
-    assert.match(f.root.textContent!, /1 selected/); f.click('Load PP catalogue'); assert.match(f.root.textContent!, /0 selected/);
+    assert.match(f.root.textContent!, /1 ticked for Batch/); f.click('Load PP catalogue'); assert.match(f.root.textContent!, /0 ticked for Batch/);
   } finally { f.close(); }
 });
 
@@ -217,10 +222,10 @@ test('a duplicate discovered on a later page clears the affected selection and a
   const f = fixture();
   try {
     f.click('Load PP catalogue'); await f.resolve('FETCH_PP_CATALOG_INDEX_PAGE', page([row(1, '49')], 'next'));
-    f.checkRow(0); f.change('Selected Notion record', row(1).pageId!); f.change('Exact Magento custom-option entity ID', '966'); f.pair();
-    assert.match(f.root.textContent!, /1 selected/);
+    f.checkRow(0); f.pickRow(0); f.change('Exact Magento custom-option entity ID', '966'); f.pair();
+    assert.match(f.root.textContent!, /Picked 49 · 1 ticked for Batch/);
     await f.resolve('FETCH_PP_CATALOG_INDEX_PAGE', page([row(2, '49')]), 1);
-    assert.match(f.root.textContent!, /0 selected/); assert.match(f.root.textContent!, /Duplicate exact business code/);
+    assert.match(f.root.textContent!, /None picked · 0 ticked for Batch/); assert.match(f.root.textContent!, /Duplicate exact business code/);
     assert.equal(f.previewDisabled(), true);
     assert.equal(f.pending.some(p => p.message.type === 'FETCH_PP_PREVIEW_CATALOG'), false);
   } finally { f.close(); }
@@ -291,7 +296,7 @@ test('a mismatched fresh-form snapshot is rejected without rendering either asso
     const request = f.pending.find(p => p.message.type === 'READ_PP_FRESH_FORM')!.message;
     const response = fresh(request.requestId); response.snapshot!.providerEntityId = '49';
     await f.resolve('READ_PP_FRESH_FORM', response);
-    assert.match(f.root.textContent!, /did not match the explicit target/);
+    assert.match(f.root.textContent!, /did not match the target/);
     assert.doesNotMatch(f.root.textContent!, /Fresh native title|Desired: Notion/);
     await f.resolve('CANCEL_PP_FRESH_FORM', cancelled(request.requestId)); f.noWrites();
   } finally { f.close(); }
@@ -301,8 +306,8 @@ test('address source is explicit and switching to the exact-record reader clears
   const f = fixture();
   try {
     await f.prepare(); f.change('Magento address source', 'exact-record');
-    assert.equal(f.previewDisabled(), true); assert.match(f.root.textContent!, /2 selected/);
-    assert.match(f.root.textContent!, /Only its native address is copied privately/);
+    assert.equal(f.previewDisabled(), true); assert.match(f.root.textContent!, /2 ticked for Batch/);
+    assert.match(f.root.textContent!, /Keep one edit tab open for this entity/);
     await f.connect(); f.pair(); f.click('Preview selected PP'); await f.resolve('FETCH_PP_PREVIEW_CATALOG', desired());
     const request = f.pending.find(p => p.message.type === 'READ_PP_FRESH_FORM')!.message;
     assert.equal(request.referenceSource, 'exact-record');
@@ -321,9 +326,9 @@ test('grid failure and readiness checkpoints render safe diagnostics without a c
       readiness: { checks: 60, extractions: 10, elapsedMs: 30000, lastScanStatus: 'unavailable', warningCodes: ['provider-unavailable'],
         last: { document: 'complete', stage: 'provider-unavailable', registry: 'available', provider: 'unavailable', data: 'unknown', identity: 'unknown', blockedAccessor: false } } });
     assert.match(f.root.textContent!, /Readiness checks: 60/); assert.match(f.root.textContent!, /Elapsed: 30.0s/);
-    assert.match(f.root.textContent!, /provider-unavailable/); assert.match(f.root.textContent!, /Grid freshness and in-flight state are not verified/);
+    assert.match(f.root.textContent!, /provider-unavailable/); assert.match(f.root.textContent!, /Reads loaded Grid rows only/);
     assert.doesNotMatch(f.root.textContent!, /Fresh native title|Show raw Magento snapshot/);
-    assert.match(f.root.textContent!, /No usable Magento snapshot\. Comparison blocked/);
+    assert.match(f.root.textContent!, /No usable Magento snapshot/);
     assert.equal(f.pending.filter(p => p.message.type === 'READ_PP_FRESH_FORM').length, 1);
     assert.equal((Array.from(f.root.querySelectorAll('label')).find(label => label.textContent!.startsWith('Magento address source'))!.querySelector('select')!).value, 'options-grid');
   } finally { f.close(); }
@@ -335,7 +340,14 @@ test('draft fallback requires an explicit tab and labels unsaved state throughou
   try {
     await f.prepare(); f.change('Magento address source', 'current-draft');
     await f.connect(); assert.equal(f.previewDisabled(), true);
-    f.change('Detected source tab', '88'); await f.connect(); f.pair();
+    // Picking the tab re-checks the connection by itself, with that tab's token.
+    const checks = () => f.messages.filter(m => m.type === 'CHECK_PP_CONNECTION');
+    const before = checks().length;
+    f.change('Detected source tab', '88'); await f.flush();
+    assert.equal(checks().length, before + 1);
+    assert.deepEqual(checks().at(-1)!.selection.tabId, 88); assert.equal(checks().at(-1)!.selection.selectionToken, 'a'.repeat(64));
+    assert.match(f.root.textContent!, /Magento address ready/);
+    f.pair();
     f.click('Preview selected PP'); await f.resolve('FETCH_PP_PREVIEW_CATALOG', desired());
     const request = f.pending.find(p => p.message.type === 'READ_PP_FRESH_FORM')!.message;
     assert.equal(request.referenceSource, 'current-draft'); assert.equal(request.selection.tabId, 88);
@@ -343,14 +355,14 @@ test('draft fallback requires an explicit tab and labels unsaved state throughou
     response.source = 'current-open-page-draft'; response.cleanup = 'not-created'; response.reason = 'Unsaved draft';
     response.reference = { kind: 'current-draft' }; response.snapshot!.general.option_title = 'Unsaved edit';
     await f.resolve('READ_PP_FRESH_FORM', response);
-    assert.match(f.root.textContent!, /CURRENT OPEN-PAGE DRAFT/);
-    assert.match(f.root.textContent!, /Unsaved edit/);
-    assert.match(f.root.textContent!, /CURRENT OPEN-PAGE DRAFT includes unsaved edits, not a fresh load or saved-server snapshot/);
+    assert.match(f.root.textContent!, /This is the open draft, with unsaved edits/);
+    assert.match(f.root.textContent!, /Unsaved edit<img/);
+    assert.match(f.root.textContent!, /This is the open draft, with unsaved edits. Source changes need a new preview/);
     assert.match(f.root.textContent!, /Magento current draft/);
     assert.doesNotMatch(f.root.textContent!, /Current: FRESH MAGENTO FORM LOAD|Not an existing user draft/);
     assert.ok(Array.from(f.root.querySelectorAll('details summary')).some(node => node.textContent === 'Show raw Magento snapshot'));
     f.change('Magento address source', 'options-grid');
-    assert.doesNotMatch(f.root.textContent!, /Unsaved edit/);
+    assert.doesNotMatch(f.root.textContent!, /Unsaved edit<img/);
     assert.equal(f.previewDisabled(), true);
   } finally { f.close(); }
 });
@@ -378,14 +390,14 @@ test('connection replies after entity changes cannot enable or relabel a stale s
   } finally { f.close(); }
 });
 
-test('the batch tab queues the ticked codes and hands each one to the single-PP flow', async () => {
+test('the batch tab queues the ticked codes and hands each one to the Single screen', async () => {
   const f = fixture();
   try {
     await f.prepare();
     const tab = (text: string) => Array.from(f.root.querySelectorAll<HTMLElement>('[role="tab"]'))
       .find(node => node.textContent!.startsWith(text))!;
-    act(() => tab('Batch progress').click());
-    assert.match(f.root.textContent!, /Batch progress 0 of 2 previewed/);
+    act(() => tab('Batch').click());
+    assert.match(f.root.textContent!, /Batch 0 of 2 done/);
     assert.match(f.root.textContent!, /2 queued/);
     assert.match(f.root.textContent!, /2 left/);
     // The current code is the first queued one, and it is only a handoff, never a write.
@@ -393,14 +405,178 @@ test('the batch tab queues the ticked codes and hands each one to the single-PP 
     f.click('Skip this code');
     assert.match(f.root.textContent!, /1 left/);
     assert.match(f.root.textContent!, /Skipped/);
+    assert.match(f.root.textContent!, /1 of 2 done \(1 skipped\)/);
     assert.match(f.root.textContent!, /PP 50/);
-    f.click('Open this code in Single progress');
-    assert.match(f.root.textContent!, /Choose a Notion PP/);
-    const record = Array.from(f.root.querySelectorAll('label'))
-      .find(label => label.textContent!.startsWith('Selected Notion record'))!.querySelector('select')!;
-    assert.equal(record.value, row(2).pageId);
+    f.click('Open this code in Single');
+    assert.match(f.root.textContent!, /Pick a Notion PP/);
+    assert.equal(f.catalogueRows()[1]!.getAttribute('aria-current'), 'true');
+    assert.match(f.root.textContent!, /Pairing 50 · PP 2 with Magento entity \(not entered\)/);
     assert.equal(f.messages.some(m => m.type === 'APPLY_PP_PLAN' || m.type === 'SAVE_PP_FORM' ||
       m.type === 'READ_PP_FRESH_FORM'), false);
+  } finally { f.close(); }
+});
+
+test('opening a batch code keeps the source and tab, clears the entity ID and pairing, and re-validates the tab', async () => {
+  const f = fixture();
+  try {
+    await f.prepare(); f.change('Magento address source', 'exact-record'); await f.connect(); f.pair();
+    f.click('Preview selected PP'); await f.resolve('FETCH_PP_PREVIEW_CATALOG', desired());
+    const request = f.pending.find(p => p.message.type === 'READ_PP_FRESH_FORM')!.message;
+    await f.resolve('READ_PP_FRESH_FORM', { ...fresh(request.requestId), reference: { kind: 'exact-record' } });
+    assert.match(f.root.textContent!, /Fresh native title/);
+    act(() => tabNamed(f.root, 'Batch').click());
+    // 0049 is previewed, so the current code is 50.
+    f.click('Open this code in Single');
+    assert.equal((f.field('Magento address source') as HTMLSelectElement).value, 'exact-record');
+    assert.equal((f.field('Exact Magento custom-option entity ID') as HTMLInputElement).value, '');
+    assert.equal(f.root.querySelector<HTMLInputElement>('input[type="checkbox"]:not([aria-label])')!.checked, false);
+    assert.doesNotMatch(f.root.textContent!, /Fresh native title/);
+    assert.match(f.root.textContent!, /Not checked/);
+    assert.equal(f.previewDisabled(), true);
+    // The kept tab goes into the next check with its token; preview stays blocked until it passes.
+    f.change('Exact Magento custom-option entity ID', '970');
+    assert.equal(f.previewDisabled(), true);
+    await f.connect();
+    const check = f.messages.filter(m => m.type === 'CHECK_PP_CONNECTION').at(-1)!;
+    assert.equal(check.entityId, '970'); assert.equal(check.referenceSource, 'exact-record');
+    assert.equal(check.selection.tabId, 88); assert.equal(check.selection.selectionToken, 'a'.repeat(64));
+    f.pair(); assert.equal(f.previewDisabled(), false);
+    f.noWrites();
+  } finally { f.close(); }
+});
+
+test('a kept tab that no longer qualifies for the new entity ID is dropped and preview stays blocked', async () => {
+  const f = fixture('pending');
+  try {
+    f.click('Load PP catalogue'); await f.resolve('FETCH_PP_CATALOG_INDEX_PAGE', page([row(1, '49'), row(2, '50')]));
+    f.pickRow(0); f.change('Exact Magento custom-option entity ID', '966');
+    await f.connect();
+    await f.resolve('CHECK_PP_CONNECTION', { status: 'ready', reason: 'Connection ready', tabs: [{ tabId: 88, selectionToken: 'a'.repeat(64), host: 'bestofgifts.pt', kind: 'options-grid', loading: false }] });
+    // Picking another record keeps the tab but drops the connection verdict.
+    f.pickRow(1);
+    assert.match(f.root.textContent!, /Not checked/);
+    assert.match(f.root.textContent!, /Kept tab 88\. Check the connection again for this entity ID\./);
+    f.change('Exact Magento custom-option entity ID', '970'); await f.connect();
+    assert.doesNotMatch(f.root.textContent!, /Kept tab 88/, 'hidden while the check runs');
+    const check = f.messages.filter(m => m.type === 'CHECK_PP_CONNECTION').at(-1)!;
+    assert.equal(check.selection.tabId, 88);
+    await f.resolve('CHECK_PP_CONNECTION', { status: 'changed', reason: 'Select the detected source tab explicitly. If it changed, check the connection again.', tabs: [] }, 1);
+    assert.equal((f.field('Detected source tab') as HTMLSelectElement).value, '');
+    assert.equal(f.previewDisabled(), true);
+    assert.match(f.root.textContent!, /Next: Check the connection in step 2: Select the detected source tab explicitly/);
+  } finally { f.close(); }
+});
+
+test('clicking a row picks the record; ticks only queue; a new pick clears the entity ID, pairing and preview', async () => {
+  const f = fixture();
+  try {
+    f.click('Load PP catalogue');
+    await f.resolve('FETCH_PP_CATALOG_INDEX_PAGE', page([row(1, '49'), row(2, '50'), row(3, '50x'), { ...row(4), code: null }]));
+    assert.match(f.root.textContent!, /Next: Pick a PP row in step 1\./);
+    // A tick queues the row for Batch without picking it.
+    f.checkRow(1);
+    assert.match(f.root.textContent!, /None picked · 1 ticked for Batch/);
+    assert.equal(f.root.querySelector('tr[aria-current]'), null);
+    // A problem row can be neither picked nor focused.
+    f.pickRow(3);
+    assert.equal(f.root.querySelector('tr[aria-current]'), null);
+    assert.equal(f.catalogueRows()[3]!.hasAttribute('tabindex'), false);
+    f.pickRow(0);
+    assert.match(f.root.textContent!, /Picked 49 · 1 ticked for Batch/);
+    assert.match(f.root.textContent!, /Next: Enter the Magento entity ID in step 2\./);
+    f.change('Exact Magento custom-option entity ID', '966'); await f.connect(); f.pair();
+    f.click('Preview selected PP'); await f.resolve('FETCH_PP_PREVIEW_CATALOG', desired(row(1, '49')));
+    const request = f.pending.find(p => p.message.type === 'READ_PP_FRESH_FORM')!.message;
+    await f.resolve('READ_PP_FRESH_FORM', fresh(request.requestId));
+    assert.match(f.root.textContent!, /Fresh native title/);
+    // Clicking the picked row again changes nothing.
+    f.pickRow(0);
+    assert.match(f.root.textContent!, /Fresh native title/);
+    // Unticking a row never touches the pick.
+    f.checkRow(1);
+    assert.match(f.root.textContent!, /Picked 49 · 0 ticked for Batch/); assert.match(f.root.textContent!, /Fresh native title/);
+    // Roving focus: only the picked row is a Tab stop, and it carries an accessible name and state.
+    const stops = () => f.catalogueRows().map(tr => tr.getAttribute('tabindex'));
+    assert.deepEqual(stops(), ['0', '-1', '-1', null]);
+    assert.equal(f.catalogueRows()[0]!.getAttribute('aria-label'), 'PP 49 · PP 1, picked');
+    assert.equal(f.catalogueRows()[1]!.getAttribute('aria-label'), 'PP 50 · PP 2, press Enter to pick');
+    const key = (target: Element, name: string) => act(() => { target.dispatchEvent(new (globalThis as any).window.KeyboardEvent('keydown', { key: name, bubbles: true })); });
+    // Arrows move focus without picking, and skip the problem row.
+    act(() => f.catalogueRows()[0]!.focus());
+    key(f.catalogueRows()[0]!, 'ArrowDown');
+    assert.equal(document.activeElement, f.catalogueRows()[1]);
+    key(f.catalogueRows()[1]!, 'ArrowDown');
+    assert.equal(document.activeElement, f.catalogueRows()[2]);
+    key(f.catalogueRows()[2]!, 'ArrowDown');
+    assert.equal(document.activeElement, f.catalogueRows()[2], 'the problem row below is not focusable, so focus stays');
+    key(f.catalogueRows()[2]!, 'ArrowUp');
+    assert.equal(document.activeElement, f.catalogueRows()[1]);
+    assert.match(f.root.textContent!, /Picked 49 · /); assert.match(f.root.textContent!, /Fresh native title/);
+    // Enter and Space on a row's Batch checkbox never pick that row.
+    const box = f.catalogueRows()[1]!.querySelector('input')!;
+    key(box, 'Enter'); key(box, ' ');
+    assert.match(f.root.textContent!, /Picked 49 · /); assert.match(f.root.textContent!, /Fresh native title/);
+    // Space on a row picks it, and the old preview, ID and pairing are gone.
+    key(f.catalogueRows()[1]!, ' ');
+    assert.match(f.root.textContent!, /Picked 50 · /);
+    assert.deepEqual(stops(), ['-1', '0', '-1', null]);
+    assert.doesNotMatch(f.root.textContent!, /Fresh native title/);
+    assert.match(f.root.textContent!, /Selection changed\. The preview is stale/);
+    assert.equal((f.field('Exact Magento custom-option entity ID') as HTMLInputElement).value, '');
+    assert.equal(f.root.querySelector<HTMLInputElement>('input[type="checkbox"]:not([aria-label])')!.checked, false);
+    assert.equal(f.previewDisabled(), true);
+    f.noWrites();
+  } finally { f.close(); }
+});
+
+test('picking another record while a preview is reading cancels that read and accepts neither reply', async () => {
+  const f = fixture();
+  try {
+    await f.prepare(); f.click('Preview selected PP');
+    const request = f.pending.find(p => p.message.type === 'READ_PP_FRESH_FORM')!.message;
+    f.pickRow(1);
+    assert.deepEqual(f.pending.filter(p => p.message.type === 'CANCEL_PP_FRESH_FORM').map(p => p.message),
+      [{ type: 'CANCEL_PP_FRESH_FORM', requestId: request.requestId }]);
+    await f.resolve('FETCH_PP_PREVIEW_CATALOG', desired());
+    await f.resolve('READ_PP_FRESH_FORM', fresh(request.requestId));
+    await f.resolve('CANCEL_PP_FRESH_FORM', cancelled(request.requestId));
+    assert.doesNotMatch(f.root.textContent!, /Fresh native title|Preview summary/);
+    assert.match(f.root.textContent!, /Picked 50 · /);
+    assert.equal((f.field('Exact Magento custom-option entity ID') as HTMLInputElement).value, '');
+    assert.equal(f.previewDisabled(), true);
+    // Neither the old record nor the new one is marked previewed.
+    act(() => tabNamed(f.root, 'Batch').click());
+    assert.deepEqual(queueStatus(f.root), [[' 0049 ', 'Waiting'], ['50', 'Waiting']]);
+    f.noWrites();
+  } finally { f.close(); }
+});
+
+test('picking a detected tab checks the connection again by itself and ignores a superseded reply', async () => {
+  const f = fixture('pending');
+  try {
+    f.click('Load PP catalogue'); await f.resolve('FETCH_PP_CATALOG_INDEX_PAGE', page([row(1, '49')]));
+    f.pickRow(0); f.change('Magento address source', 'current-draft'); f.change('Exact Magento custom-option entity ID', '966');
+    await f.connect();
+    const tabs = [88, 89].map(tabId => ({ tabId, selectionToken: String(tabId % 10).repeat(64), host: 'bestofgifts.pt', kind: 'edit', loading: false }));
+    await f.resolve('CHECK_PP_CONNECTION', { status: 'ambiguous', reason: 'Select the detected source tab explicitly.', tabs });
+    f.change('Detected source tab', '88'); await f.flush();
+    const checks = () => f.messages.filter(m => m.type === 'CHECK_PP_CONNECTION');
+    assert.equal(checks().length, 2);
+    assert.deepEqual([checks()[1]!.selection.tabId, checks()[1]!.selection.selectionToken], [88, '8'.repeat(64)]);
+    // The tab list stays on screen while the check runs, and the picker is locked.
+    assert.equal((f.field('Detected source tab') as HTMLSelectElement).disabled, true);
+    assert.match(f.root.textContent!, /Checking/);
+    // An entity edit during the check supersedes it: its late "ready" must not unlock preview.
+    f.change('Exact Magento custom-option entity ID', '967');
+    await f.resolve('CHECK_PP_CONNECTION', { status: 'ready', reason: 'STALE READY', tabs }, 1);
+    assert.doesNotMatch(f.root.textContent!, /STALE READY/);
+    assert.equal(f.previewDisabled(), true);
+    // Choosing the empty option runs no check.
+    await f.connect();
+    await f.resolve('CHECK_PP_CONNECTION', { status: 'changed', reason: 'Select the detected source tab explicitly.', tabs }, 2);
+    f.change('Detected source tab', '');
+    assert.equal(checks().length, 3);
+    assert.equal(f.previewDisabled(), true);
   } finally { f.close(); }
 });
 
@@ -420,20 +596,15 @@ test('with the PP lane switched off, Preview still works and every Apply, Save, 
       items: { state: 'available', rows: [item(0, 'r1', '2', '1'), item(1, 'r2', '1', '2'), item(2, 'r3', '1', '3')], skippedPositions: [], identifierGaps: 0, truncated: false },
       catalogue: [{ id: '1', label: 'Tampografia' }, { id: '2', label: 'Serigrafia' }, { id: '11', label: 'Laser Metal' }], warnings: [] } });
     assert.match(f.root.textContent!, /Planned changes/);
-    assert.match(f.root.textContent!, /1 to add/);
+    assert.match(f.root.textContent!, /1 missing in Magento · 2 present/);
     assert.match(f.root.textContent!, /Apply and Save are switched off in this version \(preview only\)\./);
     const named = (pattern: RegExp) => Array.from(f.root.querySelectorAll('button')).filter(b => pattern.test(b.textContent!));
     const writers = named(/missing technique|Notion does not ask for|Set the row order|Rebuild row order|^Remove \d|Save PP|^Confirm:/);
-    assert.ok(named(/missing technique/).length === 1, 'the Add control is rendered');
-    assert.ok(named(/Notion does not ask for/).length === 1, 'the Remove tick helper is rendered');
-    assert.ok(writers.length >= 2);
-    for (const button of writers) assert.equal(button.disabled, true, button.textContent!);
-    const ticks = Array.from(f.root.querySelectorAll<HTMLInputElement>('.db-remove input[type="checkbox"]'));
-    assert.equal(ticks.length, 3);
-    assert.ok(ticks.every(tick => tick.disabled));
-    // A disabled control does nothing when clicked, so no write message can leave the panel.
-    for (const button of writers) act(() => button.click());
-    assert.doesNotMatch(f.root.textContent!, /Confirm: fill the form/);
+    assert.match(f.root.textContent!, /1 missing in Magento/);
+    // With the lane off no write control, tick helper, confirm box or Save section is rendered.
+    assert.equal(writers.length, 0);
+    assert.equal(f.root.querySelectorAll('.db-remove, .db-save').length, 0);
+    assert.doesNotMatch(f.root.textContent!, /Confirm: fill the form|Reconcile sources|duplicate-and-reduce/i);
     f.noWrites();
     // Preview itself stays usable.
     assert.equal(named(/^Refresh$/)[0]!.disabled, false);
@@ -458,16 +629,16 @@ test('a successful preview marks the code it ran for as Previewed, and the queue
     assert.ok(f.root.textContent!.includes(PP_IGNORED_LOCATION_TABLE_WARNING));
     assert.match(f.root.textContent!, /Notion reference details and warnings \(2\)/);
     // Choosing another code afterwards does not move the mark to it.
-    f.change('Selected Notion record', row(2).pageId!);
-    act(() => tabNamed(f.root, 'Batch progress').click());
-    assert.match(f.root.textContent!, /Batch progress 1 of 2 previewed/);
+    f.pickRow(1);
+    act(() => tabNamed(f.root, 'Batch').click());
+    assert.match(f.root.textContent!, /Batch 1 of 2 done/);
     assert.deepEqual(queueStatus(f.root), [[' 0049 ', 'Previewed'], ['50', 'Waiting']]);
     assert.match(f.root.textContent!, /Previewed with incomplete coverage\. Nothing was changed\./);
     // Preview only: a previewed code is done, so the current code moves on to the next one.
-    assert.match(f.root.textContent!, /1 previewed/);
+    assert.match(f.root.textContent!, /1 of 2 done/);
     assert.match(f.root.textContent!, /1 left/);
     assert.match(f.root.textContent!, /PP 50/);
-    assert.match(f.root.textContent!, /Apply and Save are switched off in this version, so a code is done once it is previewed/);
+    assert.match(f.root.textContent!, /A code is done once previewed/);
     assert.doesNotMatch(f.root.textContent!, /preview, apply, order and save/);
     f.noWrites();
   } finally { f.close(); }
@@ -479,8 +650,8 @@ test('a preview that does not complete records nothing in the queue', async () =
     await f.prepare();
     f.click('Preview selected PP');
     await f.resolve('FETCH_PP_PREVIEW_CATALOG', { status: 'not-found', code: ' 0049 ', checkedAt: '2026-11-16T10:00:00Z', reason: 'No catalogue record matched' });
-    act(() => tabNamed(f.root, 'Batch progress').click());
-    assert.match(f.root.textContent!, /Batch progress 0 of 2 previewed/);
+    act(() => tabNamed(f.root, 'Batch').click());
+    assert.match(f.root.textContent!, /Batch 0 of 2 done/);
     assert.deepEqual(queueStatus(f.root), [[' 0049 ', 'Waiting'], ['50', 'Waiting']]);
   } finally { f.close(); }
 });
@@ -512,7 +683,7 @@ test('the picked queue row is kept by page id when codes are ticked or unticked'
     // Unticking 12 leaves 13 at position 1: it stays the current code.
     view([a, c]);
     assert.match(current()!, /^13 /); assert.equal(selected(), '13');
-    act(() => Array.from(root.querySelectorAll('button')).find(x => x.textContent === 'Open this code in Single progress')!.click());
+    act(() => Array.from(root.querySelectorAll('button')).find(x => x.textContent === 'Open this code in Single')!.click());
     assert.deepEqual(opened, ['13']);
     // A picked code that leaves the queue falls back to the first open one.
     view([a, b]);
@@ -523,7 +694,7 @@ test('the picked queue row is kept by page id when codes are ticked or unticked'
     assert.match(current()!, /^11 /, 'the picked row is still 11 by id');
     act(() => Array.from(root.querySelectorAll('button')).find(x => x.textContent === 'Next code')!.click());
     assert.match(current()!, /^12 /);
-    assert.match(root.textContent!, /1 previewed/); assert.match(root.textContent!, /2 left/);
+    assert.match(root.textContent!, /1 of 3 done/); assert.match(root.textContent!, /2 left/);
   } finally {
     act(() => render(null, root)); dom.window.close();
     for (const [key, descriptor] of previous) { if (descriptor) Object.defineProperty(globalThis, key, descriptor); else Reflect.deleteProperty(globalThis, key); }
@@ -543,4 +714,63 @@ test('a preview is recorded in the queue only while writes are off, and never ov
   for (const previous of [undefined, was('waiting'), was('applied'), was('attention'), was('saved'), was('skipped')]) {
     assert.equal(ppPreviewBatchResult(previous, 'Previewed.', at, true), null, previous?.status ?? 'none');
   }
+});
+
+test('the batch counter counts skipped codes as done and says so', () => {
+  assert.equal(ppBatchCounts([undefined, 'previewed', 'skipped', 'skipped'], false).label, '3 of 4 done (2 skipped)');
+  assert.equal(ppBatchCounts(['saved', 'previewed', undefined], true).label, '1 of 3 done');
+  assert.equal(ppBatchCounts([], false).label, '0 of 0 done');
+});
+
+test('a failed catalogue load reads as an error with its reason, even when the first page failed', async () => {
+  const load = await loadPpIndex(async () => ({ status: 'auth', rows: [], hasMore: false, nextCursor: null, checkedAt: '2030-01-01T00:00:00Z', reason: 'Configure the existing Notion integration in Settings.' }), () => {}, () => false);
+  assert.equal(load.coverage, 'error');
+  assert.equal(load.reason, 'Configure the existing Notion integration in Settings.');
+  assert.equal(ppCatalogueStatus(load, false), 'Catalogue error');
+  assert.equal(ppCatalogueStatus({ coverage: 'partial' }, false), 'Catalogue not loaded');
+  assert.equal(ppCatalogueStatus({ coverage: 'complete', checkedAt: 'x' }, false), 'Catalogue complete');
+  assert.equal(ppCatalogueStatus(load, true), 'Loading catalogue');
+});
+
+test('the step 1 reason shows for every finished load that is not complete, and not before a load', () => {
+  assert.equal(ppCatalogueReason(PP_NOT_LOADED, false), null);
+  assert.equal(ppCatalogueReason({ coverage: 'complete', reason: 'All pages', checkedAt: 'x' }, false), null);
+  assert.equal(ppCatalogueReason({ coverage: 'partial', reason: 'Catalogue time limit reached.', checkedAt: 'x' }, false), 'Catalogue time limit reached.');
+  assert.equal(ppCatalogueReason({ coverage: 'partial', reason: 'Catalogue time limit reached.' }, false), 'Catalogue time limit reached.');
+  assert.equal(ppCatalogueReason({ coverage: 'cancelled', reason: 'Catalogue load stopped.' }, false), 'Catalogue load stopped.');
+  assert.equal(ppCatalogueReason({ coverage: 'error', reason: 'Configure Notion.' }, false), 'Configure Notion.');
+  assert.equal(ppCatalogueReason({ coverage: 'error', reason: 'Configure Notion.' }, true), null);
+});
+
+test('the Review column shows the mapped label, and the stale notice depends on a real preview', async () => {
+  const f = fixture();
+  try {
+    await f.prepare();
+    assert.match(f.root.textContent!, /Needs review/);
+    assert.doesNotMatch(f.root.textContent!, /A rever/);
+    // No preview yet: a selection change resets to the neutral text, not to "stale".
+    f.change('Exact Magento custom-option entity ID', '967');
+    assert.match(f.root.textContent!, new RegExp(PP_NEUTRAL_NOTICE));
+    assert.doesNotMatch(f.root.textContent!, /Selection changed|Manual pairing only/);
+    f.change('Exact Magento custom-option entity ID', '966'); await f.connect(); f.pair();
+    f.click('Preview selected PP');
+    await f.resolve('FETCH_PP_PREVIEW_CATALOG', desired());
+    const request = f.pending.find(p => p.message.type === 'READ_PP_FRESH_FORM')!.message;
+    await f.resolve('READ_PP_FRESH_FORM', fresh(request.requestId));
+    assert.match(f.root.textContent!, /Manual pairing only/);
+    f.change('Magento address source', 'exact-record');
+    assert.match(f.root.textContent!, /Selection changed\. The preview is stale/);
+  } finally { f.close(); }
+});
+
+test('the folded How box keeps the key safety lines', async () => {
+  const f = fixture();
+  try {
+    await f.prepare();
+    const box = f.root.querySelector('details.db-disclosure')!.textContent!;
+    assert.match(box, /A ready address proves the tab and the entity ID only/);
+    assert.match(box, /Unsaved edits are read/);
+    assert.match(box, /never navigated, reloaded or closed/);
+    assert.match(f.root.textContent!, /Pair this PP with this Magento entity \(not verified\)/);
+  } finally { f.close(); }
 });

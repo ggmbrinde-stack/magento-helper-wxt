@@ -5,9 +5,8 @@ import { PP_WRITES_ENABLED } from '../../../shared/flags';
 import { PP_CATALOG_DATABASE, PpCatalogResponseSchema, type PpCatalogResponse, type PpCatalogIndexRow } from '../../../shared/ppCatalog';
 import { isPpDraftScanResponse } from '../../../entrypoints/background/ppPreview';
 import type { PpOrderDiagnostics } from '../../../page/features/pp-scan/apply';
-import { attributeSetConsistency, catalogProblems, loadPpIndex, ppApplyPlannedOrder, ppCell, ppDropRemovedRows, ppExtraCopies, ppFaceRows, ppMergeReadBack, ppLanguage, ppNotionLists, ppOptionRows, ppOrderCheck, ppPartialMatches, ppPreviewRows, ppSearchMode, ppSearchRows, PP_SEARCH_CAP, ppRemovedVerification, ppReviewLabel, ppSaveRows, ppSavedVerification, ppSnapshotSummary, ppUpdatePlan, ppWithLocationWarnings, PP_STORE_LANGUAGES, type PpIndexLoad } from './ppPreviewModel';
-import { PpBatchWork, ppPreviewBatchResult, type PpBatchResult, type PpBatchStatus } from './PpBatchWork';
-import { PpReconcile } from './PpReconcile';
+import { attributeSetConsistency, catalogProblems, loadPpIndex, ppApplyPlannedOrder, ppCatalogueReason, ppCatalogueStatus, ppCell, PP_NEUTRAL_NOTICE, PP_NOT_LOADED, ppDropRemovedRows, ppExtraCopies, ppFaceRows, ppMergeReadBack, ppLanguage, ppNotionLists, ppOptionRows, ppOrderCheck, ppPartialMatches, ppPreviewRows, ppSearchMode, ppSearchRows, PP_SEARCH_CAP, ppRemovedVerification, ppReviewLabel, ppSaveRows, ppSavedVerification, ppSnapshotSummary, ppUpdatePlan, ppWithLocationWarnings, PP_STORE_LANGUAGES, type PpIndexLoad } from './ppPreviewModel';
+import { PpBatchWork, ppBatchCounts, ppPreviewBatchResult, type PpBatchResult, type PpBatchStatus } from './PpBatchWork';
 import { ppPlanFaces } from './ppReconcileModel';
 
 // Apply, Save, Remove and Order are switched off in this build; Preview keeps working.
@@ -19,7 +18,7 @@ const time = (value: string | number | undefined | null): string => value == nul
 interface PreviewRequest { id: string; stopped: boolean; cancellation?: Promise<PpFreshFormResponse | null> }
 
 export function PpPreview() {
-  const [index, setIndex] = useState<PpIndexLoad>({ rows: [], coverage: 'partial', reason: 'Catalogue not loaded.' });
+  const [index, setIndex] = useState<PpIndexLoad>(PP_NOT_LOADED);
   const [loading, setLoading] = useState(false), [filter, setFilter] = useState('');
   const [mode, setMode] = useState<'single' | 'batch'>('single');
   const [checked, setChecked] = useState<string[]>([]), [activeId, setActiveId] = useState('');
@@ -28,13 +27,13 @@ export function PpPreview() {
   const [connection, setConnection] = useState<PpConnectionResponse | null>(null);
   const [selection, setSelection] = useState<PpSourceSelection | undefined>();
   const [checking, setChecking] = useState(false);
-  const [busy, setBusy] = useState(false), [notice, setNotice] = useState('Load Notion V2 summaries, check PPs, then choose one to preview.');
+  const [busy, setBusy] = useState(false), [notice, setNotice] = useState(PP_NEUTRAL_NOTICE);
   const [helper, setHelper] = useState<PpFreshFormState>({ status: 'idle' });
   const [result, setResult] = useState<{ desired: PpCatalogResponse; current?: PpFreshFormResponse } | null>(null);
   const [applyState, setApplyState] = useState<{ phase: 'idle' | 'confirming' | 'applying' | 'done'; kind?: 'add' | 'remove' | 'order' | 'rebuild'; response?: ApplyPpPlanResponse; error?: string }>({ phase: 'idle' });
   const [removeIds, setRemoveIds] = useState<string[]>([]);
   const [removed, setRemoved] = useState<Array<{ magentoFace: string; technique: string; catalogueId: string }>>([]);
-  // Per-code outcome of the batch queue. Only this single-PP lane writes it, so the queue shows
+  // Per-code outcome of the batch queue. Only the Single screen writes it, so the queue shows
   // real progress while the batch screen itself still sends nothing to Magento or Notion.
   const [batchResults, setBatchResults] = useState<Record<string, PpBatchResult>>({});
   // Set when the preview is showing the saved record's read-back instead of a fresh form load.
@@ -51,16 +50,16 @@ export function PpPreview() {
   const helperGeneration = useRef(0);
   const helperRequest = useRef<string | undefined>(undefined);
   const problems = catalogProblems(index.rows);
-  const chosen = index.rows.find(row => row.pageId === activeId && checked.includes(activeId));
+  // The picked record is independent of the ticks, which only build the Batch queue.
+  const chosen = activeId ? index.rows.find(row => row.pageId === activeId) : undefined;
   const chosenProblem = problems[index.rows.findIndex(row => row === chosen)];
   const search = ppSearchRows(index.rows, filter, PP_SEARCH_CAP), visible = search.shown;
   const searchMode = ppSearchMode(filter);
+  // The single Tab stop of the step 1 table: the picked row if visible, else the first pickable one.
+  const rovingId = visible.some(entry => entry.row.pageId === activeId && !problems[entry.position]) ? activeId
+    : visible.find(entry => entry.row.pageId && !problems[entry.position])?.row.pageId;
   const partialHidden = ppPartialMatches(index.rows, filter);
-  const searchHint = searchMode === 'all'
-    ? 'Search filters the list, not the exact code used for lookup.'
-    : searchMode === 'exact-code'
-      ? `Digits match the exact business code only.${partialHidden ? ` ${partialHidden} partial code match(es) hidden; type part of the title to search text.` : ''}`
-      : 'Text search matches codes and titles. The exact code used for lookup is always the selected row.';
+  const searchHint = searchMode === 'exact-code' && partialHidden ? `${partialHidden} partial match(es) hidden; type part of the title to see them.` : '';
 
   const rememberCleanup = (response: PpFreshFormResponse | null, requestId: string): void => {
     if (!mounted.current || !response || response.requestId !== requestId || helperRequest.current !== requestId) return;
@@ -77,7 +76,7 @@ export function PpPreview() {
       job.cancellation = chrome.runtime.sendMessage({ type: 'CANCEL_PP_FRESH_FORM', requestId: job.id }).then((response: PpFreshFormResponse) => {
         rememberCleanup(response, job.id); return response;
       }, () => {
-        if (mounted.current && helperRequest.current === job.id) setNotice('Stop could not be confirmed. Wait for the helper read to finish and check its cleanup status.');
+        if (mounted.current && helperRequest.current === job.id) setNotice('Stop not confirmed. Wait for the helper read, then check cleanup.');
         return null;
       });
     }
@@ -90,12 +89,22 @@ export function PpPreview() {
       void cancelPreview(job);
     }
   };
-  const invalidate = (): void => {
-    generation.current++; setResult(null); setApplyState({ phase: 'idle' }); setSaveState({ phase: 'idle' }); setPaired(false); setConnection(null); setSelection(undefined);
+  // A new record or entity ID drops the preview, the pairing and the connection verdict, but keeps
+  // the address source and the chosen tab: the next check re-validates that tab's token for the
+  // new ID, and a tab that no longer qualifies is dropped there (checkConnection).
+  const invalidateTarget = (): void => {
+    generation.current++; setResult(null); setApplyState({ phase: 'idle' }); setSaveState({ phase: 'idle' }); setPaired(false); setConnection(null);
     // Removal ticks and the removal record belong to the previous preview, so they are dropped
     // with it instead of being checked against a different record's read-back.
     setRemoveIds([]); setRemoved([]); setReadBackAt(null); setAppliedRows([]); stopPreview();
-    setNotice('Selection changed. Previous preview is stale; pair and read the selected sources again.');
+    // Only a preview that existed can be stale; otherwise drop an older failure or pairing notice.
+    setNotice(result ? 'Selection changed. The preview is stale; pair and preview again.' : PP_NEUTRAL_NOTICE);
+  };
+  const invalidate = (): void => { invalidateTarget(); setSelection(undefined); };
+  // The entity ID belongs to one record, so picking another record clears it with the pairing.
+  const pickRecord = (pageId: string): void => {
+    if (pageId === activeId) return;
+    invalidateTarget(); setActiveId(pageId); setEntityId('');
   };
   useEffect(() => {
     mounted.current = true;
@@ -104,7 +113,7 @@ export function PpPreview() {
       if (mounted.current && version === helperGeneration.current && state && ['idle', 'reading', 'cleanup-failed'].includes(state.status)) {
         helperRequest.current = state.requestId; setHelper(state);
       }
-    }).catch(() => { if (mounted.current) setNotice('Helper status could not be checked. A new read will still enforce worker concurrency and cleanup guards.'); });
+    }).catch(() => { if (mounted.current) setNotice('Helper status unknown. A new read still checks the helper.'); });
     return () => {
       mounted.current = false; generation.current++;
       if (catalogueJob.current) { catalogueJob.current.stopped = true; clearTimeout(catalogueJob.current.timer); }
@@ -145,7 +154,7 @@ export function PpPreview() {
   };
   const stopOrClose = async (): Promise<void> => {
     generation.current++; setResult(null);
-    if (previewJob.current) { stopPreview(); setNotice('Stopping preview; waiting for the current request and owned-tab cleanup.'); return; }
+    if (previewJob.current) { stopPreview(); setNotice('Stopping preview. Waiting for the helper tab to close.'); return; }
     if (helper.requestId) {
       setBusy(true);
       try {
@@ -158,21 +167,24 @@ export function PpPreview() {
           helperRequest.current = state.requestId; setHelper(state);
         }
       }
-      catch { setNotice('Helper cleanup could not be confirmed. Check the helper tab manually.'); }
+      catch { setNotice('Helper cleanup not confirmed. Check the helper tab.'); }
       finally { if (mounted.current) setBusy(false); }
     }
   };
-  const checkConnection = async (): Promise<void> => {
+  // `tab` is passed when a tab pick starts the check, because the state update has not landed
+  // yet. That check keeps the tab list on screen (status `changed`) so the picker keeps its place.
+  const checkConnection = async (tab: PpSourceSelection | undefined = selection, keepTabs = false): Promise<void> => {
     const version = ++generation.current;
-    setChecking(true); setConnection(null); setResult(null); setPaired(false); stopPreview();
+    setChecking(true); setResult(null); setPaired(false); stopPreview();
+    setConnection(previous => keepTabs && previous ? { ...previous, status: 'changed', reason: 'Tab choice changed. Checking the connection again.' } : null);
     try {
-      const response = await chrome.runtime.sendMessage({ type: 'CHECK_PP_CONNECTION', entityId, referenceSource, selection }) as PpConnectionResponse;
+      const response = await chrome.runtime.sendMessage({ type: 'CHECK_PP_CONNECTION', entityId, referenceSource, selection: tab }) as PpConnectionResponse;
       if (!mounted.current || version !== generation.current) return;
-      if (!response || !Array.isArray(response.tabs) || typeof response.reason !== 'string') { setNotice('Connection response was invalid. Retry explicitly.'); return; }
+      if (!response || !Array.isArray(response.tabs) || typeof response.reason !== 'string') { setConnection(null); setNotice('Invalid connection reply. Retry.'); return; }
       setConnection(response);
-      if (selection && !response.tabs.some(tab => tab.tabId === selection.tabId && tab.selectionToken === selection.selectionToken)) setSelection(undefined);
-      if (response.status === 'ready' && !selection && response.tabs.length === 1 && referenceSource !== 'current-draft') setSelection(response.tabs[0]);
-    } catch { if (mounted.current && version === generation.current) setNotice('Connection check failed. Retry explicitly.'); }
+      if (tab && !response.tabs.some(entry => entry.tabId === tab.tabId && entry.selectionToken === tab.selectionToken)) setSelection(undefined);
+      if (response.status === 'ready' && !tab && response.tabs.length === 1 && referenceSource !== 'current-draft') setSelection(response.tabs[0]);
+    } catch { if (mounted.current && version === generation.current) setNotice('Connection check failed. Retry.'); }
     finally { if (mounted.current) setChecking(false); }
   };
   const read = async (): Promise<void> => {
@@ -185,7 +197,7 @@ export function PpPreview() {
     // A fresh read replaces the rows these ticks referred to, so stale ticks cannot be sent
     // against a different set of rows.
     setRemoveIds([]); setRemoved([]); setAppliedRows([]);
-    setNotice('Reading the Notion definition and loading the Magento form at the same time. Nothing is saved.');
+    setNotice('Reading Notion and Magento together.');
     const current = (): boolean => mounted.current && previewJob.current === job && request === generation.current && !job.stopped;
     helperRequest.current = job.id; helperGeneration.current++; setHelper({ status: 'reading', requestId: job.id });
     // The two reads are independent, so the Magento form loads while Notion is still being read
@@ -198,28 +210,28 @@ export function PpPreview() {
       if (!current()) return;
       if (!parsed.success || parsed.data.code !== chosen.code || (parsed.data.definition &&
         (parsed.data.definition.pageId !== chosen.pageId || parsed.data.definition.code !== chosen.code))) {
-        setNotice('The exact detail response does not match the selected Notion record. Cancelling the Magento read.'); return;
+        setNotice('Notion record mismatch. Magento read cancelled; preview again.'); return;
       }
       const desired = ppWithLocationWarnings(parsed.data);
       if (!['found', 'partial'].includes(desired.status) || !desired.definition) {
         setResult({ desired }); setNotice(desired.reason); return;
       }
       const response = await formRequest as PpFreshFormResponse;
-      if (!response) { setNotice('The Magento form read did not answer. Check helper status before retrying.'); return; }
+      if (!response) { setNotice("Magento didn't answer. Check the helper, then retry."); return; }
       rememberCleanup(response, job.id);
       if (!current()) return;
       if (!response || response.source !== (referenceSource === 'current-draft' ? 'current-open-page-draft' : 'fresh-magento-form-load') || response.requestId !== job.id || response.entityId !== entityId ||
         !['ok', 'partial', 'cancelled', 'busy', 'invalid', 'unavailable', 'auth', 'cleanup-failed'].includes(response.status) ||
         typeof response.reason !== 'string' || !['closed', 'failed', 'not-created'].includes(response.cleanup)) {
-        setNotice('The Magento snapshot response was invalid. Check helper status before retrying.'); return;
+        setNotice('Invalid Magento reply. Check the helper, then retry.'); return;
       }
-      if (response.reference && response.reference.kind !== referenceSource) { setNotice('The returned address source does not match the selected source. No snapshot accepted.'); return; }
+      if (response.reference && response.reference.kind !== referenceSource) { setNotice('Address source mismatch. Snapshot rejected; check the connection, then preview again.'); return; }
       if ((['ok', 'partial'].includes(response.status) && (!response.snapshot || response.snapshot.status !== response.status ||
         typeof response.readAt !== 'number' || !Number.isFinite(response.readAt))) ||
         (response.snapshot && (!isPpDraftScanResponse(response.snapshot) || response.snapshot.entityId !== entityId ||
         String(response.snapshot.providerEntityId) !== entityId ||
         response.snapshot.routePath !== '/toogas_attributesetcustomoptions/attributesetcustomoptions/edit/attributesetcustomoptions_id/' + entityId))) {
-        setNotice('The Magento snapshot did not match the explicit target. No snapshot accepted.'); return;
+        setNotice('Magento snapshot did not match the target. Rejected; check the entity ID and tab.'); return;
       }
       if (response.cleanup !== 'failed') setHelper({ status: 'idle' });
       completed = true;
@@ -228,9 +240,9 @@ export function PpPreview() {
         rememberPreview(batchId, response.status === 'partial' || desired.status === 'partial'
           ? 'Previewed with incomplete coverage. Nothing was changed.' : 'Previewed. Nothing was changed.');
       }
-      setNotice(referenceSource === 'current-draft' ? 'Manual pairing only. CURRENT OPEN-PAGE DRAFT includes unsaved edits, not a fresh load or saved-server snapshot. Source changes require a new preview.' : 'Manual pairing only, not a verified association. Fresh Magento form load, not a certified saved-server snapshot. Source changes require a new preview.');
+      setNotice(referenceSource === 'current-draft' ? 'Manual pairing only. This is the open draft, with unsaved edits. Source changes need a new preview.' : 'Manual pairing only. Fresh form load, not a saved-server snapshot. Source changes need a new preview.');
     } catch {
-      if (current()) setNotice('The selected preview could not complete. Retry explicitly; no data was saved.');
+      if (current()) setNotice('Preview failed. Retry.');
     }
     finally {
       if (!completed) {
@@ -245,15 +257,15 @@ export function PpPreview() {
         previewJob.current = null;
         if (mounted.current) {
           setBusy(false);
-          if (job.stopped) setNotice('Preview stopped or invalidated. Check helper cleanup status before retrying.');
+          if (job.stopped) setNotice('Preview stopped. Check helper cleanup, then retry.');
         }
       }
     }
   };
+  // Ticks only build the Batch queue; they never change the picked record.
   const setRow = (row: PpCatalogIndexRow, value: boolean): void => {
     if (!row.pageId) return;
     setChecked(previous => value ? [...new Set([...previous, row.pageId!])] : previous.filter(id => id !== row.pageId));
-    if (!value && activeId === row.pageId) { invalidate(); setActiveId(''); setEntityId(''); }
   };
   const rememberBatch = (pageId: string | null | undefined, status: PpBatchStatus, note: string): void => {
     if (!pageId) return;
@@ -446,14 +458,14 @@ export function PpPreview() {
   const connectionTone = checking ? 'warn' : connection?.status === 'ready' ? 'ok' : connection ? 'warn' : 'idle';
   const helperTone = helper.status === 'idle' ? 'ok' : helper.status === 'cleanup-failed' ? 'bad' : 'warn';
   // Why the primary action is still disabled, in the order the operator has to solve it.
-  const previewBlocked = checking ? 'A connection check is running.'
-    : !chosen ? 'Tick a Notion PP in step 1.'
-    : chosenProblem ? 'The chosen Notion record needs review before previewing.'
-    : !/^[1-9]\d{0,15}$/.test(entityId) ? 'Enter the exact Magento custom-option entity ID in step 2.'
-    : connection?.status !== 'ready' ? (connection ? 'Check the Magento connection in step 2: ' + connection.reason : 'Check the Magento connection in step 2.')
-    : !selection ? 'Choose a detected source tab in step 2.'
-    : helper.status !== 'idle' ? 'A helper tab is still open. Close it before previewing.'
-    : !paired ? 'Tick the manual pairing box.'
+  const previewBlocked = checking ? 'Wait for the connection check.'
+    : !chosen ? 'Pick a PP row in step 1.'
+    : chosenProblem ? 'Review the chosen Notion record first.'
+    : !/^[1-9]\d{0,15}$/.test(entityId) ? 'Enter the Magento entity ID in step 2.'
+    : connection?.status !== 'ready' ? (connection ? 'Check the connection in step 2: ' + connection.reason : 'Check the connection in step 2.')
+    : !selection ? 'Choose a source tab in step 2.'
+    : helper.status !== 'idle' ? 'Close the open helper tab first.'
+    : !paired ? 'Tick the pairing box.'
     : '';
   // The batch queue is the checked catalogue selection, in catalogue order.
   const batchRows = index.rows.filter(row => row.pageId && checked.includes(row.pageId));
@@ -462,62 +474,90 @@ export function PpPreview() {
   const singleStatus = saveState.response?.status === 'saved' ? 'Saved'
     : saveState.response ? 'Save ' + saveState.response.status
       : applyState.response && ['applied', 'partial'].includes(applyState.response.status) ? 'Applied, unsaved'
-        : plan ? plan.add + ' to add' : result ? 'Read only' : 'No preview';
-  // With Apply and Save switched off, a previewed code is as far as a code can go.
-  const batchDone = batchRows.filter(row => !!row.pageId &&
-    batchResults[row.pageId]?.status === (writesOff ? 'previewed' : 'saved')).length;
+        : plan ? plan.add + ' missing in Magento' : result ? 'Read only' : 'No preview';
+  // Skipped codes count as done; with Apply and Save off, a previewed code is as far as one can go.
+  const batchCounts = ppBatchCounts(batchRows.map(row => row.pageId ? batchResults[row.pageId]?.status : undefined));
   return <div class="db-stack">
+    <p class="db-note">{writesOff ? PP_WRITES_OFF_NOTE : 'Previewing changes nothing. Apply and Save need your confirmation.'}</p>
     <div class="db-tabs" role="tablist" aria-label="PP Preview progress">
-      <button type="button" role="tab" aria-selected={mode === 'single'} class="db-tab" onClick={() => setMode('single')}>Single progress <span class="db-pill">{singleStatus}</span></button>
-      <button type="button" role="tab" aria-selected={mode === 'batch'} class="db-tab" onClick={() => setMode('batch')}>Batch progress <span class="db-pill">{batchDone} of {batchRows.length} {writesOff ? 'previewed' : 'saved'}</span></button>
+      <button type="button" role="tab" aria-selected={mode === 'single'} class="db-tab" onClick={() => setMode('single')}>Single <span class="db-pill">{singleStatus}</span></button>
+      <button type="button" role="tab" aria-selected={mode === 'batch'} class="db-tab" onClick={() => setMode('batch')}>Batch <span class="db-pill">{batchCounts.label}</span></button>
     </div>
     {mode === 'single' && result ? <div class="db-pills">
       <span class="db-pill">PP {desired?.code ?? 'unknown'}</span>
-      <span class={'db-pill' + (singleStatus === 'Saved' ? ' db-pill--ok' : singleStatus === 'Needs attention' ? ' db-pill--bad' : '')}>{singleStatus}</span>
-      {plan ? <span class="db-pill">{plan.add} to add · {plan.present} present · {plan.review} review</span> : null}
+      <span class={'db-pill' + (singleStatus === 'Saved' ? ' db-pill--ok' : '')}>{singleStatus}</span>
+      {plan ? <span class="db-pill">{plan.add} missing in Magento · {plan.present} present · {plan.review} review</span> : null}
       {order && order.faces.length ? <span class={'db-pill' + (order.ordered ? ' db-pill--ok' : ' db-pill--bad')}>{order.ordered ? 'Order follows Notion' : order.outOfPlace.length + ' row(s) out of order'}</span> : null}
       {readBackAt ? <span class="db-pill">Read back {time(readBackAt)}</span> : null}
     </div> : null}
     {mode === 'batch' ? <PpBatchWork rows={batchRows} results={batchResults} onBrowse={() => setMode('single')}
       onOpen={row => {
         if (!row.pageId) return;
-        invalidate();
+        // Keeps the address source and tab; the entity ID, pairing and old result belong to the
+        // previous code and are cleared, so the connection is checked again for the new ID.
+        pickRecord(row.pageId);
         setMode('single');
-        setActiveId(row.pageId);
-        setEntityId('');
       }}
       onSkip={row => {
         if (!row.pageId) return;
         setBatchResults(previous => ({ ...previous, [row.pageId!]: { status: 'skipped',
           note: 'Skipped by the operator.', at: Date.now() } }));
       }} /> : <>
-    <PpReconcile rows={index.rows} coverage={index.coverage} checked={checked} />
     <section class="db-card">
-      <h2><span class="db-step">1</span>Choose a Notion PP</h2>
-      <p class="db-note">Load the Notion V2 catalogue, then tick one record. Preview one PP at a time. Previewing changes no Magento data. {writesOff ? PP_WRITES_OFF_NOTE : 'Apply and Save write to Magento after your confirmation.'}</p>
+      <h2><span class="db-step">1</span>Pick a Notion PP</h2>
+      <p class="db-note">Load the list, click a PP. Tick rows for Batch.</p>
       <details class="db-disclosure"><summary>How this works and its limits</summary>
-        <p class="db-note">Choose Notion V2 records. Preview one selected PP at a time. Keep one Options Grid open with the exact target entity in its loaded results, or explicitly choose an exact-record edit tab as the address source. To read unsaved edits, explicitly choose CURRENT DRAFT and select the exact edit tab. Previewing changes no Magento data. {writesOff ? PP_WRITES_OFF_NOTE : 'Apply changes a helper form and Save writes the Magento record, each only after your confirmation. PP429 and PP601 are always refused.'}</p>
+        <ul class="db-pp-list">
+          <li>Options Grid reads only rows already loaded. Filter and page it yourself; freshness is not verified.</li>
+          <li>Exact-record: keep one edit tab open for the entity. Only its address is copied, privately, to a fresh helper. Your draft is never read or reloaded.</li>
+          <li>Current draft: select the open edit tab. Unsaved edits are read. The tab is never navigated, reloaded or closed.</li>
+          <li>Opening a Batch code keeps the source and tab; a different code starts without entity ID, pairing or check.</li>
+          <li>A ready address proves the tab and the entity ID only, not a business-code match.</li>
+          <li>Search filters the list, not the exact code used for lookup. Digits match the exact code only.</li>
+          <li>Uniqueness is certain only once the catalogue is complete; the detail lookup rechecks it.</li>
+          {writesOff ? null : <li>Apply changes a helper form and Save writes the Magento record, each after your confirmation. PP429 and PP601 are always refused.</li>}
+        </ul>
       </details>
       <div class="db-actions">
         <button type="button" class="db-btn" disabled={loading} onClick={() => void load()}>Load PP catalogue</button>
         <button type="button" class="db-btn" disabled={!loading} onClick={stopLoad}>Stop catalogue load</button>
-        <span class={'db-pill db-pill--' + catalogueTone} role="status" aria-live="polite">{loading ? 'Loading catalogue'
-          : index.checkedAt ? 'Catalogue ' + index.coverage : 'Catalogue not loaded'}</span>
+        <span class={'db-pill db-pill--' + catalogueTone} role="status" aria-live="polite">{ppCatalogueStatus(index, loading)}</span>
       </div>
+      {ppCatalogueReason(index, loading) ? <p class={index.coverage === 'error' ? 'db-warn' : 'db-note'} role={index.coverage === 'error' ? 'alert' : 'status'}>{index.reason}</p> : null}
       <label class="db-field"><span>Search loaded codes or titles</span><input value={filter} onInput={event => setFilter(event.currentTarget.value)} /></label>
-      <p class="db-meta">{checked.length} selected · {search.matches} match(es) · {search.matches > visible.length ? `showing the first ${visible.length}; narrow the search to see the rest` : `${visible.length} visible`} · {searchHint}</p>
-      <div class="db-table-wrap"><table class="db-table db-table--select"><thead><tr><th scope="col">Select</th><th scope="col">Exact code</th><th scope="col">Notion title</th><th scope="col">Review</th><th scope="col">Identity status</th></tr></thead><tbody>
+      <p class="db-meta">{chosen ? 'Picked ' + chosen.code + ' · ' : 'None picked · '}{checked.length} ticked for Batch · {search.matches} match(es) · {search.matches > visible.length ? `showing the first ${visible.length}; narrow the search to see the rest` : `${visible.length} visible`} · {searchHint ? ' · ' + searchHint : ''}</p>
+      <div class="db-table-wrap"><table class="db-table db-table--select"><thead><tr><th scope="col">Batch</th><th scope="col">Exact code</th><th scope="col">Notion title</th><th scope="col">Review</th><th scope="col">Identity status</th></tr></thead><tbody>
         {visible.map(({ row, position }) => {
           const selected = !!row.pageId && checked.includes(row.pageId);
-          return <tr key={row.pageId ?? 'invalid-' + position} class={selected ? 'db-row--selected' : undefined} onClick={event => {
-            const target = event.target as HTMLElement;
-            if (target.closest('input, button, a')) return;
-            if (problems[position]) return;
-            setRow(row, !selected);
-          }}>
-            <td><input type="checkbox" aria-label={'Select PP ' + (row.code ?? 'missing code')} disabled={!!problems[position]} checked={selected} onChange={event => setRow(row, event.currentTarget.checked)} /></td>
+          // A problem row has no safe identity, so it can be neither picked nor queued.
+          const pickable = !!row.pageId && !problems[position];
+          const picked = pickable && row.pageId === activeId;
+          return <tr key={row.pageId ?? 'invalid-' + position} class={picked ? 'db-row--selected' : undefined}
+            aria-current={picked ? 'true' : undefined}
+            // Roving focus: one row is the Tab stop, arrows move between pickable rows.
+            tabIndex={pickable ? (row.pageId === rovingId ? 0 : -1) : undefined}
+            aria-label={pickable ? 'PP ' + row.code + ' · ' + (row.name ?? '') + (picked ? ', picked' : ', press Enter to pick') : undefined}
+            onClick={event => {
+              const target = event.target as HTMLElement;
+              if (target.closest('input, button, a') || !pickable) return;
+              pickRecord(row.pageId!);
+            }}
+            onKeyDown={event => {
+              if (event.target !== event.currentTarget) return;
+              if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
+                event.preventDefault();
+                const step = (node: Element | null): Element | null => event.key === 'ArrowDown' ? node?.nextElementSibling ?? null : node?.previousElementSibling ?? null;
+                let next = step(event.currentTarget);
+                while (next && !next.hasAttribute('tabindex')) next = step(next);
+                (next as HTMLElement | null)?.focus();
+                return;
+              }
+              if (!pickable || (event.key !== 'Enter' && event.key !== ' ')) return;
+              event.preventDefault(); pickRecord(row.pageId!);
+            }}>
+            <td><input type="checkbox" aria-label={'Queue PP ' + (row.code ?? 'missing code') + ' for Batch'} disabled={!!problems[position]} checked={selected} onChange={event => setRow(row, event.currentTarget.checked)} /></td>
             <td class="db-mono">{row.code === null ? 'Unknown' : row.code}</td><td>{row.name ?? 'Unknown'}</td>
-            <td>{row.reviewStatus ?? 'Unknown'}</td><td>{problems[position] ?? (index.coverage === 'complete' ? 'Unique exact code in the loaded Notion catalogue' : 'Uniqueness not established until coverage completes; detail lookup rechecks it')}</td>
+            <td title={row.reviewStatus ?? undefined}>{ppReviewLabel(row.reviewStatus ?? null).label}</td><td>{problems[position] ?? (index.coverage === 'complete' ? 'Unique code' : 'Not yet checked (catalogue incomplete)')}</td>
           </tr>;
         })}
       </tbody></table></div>
@@ -529,39 +569,39 @@ export function PpPreview() {
       <label class="db-field"><span>Magento address source</span><select value={referenceSource} onChange={event => { invalidate(); setReferenceSource(event.currentTarget.value as PpReferenceSource); }}>
         <option value="options-grid">Options Grid: loaded results only</option><option value="exact-record">Exact-record edit tab: address for fresh helper</option><option value="current-draft">Read CURRENT DRAFT: selected open edit tab</option>
       </select></label>
-      <p class="db-note">{referenceSource === 'options-grid'
-        ? 'Only already-loaded Grid rows are read. Load the exact entity with native filters/paging yourself. The helper does not change the Grid or fetch more pages. Grid freshness and in-flight state are not verified.'
-        : referenceSource === 'current-draft' ? 'Select the already-open exact PP edit tab below, then check the connection. This reads current provider state, including unsaved edits. The tab is never navigated, reloaded or closed.' : 'Keep one edit tab open for the exact Magento entity. Only its native address is copied privately into a fresh helper; the user draft is not read, navigated or reloaded. A general admin tab is not sufficient.'}</p>
-      <label class="db-field"><span>Exact Magento custom-option entity ID</span><input inputMode="numeric" value={entityId} maxLength={16} onInput={event => { invalidate(); setEntityId(event.currentTarget.value); }} />
-        <em>Enter the actual record ID separately. It is not the business code or Attribute Set ID. The selected source must match that exact entity and configured allowed HTTPS admin base. Do not paste a URL or session key.</em></label>
+      <p class="db-note">{referenceSource === 'options-grid' ? 'Reads loaded Grid rows only. Filter and page it yourself.'
+        : referenceSource === 'current-draft' ? 'Select the open edit tab. Unsaved edits are read.' : 'Keep one edit tab open for this entity.'}</p>
+      <label class="db-field"><span>Exact Magento custom-option entity ID</span><input inputMode="numeric" value={entityId} maxLength={16} onInput={event => { invalidateTarget(); setEntityId(event.currentTarget.value); }} />
+        <em>Not the PP code or Attribute Set ID. Never paste a URL.</em></label>
       <div class="db-actions">
         <button type="button" class="db-btn" disabled={busy || checking || !/^[1-9]\d{0,15}$/.test(entityId)} onClick={() => void checkConnection()}>{checking ? 'Checking connection…' : 'Check Magento connection'}</button>
         <span class={'db-pill db-pill--' + connectionTone}>{checking ? 'Checking' : connection ? 'Magento address ' + connection.status : 'Not checked'}</span>
       </div>
+      {selection && !connection && !checking ? <p class="db-note">Kept tab {selection.tabId}. Check the connection again for this entity ID.</p> : null}
       {/* A status pill alone leaves the operator guessing why preview stays blocked. */}
       {connection && connection.status !== 'ready' ? <p class="db-note" role="alert">{connection.reason}</p>
-        : connection?.status === 'ready' ? <p class="db-note">A ready address proves the tab and the entity ID only. It is not a business-code match; that verdict lives in Reconcile sources.</p> : null}
+        : null}
       {connection ? <>
-        <label class="db-field"><span>Detected source tab</span><select value={selection?.tabId ?? ''} disabled={busy || checking} onChange={event => {
+        <label class="db-field"><span>Detected source tab</span><em>The tab that holds this entity.</em><select value={selection?.tabId ?? ''} disabled={busy || checking} onChange={event => {
+          const tab = connection.tabs.find(entry => String(entry.tabId) === event.currentTarget.value);
+          setSelection(tab);
+          // Picking a tab re-checks it at once, with the same token checks as the button.
+          if (tab && /^[1-9]\d{0,15}$/.test(entityId)) { void checkConnection(tab, true); return; }
           generation.current++; setResult(null); setPaired(false); stopPreview();
-          setSelection(connection.tabs.find(tab => String(tab.tabId) === event.currentTarget.value));
-          setConnection({ ...connection, status: 'changed', reason: 'Tab choice changed. Check the connection again, then confirm the pairing.' });
+          setConnection({ ...connection, status: 'changed', reason: 'Choose a detected tab; the connection is checked again when you pick one.' });
         }}><option value="">Choose a detected tab explicitly</option>{connection.tabs.map(tab => <option key={tab.tabId} value={tab.tabId}>Tab {tab.tabId} · {tab.host} · {tab.kind}{tab.loading ? ' · loading' : ''}</option>)}</select></label>
       </> : null}
     </section>
     <section class="db-card">
       <h2><span class="db-step">3</span>Pair and preview</h2>
-      <label class="db-field"><span>Selected Notion record</span><select value={activeId} onChange={event => { invalidate(); setActiveId(event.currentTarget.value); setEntityId(''); }}><option value="">Choose a checked PP explicitly</option>
-        {index.rows.filter(row => row.pageId && checked.includes(row.pageId)).map(row => <option key={row.pageId!} value={row.pageId!}>{row.code} · {row.name}</option>)}
-      </select></label>
-      {chosen ? <p class="db-meta">Pairing {chosen.code} · {chosen.name} with Magento entity {entityId || '(not entered)'}.</p> : null}
+      <p class="db-meta">{chosen ? <>Pairing {chosen.code} · {chosen.name} with Magento entity {entityId || '(not entered)'}.</> : 'No Notion PP picked. Click a row in step 1.'}</p>
       <label class="db-pair"><input type="checkbox" checked={paired} disabled={!chosen || !!chosenProblem || !/^[1-9]\d{0,15}$/.test(entityId)} onChange={event => { generation.current++; setResult(null); stopPreview(); setPaired(event.currentTarget.checked); }} />
-        <span>I manually pair this Notion record with this Magento entity for this preview. The association is not verified.</span></label>
+        <span>Pair this PP with this Magento entity (not verified).</span></label>
       <div class="db-actions"><button type="button" class="db-btn db-btn--primary" disabled={checking || connection?.status !== 'ready' || !selection || busy || helper.status !== 'idle' || !chosen || !!chosenProblem || !paired} aria-busy={busy} onClick={() => void read()}>{busy ? 'Reading selected PP…' : 'Preview selected PP'}</button>
         <button type="button" class="db-btn" disabled={!busy && helper.status === 'idle'} onClick={() => void stopOrClose()}>Stop preview / close helper tab</button>
         <span class={'db-pill db-pill--' + helperTone}>Helper {helper.status}</span></div>
       {previewBlocked ? <p class="db-hint">Next: {previewBlocked}</p> : null}
-      {helper.status === 'cleanup-failed' ? <p role="alert">Helper tab {helper.leftoverTabId} could not be closed. Further previews are blocked. Retry closing it or close that helper tab manually.</p> : null}
+      {helper.status === 'cleanup-failed' ? <p role="alert">Helper tab {helper.leftoverTabId} could not be closed. Retry Stop, or close it manually.</p> : null}
       <p class="db-note" role="status" aria-live="polite">{notice}</p>
     </section>
     {result ? <section class="db-card db-summary">
@@ -581,25 +621,23 @@ export function PpPreview() {
         onClick={() => void read()}>Refresh</button>
     </div>
       <div class="db-pills">
-        <span class={'db-pill' + (plan.add ? ' db-pill--ok' : '')}>{plan.add} to add</span>
+        <span class={'db-pill' + (plan.add ? ' db-pill--ok' : '')}>{plan.add} missing in Magento</span>
         <span class="db-pill">{plan.present} already present</span>
         <span class={'db-pill' + (plan.review ? ' db-pill--warn' : '')}>{plan.review} need review</span>
       </div>
-      <p class="db-note">This candidate adds, reorders or removes rows on one existing Magento record. It never duplicates. The requested duplicate-and-reduce workflow stays blocked; see Reconcile sources.</p>
-      {writesOff ? <p class="db-note" role="note">{PP_WRITES_OFF_NOTE}</p> : null}
       {order && order.faces.length ? <div class="db-order">
         <div class="db-pills">
           <span class={'db-pill' + (order.ordered ? ' db-pill--ok' : ' db-pill--bad')}>{order.ordered ? 'Form order follows the Notion list' : order.outOfPlace.length + ' row(s) not in Notion order'}</span>
         </div>
-        {!order.ordered && form?.source === 'fresh-magento-form-load' ? <div class="db-actions">
+        {!writesOff && !order.ordered && form?.source === 'fresh-magento-form-load' ? <div class="db-actions">
           <button type="button" class="db-btn" disabled={writesOff || busy || !!applied || helper.status !== 'idle' || referenceSource === 'current-draft'}
             onClick={() => setApplyState({ phase: 'confirming', kind: 'order' })}>Set the row order from Notion</button>
-          <span class="db-meta"> Moves the rows in Magento's own record list, the array Save posts. Unsaved; nothing is saved by this.</span>
+          <span class="db-meta"> Reorders rows in Magento's record list. Unsaved.</span>
         </div> : null}
-        {!order.ordered && form?.source === 'fresh-magento-form-load' ? <div class="db-actions">
+        {!writesOff && !order.ordered && form?.source === 'fresh-magento-form-load' ? <div class="db-actions">
           <button type="button" class="db-btn" disabled={writesOff || busy || !!applied || helper.status !== 'idle' || referenceSource === 'current-draft'}
             onClick={() => setApplyState({ phase: 'confirming', kind: 'rebuild' })}>Rebuild row order</button>
-          <span class="db-meta"> Removes out-of-order rows and re-adds them in Notion order, giving them newer record IDs. Unsaved; nothing is saved by this.</span>
+          <span class="db-meta"> Removes out-of-order rows and re-adds them in Notion order, with new record IDs. Unsaved.</span>
         </div> : null}
         {order.faces.map(face => <p key={face.face} class={face.outOfPlace.length ? 'db-warn' : 'db-note'} role={face.outOfPlace.length ? 'alert' : undefined}>
           {face.face}: Notion {face.wanted.join(' → ')}. Form {face.actual.join(' → ')}.
@@ -607,22 +645,22 @@ export function PpPreview() {
         </p>)}
       </div> : null}
       {ppPlanFaces(plan.rows).map(group => <details class="db-disclosure" key={group.face}>
-        <summary>{group.face || '(no face)'} · {group.add} to add · {group.present} already present{group.review ? ' · ' + group.review + ' review' : ''}</summary>
+        <summary>{group.face || '(no face)'} · {group.add} missing in Magento · {group.present} already present{group.review ? ' · ' + group.review + ' review' : ''}</summary>
         <div class="db-table-wrap"><table class="db-table"><thead><tr><th scope="col">Face (Notion)</th><th scope="col">Technique (Notion)</th><th scope="col">Catalogue id</th><th scope="col">Action</th><th scope="col">Note</th></tr></thead><tbody>
           {group.rows.map((row, index) => <tr key={row.face + index}><td>{row.face}</td><td>{row.technique}</td><td>{row.catalogueId || '(none)'}</td><td>{row.action === 'add' ? <span class="db-pill db-pill--ok">Add</span> : row.action === 'present' ? <span class="db-pill">Already present</span> : <span class="db-pill db-pill--warn">Review</span>}</td><td>{row.note || '(none)'}</td></tr>)}
         </tbody></table></div>
       </details>)}
-      {plan.unlistedItems ? <p class="db-note">{plan.unlistedItems} existing Magento item row(s) are not in this plan and would stay untouched.</p> : null}
-      {options.length ? <div class="db-remove">
+      {plan.unlistedItems ? <p class="db-note">{plan.unlistedItems} Magento row(s) are not in this plan and stay untouched.</p> : null}
+      {!writesOff && options.length ? <div class="db-remove">
         <h3>Remove existing rows <span class="db-badge">Manual</span></h3>
-        <p class="db-note">Tick the exact rows to remove. One tick is one row, so a technique that appears twice on a face is removed one copy at a time. Nothing is inferred from Notion: a technique missing from Notion never removes a Magento row. Removing changes a helper form and is saved only by the Save section.</p>
-        {plan && plan.review > 0 ? <p class="db-note">{plan.review} Notion row(s) are unresolved, so no ticks are offered automatically. Resolve them first: a row without an exact catalogue id cannot justify a deletion.</p> : extraKeys.length ? <div class="db-actions">
+        <p class="db-note">Tick the exact rows to remove, one copy at a time. Notion never removes rows by itself. Save is separate.</p>
+        {plan && plan.review > 0 ? <p class="db-note">{plan.review} Notion row(s) are unresolved, so no ticks are offered. A row without an exact catalogue id cannot justify a deletion.</p> : extraKeys.length ? <div class="db-actions">
           <button type="button" class="db-btn" disabled={writesOff || busy || !!applied || helper.status !== 'idle' || referenceSource === 'current-draft'}
             onClick={() => setRemoveIds(previous => Array.from(new Set([...previous, ...extraKeys])))}>
             Tick the {extraKeys.length} row{extraKeys.length === 1 ? '' : 's'} Notion does not ask for</button>
           {removeIds.length ? <button type="button" class="db-btn" onClick={() => setRemoveIds([])}>Clear ticks</button> : null}
         </div> : null}
-        {extraKeys.length ? <p class="db-note">A tick is a selection only. Nothing is removed until you confirm, and nothing is written until Save.</p> : null}
+        {extraKeys.length ? <p class="db-note">Ticks only select. Nothing changes until you confirm and Save.</p> : null}
         <div class="db-table-wrap"><table class="db-table"><thead><tr><th scope="col">Remove</th><th scope="col">Face</th><th scope="col">Catalogue id</th><th scope="col">Name</th><th scope="col">Sort</th><th scope="col">Store</th></tr></thead><tbody>
           {options.map(option => {
             const key = removeKey(option);
@@ -641,7 +679,7 @@ export function PpPreview() {
             Remove {removeRows.length} row{removeRows.length === 1 ? '' : 's'} in a Magento form</button>
         </div> : null}
       </div> : null}
-      <div class="db-note">
+      {!writesOff ? <div class="db-note">
         {applyState.phase === 'idle' && plan.add > 0 && form?.source === 'fresh-magento-form-load' &&
           !(applyState.response && ['applied', 'partial'].includes(applyState.response.status)) ? <div class="db-actions">
           <button type="button" class="db-btn db-btn--primary" disabled={writesOff || referenceSource === 'current-draft' || helper.status !== 'idle'} onClick={() => setApplyState({ phase: 'confirming' })}>
@@ -655,7 +693,7 @@ export function PpPreview() {
               ? `Open Magento entity ${entityId} in a helper tab and set the option rows to the Notion order?`
               : applyState.kind === 'rebuild'
                 ? `Open Magento entity ${entityId} in a helper tab, remove out-of-order rows and re-add them in Notion order?`
-                : `Open Magento entity ${entityId} in a helper tab and add these rows?`}</strong> This only changes the unsaved form. Saving is a separate confirmation.</p>
+                : `Open Magento entity ${entityId} in a helper tab and add these rows?`}</strong> Only the unsaved form changes. Save is a separate confirmation.</p>
           <ul class="db-pp-list">{confirmRows.map((row, index) =>
             <li key={row.magentoFace + index}>{row.magentoFace} · {row.technique} · catalogue id {row.catalogueId}</li>)}</ul>
           <div class="db-actions"><button type="button" class="db-btn db-btn--primary" disabled={writesOff}
@@ -663,7 +701,7 @@ export function PpPreview() {
             Confirm: {applyState.kind === 'remove' ? 'remove the rows' : applyState.kind === 'order' ? 'set the order' : applyState.kind === 'rebuild' ? 'rebuild row order' : 'fill the form'}</button>
             <button type="button" class="db-btn" onClick={() => setApplyState({ phase: 'idle' })}>Cancel</button></div>
         </div> : null}
-        {applyState.phase === 'applying' ? <p role="status">Opening the helper form and adding the planned rows. Nothing is saved.</p> : null}
+        {applyState.phase === 'applying' ? <p role="status">Filling the helper form. Not saved.</p> : null}
         {applyState.phase === 'done' ? <div>
           <p role="alert">{applyState.error ?? applyState.response?.reason}</p>
           {applyState.response?.tabId ? <p>Helper tab {applyState.response.tabId} holds the unsaved form in the background. Save from here, or open that tab if you want to check the form yourself.</p> : null}
@@ -675,24 +713,24 @@ export function PpPreview() {
         {/* The save section stands on its own, so dismissing the report never hides it. */}
         {applied ? <div class="db-save">
           <h3>Save in Magento</h3>
-          <p class="db-warn db-guard" role="alert"><strong>Not the duplicate workflow.</strong> This Save writes the changes to the original Magento PP {entityId}. It does not create a copy, and the original is not preserved. The duplicate-and-reduce workflow stays blocked in Reconcile sources; nothing on this page can run it.</p>
+          <p class="db-warn db-guard" role="alert">This Save changes the original Magento PP {entityId} in place. No copy is made.</p>
           {saveState.phase === 'idle' ? <>
-            <p class="db-note">The rows are in helper tab {applied.tabId}, still unsaved. Saving brings that tab to the front, presses Magento's own Save, reads the record again to check them, then hands this dashboard back. Notion is untouched.</p>
+            <p class="db-note">The rows are in helper tab {applied.tabId}, unsaved. Save presses Magento's Save, then reads the record back. Notion is untouched.</p>
             <div class="db-actions"><button type="button" class="db-btn db-btn--primary" disabled={writesOff || !plan || !applied ||
               !applied.results.some(result => result.outcome === 'added' || result.outcome === 'removed' || result.outcome === 'ordered') || !entityId}
               onClick={() => setSaveState({ phase: 'confirming' })}>Save PP {entityId} in Magento</button></div>
           </> : null}
           {saveState.phase === 'confirming' ? <div>
-            <p><strong>Press Magento's Save for PP {entityId}?</strong> This writes the original record, not a duplicate. It will be read again to check these rows.</p>
+            <p><strong>Press Magento's Save for PP {entityId}?</strong> It writes the original record, then reads it back.</p>
             <ul class="db-pp-list">{appliedRows.map((row, index) =>
               <li key={row.face + index}>{applyState.response?.mode === 'order' ? 'Order: ' : ''}{row.magentoFace} · {row.technique} · catalogue id {row.catalogueId}</li>)}</ul>
             {removed.length ? <ul class="db-pp-list">{removed.map((row, index) =>
               <li key={'removed-' + index}>Remove: {row.magentoFace} · {row.technique} · catalogue id {row.catalogueId}</li>)}</ul> : null}
-            {order && !order.ordered ? <p role="alert">This form is not in Notion order yet ({order.outOfPlace.join(', ')}). Saving keeps the current order; only rows this plan adds are placed after their face.</p> : null}
+            {order && !order.ordered ? <p role="alert">The form is not in Notion order yet ({order.outOfPlace.join(', ')}). Save keeps the current order; added rows go after their face.</p> : null}
             <div class="db-actions"><button type="button" class="db-btn db-btn--primary" disabled={writesOff} onClick={() => void savePlan()}>Confirm: press Magento Save</button>
               <button type="button" class="db-btn" onClick={() => setSaveState({ phase: 'idle' })}>Cancel</button></div>
           </div> : null}
-          {saveState.phase === 'saving' ? <p role="status">Pressing Magento's Save and reading the record back. Nothing else is touched.</p> : null}
+          {saveState.phase === 'saving' ? <p role="status">Pressing Magento's Save and reading the record back.</p> : null}
           {saveState.phase === 'done' ? <div>
             <div class="db-pills">
               {saveState.response ? <span class={'db-pill db-pill--' + (saveState.response.status === 'saved' ? 'ok' : saveState.response.status === 'unknown' ? 'warn' : 'bad')}>Save {saveState.response.status}</span> : null}
@@ -706,7 +744,7 @@ export function PpPreview() {
             <p role="alert">{saveState.error ?? saveState.response?.reason}</p>
             {saveState.response?.magentoMessage ? <p class="db-note">Magento said: {saveState.response.magentoMessage}</p> : null}
             {saveState.response && ['saved', 'unknown'].includes(saveState.response.status) && !saved
-              ? <p class="db-note">No read-back snapshot came back, so the written rows are unverified.</p> : null}
+              ? <p class="db-note">No read-back came back; the written rows are unverified.</p> : null}
             {saved && saved.found.length ? <p class="db-note">Stored now: {saved.found.join(' · ')}</p> : null}
             {saved && saved.missing.length ? <p role="alert">Not found in the read-back: {saved.missing.join(' · ')}</p> : null}
             {saved && saved.misplaced.length ? <p role="alert">Stored, but not last on its face: {saved.misplaced.join(' · ')}</p> : null}
@@ -714,15 +752,15 @@ export function PpPreview() {
               `${face.face} holds ${face.actual.join(' → ')}, Notion wants ${face.wanted.join(' → ')}`).join(' · ')}.</p> : null}
             {removedCheck && removedCheck.present.length ? <p role="alert">Still stored after the save: {removedCheck.present.join(' · ')}</p> : null}
             {saveState.response?.status === 'saved' && !saveState.response.snapshot
-              ? <p class="db-note">Read the record again with Preview before changing it further.</p> : null}
+              ? <p class="db-note">Preview again before changing it further.</p> : null}
             <div class="db-actions"><button type="button" class="db-btn" onClick={() => setSaveState({ phase: 'idle' })}>Dismiss</button></div>
           </div> : null}
       </div> : null}
-      </div>
+      </div> : null}
     </section> : null}
     {saveState.response?.sortDiagnostic ? <section class="db-card">
       <h2>Save Sort diagnostic</h2>
-      <p class="db-note">Only face, option name, catalogue ID and Sort are included. A before read was attempted just before Save. An after read is shown only when a fresh record read succeeded; unavailable reads are marked.</p>
+      <p class="db-note">Face, option, catalogue ID and Sort only. Before and after reads; unavailable reads are marked.</p>
       <textarea class="db-textarea" readOnly rows={10} aria-label="Copyable Save Sort diagnostic"
         value={JSON.stringify(saveState.response.sortDiagnostic, null, 2)} />
       <div class="db-actions"><button type="button" class="db-btn" onClick={() => {
@@ -742,7 +780,7 @@ export function PpPreview() {
           {draft.warnings.length ? <span class="db-pill db-pill--warn">{draft.warnings.length === 1 ? '1 warning' : draft.warnings.length + ' warnings'}</span> : null}
           <span class="db-pill">Read {time(form?.readAt)}</span>
         </div> : null}
-        {!draft ? <p>No usable Magento snapshot. Comparison blocked. Check the connection, then preview again.</p> : null}
+        {!draft ? <p>No usable Magento snapshot. Check the connection, then preview again.</p> : null}
       </section>
       <section class="db-card">
         <div class="db-card-head"><h2>Notion reference</h2>
@@ -759,7 +797,6 @@ export function PpPreview() {
     </div> : null}
     {rows.length ? <section class="db-card"><h2>Side-by-side reference</h2>
       {summary ? <p><strong>Magento</strong> entity {draft?.entityId} · Attribute set {summary.attributeSet || '(not supplied)'} · {summary.faces} face(s) · {summary.options} option row(s) · {summary.languages.length} language(s) · {summary.warnings} warning(s)</p> : null}
-      <p class="db-note">Each side shows its own values, in the order that side supplies. Nothing here is a mapping or a pairing between records, and a blank desired value never requests deletion.</p>
       <div class="db-table-wrap"><table class="db-table"><thead><tr><th scope="col">Field</th><th scope="col">{form?.source === 'current-open-page-draft' ? 'Magento current draft' : 'Magento fresh form'}</th><th scope="col">Notion PP Catalog V2</th></tr></thead><tbody>
         {rows.map(row => <tr key={row.field}><th scope="row">{row.field}</th><td>{row.magento}</td><td>{row.notion}</td></tr>)}
       </tbody></table></div>
@@ -779,12 +816,11 @@ export function PpPreview() {
           <li><strong>Options:</strong> {notionLists.options}</li>
           <li><strong>Techniques:</strong> {notionLists.techniques}</li>
         </ul>
-        <p class="db-note">These Notion lists are global to the PP. They sit beside the Magento rows for reading only and do not identify a location row or catalogue id.</p></> : null}
-      <p class="db-note">Catalogue ids are raw Magento values. The page label is read from Magento's own dropdown and is display only.{options.length && options.every(option => !option.label) ? ' No label was available: Magento renders those rows only after the Options tab is opened. A helper load and a current-draft read both open it for you.' : ''}</p>
+</> : null}
+      <p class="db-note">Catalogue ids are raw Magento values; labels are display only.{options.length && options.every(option => !option.label) ? ' No label: Magento shows labels only after the Options tab is opened.' : ''}</p>
     </section> : null}
     {index.checkedAt || index.reason !== 'Catalogue not loaded.' || connection || result ? <section class="db-card">
       <div class="db-card-head"><h2>Diagnostics and details</h2><span class="db-badge">Read-only</span></div>
-      <p class="db-note">Support output only. Nothing in this section changes Magento or Notion.</p>
       <details class="db-disclosure"><summary>Catalogue</summary>
         <p class="db-note">Coverage {index.coverage}. {index.rows.length} row(s). Read {time(index.checkedAt)}.</p>
         <p class="db-note">{index.reason}</p>
@@ -805,13 +841,13 @@ export function PpPreview() {
           <p>Last checkpoint: {form.readiness.last?.stage ?? 'none'}. Document: {form.readiness.last?.document ?? 'unknown'}. Registry: {form.readiness.last?.registry ?? 'unknown'}. Provider: {form.readiness.last?.provider ?? 'unknown'}. Data: {form.readiness.last?.data ?? 'unknown'}. Identity: {form.readiness.last?.identity ?? 'unknown'}.</p>
           <p>Last scan: {form.readiness.lastScanStatus ?? 'not attempted'}. Warning codes: {form.readiness.warningCodes.join(', ') || 'none'}.{form.readiness.last?.blockedAccessor ? ' An accessor was blocked.' : ''}</p>
         </div> : null}
-        {draft ? <p class="db-note">Provider entity: {show(draft.providerEntityId)}. General Attribute Set IDs: {show(draft.generalAttributeSetId)}. This does not verify a Notion association.</p> : null}
+        {draft ? <p class="db-note">Provider entity: {show(draft.providerEntityId)}. Attribute Set IDs: {show(draft.generalAttributeSetId)}.</p> : null}
         {draft ? draft.warnings.map((warning, i) => <p class="db-note" key={i}>{warning}</p>) : null}
       </details> : null}
       {desired ? <details class="db-disclosure"><summary>Notion reference details and warnings ({desired.definition?.warnings.length ?? 0})</summary>
         <p class="db-note">{desired.reason}</p>
         {desired.definition ? <>
-          <p class="db-note">Notion page {desired.definition.pageId}. Source database: {PP_CATALOG_DATABASE}. A rever, partial and unknown data require manual review; missing or unclear fields are never instructions to change Magento data.</p>
+          <p class="db-note">Notion page {desired.definition.pageId}. Source database: {PP_CATALOG_DATABASE}. A rever, partial and unknown data need manual review.</p>
           {desired.definition.warnings.map((warning, i) => <p class="db-note" key={i}>{warning}</p>)}
           <details><summary>Raw definition and body reference</summary><pre class="db-pp-data">{show(desired.definition)}</pre></details>
         </> : null}
