@@ -45,6 +45,11 @@ function ppUnclaimedRows<T extends { face: string; catalogueId: string }>(plan: 
     return true;
   });
 }
+/** Notion titles often start with the code ("661 — Title"); the code is already shown, so drop it only when it is the same number. */
+export const ppTitleWithoutCode = (name: string | null | undefined, code: string | null | undefined): string => {
+  const text = name ?? '', lead = /^\s*(\d+)\s+[—–-]\s+(\S.*)$/.exec(text), digits = (code ?? '').replace(/\D/g, '');
+  return lead && digits && Number(lead[1]) === Number(digits) ? lead[2]! : text;
+};
 const sameEverywhere = (values: string[]): boolean => values.every(value => value === values[0]);
 const NO_MAGENTO_FACE = '(not found)';
 // The list read always adds this note; it is not a problem with the record.
@@ -727,7 +732,7 @@ export function PpPreview() {
     </section>
     <section class="db-card">
       <h2><span class="db-step">3</span>Pair and preview</h2>
-      <p class="db-meta">{chosen ? <>Pairing {chosen.code} · {chosen.name} with Magento entity {entityId || '(not entered)'}.</> : 'No Notion PP picked. Click a row in step 1.'}</p>
+      <p class="db-meta">{chosen ? <>Pairing {chosen.code} · {ppTitleWithoutCode(chosen.name, chosen.code)} with Magento entity {entityId || '(not entered)'}.</> : 'No Notion PP picked. Click a row in step 1.'}</p>
       <label class="db-pair"><input type="checkbox" checked={paired} disabled={!chosen || !!chosenProblem || !/^[1-9]\d{0,15}$/.test(entityId)} onChange={event => { generation.current++; setResult(null); stopPreview(); setPaired(event.currentTarget.checked); }} />
         <span>Pair this PP with this Magento entity (not verified).</span></label>
       <div class="db-actions"><button type="button" class="db-btn db-btn--primary" disabled={checking || connection?.status !== 'ready' || !selection || busy || helper.status !== 'idle' || !chosen || !!chosenProblem || !paired} aria-busy={busy} onClick={() => void read()}>{busy ? 'Reading selected PP…' : 'Preview selected PP'}</button>
@@ -758,14 +763,14 @@ export function PpPreview() {
     </section>
     <section class="db-card">
       <h2><span class="db-step">3</span>Preview</h2>
-      <p class="db-meta">{chosen ? <>Previewing {chosen.code} · {chosen.name}{matchRecord && confirmedId === matchRecord.entityId ? <> with Magento record {matchRecord.entityId}</> : null}.</> : 'No Notion PP picked. Click a row in step 1.'}</p>
+      <p class="db-meta">{chosen ? <>Previewing {chosen.code} · {ppTitleWithoutCode(chosen.name, chosen.code)}{matchRecord && confirmedId === matchRecord.entityId ? <> with Magento record {matchRecord.entityId}</> : null}.</> : 'No Notion PP picked. Click a row in step 1.'}</p>
       <div class="db-actions"><button type="button" class="db-btn db-btn--primary" disabled={!!previewBlocked || busy} aria-busy={busy} onClick={() => void readFromList()}>{busy ? 'Reading selected PP…' : 'Preview selected PP'}</button></div>
       {previewBlocked ? <p class="db-hint">Next: {previewBlocked}</p> : null}
       <p class="db-note" role="status" aria-live="polite">{notice}</p>
     </section>
     </>}
     {result ? <section class="db-card db-summary">
-      <h2>PP {desired?.code ?? 'unknown'} · {desired?.definition?.name ?? 'Notion title not supplied'}</h2>
+      <h2>PP {desired?.code ?? 'unknown'} · {desired?.definition?.name ? ppTitleWithoutCode(desired.definition.name, desired.code) : 'Notion title not supplied'}</h2>
       <p class="db-meta">Magento record {entityId || 'unknown'} · Notion {desired?.status ?? 'not read'}</p>
       <p class={'db-verdict db-verdict--' + (verdict.ok ? 'ok' : 'warn')} role="status">{verdict.text}</p>
       <p class="db-meta">Magento {form?.source === 'current-open-page-draft' ? 'current draft' : form?.source === 'magento-options-list' ? 'saved list' : 'fresh form'} {form?.status ?? 'not read'} {time(form?.readAt)} · Notion {desired?.status ?? 'not read'} {time(desired?.checkedAt)}{review.label === 'Needs review' ? ' · ' + review.label : ''}{draft ? ' · ' + (attributeSetConsistency(draft) === 'matching' ? 'attribute set matches the form' : 'attribute set ' + attributeSetConsistency(draft)) : ''}{readBackAt ? ' · read back ' + time(readBackAt) : ''}</p>
@@ -806,7 +811,7 @@ export function PpPreview() {
             const label = row.catalogueId ? options.find(option => option.catalogueId === row.catalogueId && option.label)?.label : '';
             return <tr key={row.face + index}><td>{row.technique}</td>
               <td>{row.action === 'add' ? '(none)' : row.catalogueId ? (row.action === 'present' && label ? label + ' (id ' + row.catalogueId + ')' : 'id ' + row.catalogueId) : '(none)'}</td>
-              <td>{row.action === 'add' ? <span class="db-pill db-pill--ok">Add</span> : row.action === 'present' ? <span class="db-pill">Already present</span> : <span class="db-pill db-pill--warn">Review</span>}{row.note ? <em> {row.note}</em> : null}</td></tr>;
+              <td>{row.action === 'add' ? <span class="db-pill db-pill--ok">Add</span> : row.action === 'present' ? <span class="db-pill">Already present</span> : <span class="db-pill db-pill--warn">Review</span>}{row.note && row.action !== 'present' ? <em> {row.note}</em> : null}</td></tr>;
           })}
         </tbody></table></div>
         {(() => {

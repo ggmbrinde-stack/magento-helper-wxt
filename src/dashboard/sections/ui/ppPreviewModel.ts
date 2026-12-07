@@ -347,10 +347,14 @@ export function ppLocationTables(definition: PpCatalogDefinition): PpLocationTab
     else cell = cell.replace(/\s*\|\s*$/, '');
     const options = cell.split(';').join('\n').split('\n')
       .map(value => value.trim()).filter(Boolean);
-    const key = ppFaceKey(face);
-    const existing = index.get(key);
-    if (existing === undefined) { index.set(key, rows.length); rows.push({ face, options }); }
-    else rows[existing]!.options.push(...options);
+    // One row can name several faces (two lines in the face cell, read as "A; B"); each gets a copy of the options.
+    for (const name of face.split(';').join('\n').split('\n').map(value => value.trim()).filter(Boolean)) {
+      const key = ppFaceKey(name);
+      const existing = index.get(key);
+      if (existing === undefined) { index.set(key, rows.length); rows.push({ face: name, options: [...options] }); }
+      // A face named in a combined row and again on its own row must not list the same option twice.
+      else for (const option of options) if (!rows[existing]!.options.some(have => ppNormal(have) === ppNormal(option))) rows[existing]!.options.push(option);
+    }
   }
   return { rows, tables, oldTables, used };
 }

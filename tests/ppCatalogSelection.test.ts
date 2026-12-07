@@ -4,7 +4,7 @@ import { h, render } from 'preact';
 import { act } from 'preact/test-utils';
 // @ts-expect-error - untyped transitive dependency
 import { JSDOM } from 'jsdom';
-import { PpPreview, ppVerdict, type PpVerdictInput } from '../src/dashboard/sections/ui/PpPreview';
+import { PpPreview, ppTitleWithoutCode, ppVerdict, type PpVerdictInput } from '../src/dashboard/sections/ui/PpPreview';
 import { PpBatchWork, ppBatchCounts, ppPreviewBatchResult, type PpBatchResult } from '../src/dashboard/sections/ui/PpBatchWork';
 import { PP_IGNORED_LOCATION_TABLE_WARNING } from '../src/dashboard/sections/ui/ppPreviewModel';
 import { ppReviewLabel, catalogProblems, loadPpIndex, ppCatalogueStatus, ppCatalogueReason, PP_NEUTRAL_NOTICE, PP_NOT_LOADED } from '../src/dashboard/sections/ui/ppPreviewModel';
@@ -603,6 +603,7 @@ test('with the PP lane switched off, Preview still works and every Apply, Save, 
     assert.match(f.root.querySelector('.db-verdict')!.textContent!, /1 missing/); assert.doesNotMatch(f.root.querySelector('.db-verdict')!.textContent!, /Matches Notion/);
     assert.ok(Array.from(f.root.querySelectorAll('th')).some(th => th.textContent === 'Notion option'), 'the per-face table');
     assert.match(f.root.querySelector('.db-verdict')!.textContent!, /1 extra in Magento/);
+    assert.match(f.root.textContent!, /Already present/); assert.doesNotMatch(f.root.textContent!, /already on this face/i);
     assert.match(f.root.textContent!, /Also in Magento, not in Notion: 1 row \(id 1\)/);
     assert.match(f.root.textContent!, /Apply and Save are switched off in this version \(preview only\)\./);
     const named = (pattern: RegExp) => Array.from(f.root.querySelectorAll('button')).filter(b => pattern.test(b.textContent!));
@@ -932,4 +933,14 @@ test('Notion review "Validado" counts as approved, and a Validado PP with everyt
   const verdict = ppVerdict({ magento: 'ok', notion: 'found', notionReview: ppReviewLabel('Validado').label, setConsistency: 'matching',
     hasPlan: true, add: 0, review: 0, extras: 0, orderOk: true, warnings: 0 });
   assert.deepEqual(verdict, { ok: true, text: 'Matches Notion' });
+});
+
+test('a leading "code —" is dropped from the Notion title only when it is the same code', () => {
+  assert.equal(ppTitleWithoutCode('661 — Brinde têxtil', ' 0661 '), 'Brinde têxtil');
+  assert.equal(ppTitleWithoutCode('661 - Brinde', '661'), 'Brinde');
+  assert.equal(ppTitleWithoutCode('662 — Brinde', '661'), '662 — Brinde');
+  assert.equal(ppTitleWithoutCode('PP 2', '2'), 'PP 2');
+  assert.equal(ppTitleWithoutCode('661-2 Bolsos', '661'), '661-2 Bolsos');
+  assert.equal(ppTitleWithoutCode('661—Brinde', '661'), '661—Brinde');
+  assert.equal(ppTitleWithoutCode(null, '661'), '');
 });

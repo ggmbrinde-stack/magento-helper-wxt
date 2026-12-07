@@ -275,6 +275,46 @@ test('read-only update plan pairs Notion locations with Magento faces and catalo
   assert.equal(ppUpdatePlan(desired(), current), null);
 });
 
+test('one Notion row naming two faces gives each face the same options, and both match their Magento faces', () => {
+  const notion = desired();
+  notion.definition = { ...notion.definition!, body: [
+    'Face / local | Opções completas e especificações | Notas',
+    'Peito | Laser Metal | ',
+    'Bolso Esquerdo; Bolso Direito | Tampografia 1 Cor; Laser Metal | ',
+  ] };
+  assert.deepEqual(ppLocationRows(notion.definition!), [
+    { face: 'Peito', options: ['Laser Metal'] },
+    { face: 'Bolso Esquerdo', options: ['Tampografia 1 Cor', 'Laser Metal'] },
+    { face: 'Bolso Direito', options: ['Tampografia 1 Cor', 'Laser Metal'] },
+  ]);
+  const withNewline = { ...notion.definition!, body: ['Face / local | Opções | Notas', 'Bolso Esquerdo\nBolso Direito | Laser Metal | '] };
+  assert.deepEqual(ppLocationRows(withNewline).map(row => row.face), ['Bolso Esquerdo', 'Bolso Direito']);
+  const face = (position: number, key: string, name: string) => ({ position, values: { key_id: key }, translations: { name: { parsed: name } } });
+  const current = {
+    status: 'ok', general: { option_title: 'PP 661', sort_order: '', price: 0 },
+    providerAttributeSetId: '37', generalAttributeSetId: ['37'], warnings: [],
+    locations: { state: 'available', truncated: false, identifierGaps: 0, skippedPositions: [],
+      rows: [face(0, 'k1', 'Peito'), face(1, 'k2', 'Bolso Esquerdo'), face(2, 'k3', 'Bolso Direito')] },
+    items: { state: 'available', truncated: false, identifierGaps: 0, skippedPositions: [], rows: [] },
+    catalogue: [{ id: '1', label: 'Tampografia 1 Cor' }, { id: '11', label: 'Laser Metal' }],
+  } as unknown as ScanPpDraftResponse;
+  const plan = ppUpdatePlan(notion, current)!;
+  assert.equal(plan.rows.length, 5);
+  assert.equal(plan.rows.some(row => row.magentoFace === '(not found)'), false);
+  assert.deepEqual(Array.from(new Set(plan.rows.map(row => row.magentoFace))), ['Peito', 'Bolso Esquerdo', 'Bolso Direito']);
+  assert.equal(plan.review, 0); assert.equal(plan.add, 5);
+});
+
+test('a face named in a combined row and on its own row keeps one copy of each option; empty parts are ignored', () => {
+  const notion = desired();
+  const rows = (body: string[]) => ppLocationRows({ ...notion.definition!, body: ['Face / local | Opções | Notas', ...body] });
+  assert.deepEqual(rows(['Bolso Esquerdo; Bolso Direito | Laser Metal; Tampografia | ', 'Bolso Direito | laser metal; Bordado | ']), [
+    { face: 'Bolso Esquerdo', options: ['Laser Metal', 'Tampografia'] },
+    { face: 'Bolso Direito', options: ['Laser Metal', 'Tampografia', 'Bordado'] },
+  ]);
+  assert.deepEqual(rows(['A ;; B ; | X | ']).map(row => row.face), ['A', 'B']);
+});
+
 test('a Notion face label with the number first still matches the Magento face', () => {
   const notion = desired();
   notion.definition = { ...notion.definition!, body: [
