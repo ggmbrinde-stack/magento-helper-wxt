@@ -7,7 +7,7 @@
 Shared entry point for every coding agent (Claude Code, Codex, OpenCode). Claude Code loads it through
 `CLAUDE.md`, which only imports `@AGENTS.md`; keep project rules here. Read only what the task needs:
 `HANDOFF.md` (current state, open decisions), `docs/REFERENCE.md` (all commands, Node 22 setup, file
-map, Notion links, known risks), `docs/README.md` (lane docs), `SKILLS.md` (tools on this PC).
+map, Notion links, known risks), `docs/README.md` (lane docs), `SKILLS.md` (the map).
 
 **Language:** English for docs, handoffs, reports, commits and comments; Portuguese from Portugal
 when the user asks. Keep the app's existing UI languages and the existing Portuguese docs (for example
@@ -93,26 +93,28 @@ Current version: **0.2.1** (`package.json`, which also drives the manifest and t
 One main session, the **Command Center**, talks to the user. It handles small fixes itself, splits
 bigger work into task briefs, hands them to specialists, checks the results and reports once.
 
-**Specialists are standing sessions** in this checkout, in the sidebar section `BOG_Studio`, named
-`BOG Studio · <Role>`, started by the Command Center so they nest under it. Each follows its role file
-in `.claude/agents/` and waits idle. The Command Center sends a brief with `SendMessage`; the specialist
-reports back to the Command Center with `SendMessage` (`notify_when_idle` does not reach standing
-sessions). The user can chat with any session directly. Nobody messages the Boss session unless the
-user says so.
+**Specialists are sessions**, not subagents: `BOG Studio · <Role>` in the sidebar section
+`BOG_Studio`, started by the Command Center so they nest under it, each following its role file in
+`.claude/agents/`. Briefs and reports go by `SendMessage` (`notify_when_idle` does not reach them).
+The user can chat with any session. Never use the Agent tool for project work; only a quick read-only
+lookup whose result goes into your own report. Nobody messages the Boss unless the user says so.
 
-**No subagents for project work.** Specialists are the standing `BOG Studio · <Role>` sessions, not
-subagents. Never use the Agent tool for coding, review, release or other specialist work; send a
-brief to the right session with `SendMessage`. Only exception: a quick read-only lookup (searching
-files or reading docs) that nobody needs to talk to; its result goes into your own report.
+| Session (`BOG Studio · …`) | Area | Role file | Model | Effort | Job |
+|---|---|---|---|---|---|
+| Boss | Global | (none) | Opus 5.5 | high | Sets up and audits this system with the user; nobody else messages it |
+| Command Center | Global | (this file) | Opus 5.5 | medium | Talks to the user, plans, briefs, verifies, reports; small fixes |
+| Coding | Coding | `coder.md` | Sonnet 5.5 | medium | Simple and small tasks: routine code, tests, small fixes (QA 1-2) |
+| Complex Coding | Coding | `coder.md` | Opus 5.5 | high | Critical paths (QA 3) |
+| REA | Coding | `rea.md` | Opus 5.5 | medium | Read-only runtime evidence on live pages (REA MCP, Claude in Chrome); on demand |
+| Reviewer | Maintenance | `reviewer.md` | Opus 5.5 | medium | Read-only review after QA 2-3 changes; a fresh session for each review |
+| Release | Maintenance | `release.md` | Opus 5.5 | medium | `main`, tags, releases, GitHub and repo settings; release days only |
+| Tickets | Tickets and Docs | `tickets.md` | Sonnet 5.5 | low | Notion tasks and bugs into briefs; on demand; Notion writes only with the user's yes |
+| Documentation | Tickets and Docs | `docs.md` | Sonnet 5.5 | high | `docs/**` and milestone records from Git evidence; at milestones |
 
-| Session (`BOG Studio · …`) | Role file | Model | Effort | Job |
-|---|---|---|---|---|
-| Command Center | (this file) | Opus 5.5 | medium | Talks to the user, plans, briefs, verifies, reports; small fixes |
-| Coding | `coder.md` | Sonnet 5.5 | medium | Routine code, tests, small fixes (QA 1-2) |
-| Complex Coding | `coder.md` | Opus 5.5 | high | Critical paths (QA 3) |
-| Reviewer | `reviewer.md` | Opus 5.5 | medium | Read-only review after QA 2-3 changes |
-| Release | `release.md` | Opus 5.5 | medium | `main`, tags, releases, repo settings; release days only |
-| REA | `rea.md` | Opus 5.5 | medium | Read-only runtime evidence on live pages (REA MCP, Claude in Chrome); on demand |
+`.claude/team.json` holds the same list for the team board; keep both in step. Every role reads its
+own block in `SKILLS.md` (the map) before its first task and loads nothing from the "Do not load" list.
+At most the Boss, the Command Center and one specialist are live; on-demand roles are started when
+needed and archived when their task is accepted.
 
 A session cannot start another at a higher effort than its own: start Complex Coding, then raise its
 effort with the user's approval. Archiving a session also archives the idle sessions nested under it.
@@ -122,11 +124,13 @@ A project specialist (for example Magento/PP) and a UI/UX chat are added only wh
 
 | Role | Owns (may edit) | Does not |
 |---|---|---|
-| **Command Center** | Markdown (`*.md`, `docs/**`) outside `src/`, `tests/`, `scripts/`; `.claude/**`, `.codex/**`, `.gitignore`, `.gitattributes`; commits and pushes on `experimental` with the user's yes | Large code changes when a specialist fits; `main`, tags, releases |
+| **Command Center** | `AGENTS.md`, `HANDOFF.md`, `SKILLS.md` and other root `*.md`; `docs/**` when Documentation is not working; `.claude/**`, `.codex/**`, `.gitignore`, `.gitattributes`; commits and pushes on `experimental` with the user's yes | Large code changes when a specialist fits; `main`, tags, releases |
 | **Coding / Complex Coding** | `src/**`, `tests/**`, `scripts/**`, `public/**`, `wxt.config.ts`, `tsconfig.json`, `package.json` and `package-lock.json` except their `version` field (dependency changes need approval) | Docs, CI, the version field, Git |
 | **Reviewer** | Nothing (read-only by instruction; it still has a shell) | Edits, Git writes |
 | **REA** | Nothing in the repo; evidence in `C:\Users\User\Videos\GGM\evidence\rea\` | Edits, Git writes, Magento or Notion changes, logins |
 | **Release** | `main`, tags, GitHub releases and repo settings (each with the user's yes); `.github/workflows/**`; at release time the `version` in `package.json` and `package-lock.json` | Product code, docs other than release notes in the PR |
+| **Documentation** | `docs/**`, the text of release notes | Root rule files, `.claude/**`, product code, Git writes, Notion writes without the user's yes |
+| **Tickets** | Nothing in the repo; Notion task and bug entries, each change with the user's yes | Edits, Git writes, priorities and scope |
 
 Coding and Complex Coding are one role at two levels: the Command Center gives a task to exactly one
 of them, never both at once. `.postman/`, `postman/`, `.vscode/`, `.mcp.json`: Command Center.
@@ -171,12 +175,15 @@ Magento, live Notion writes, a GitHub Actions run. Say so instead of implying th
 
 - Small fixes stay in the Command Center; one specialist works at a time.
 - Briefs give paths and done-when, never pasted code or transcripts.
-- When a session gets long, run `/handoff`, archive it and start a fresh one with the same name and
-  model.
-- Everyone works in this one checkout. No git worktrees (they have no `node_modules`;
-  `.claude/worktrees/` is ignored only in case one is created). Short `claude/<task>` branches only
-  when the user asks (CI runs on them). Parallel work
-  only when files do not overlap and only one session builds or runs `npm test`.
+- **Renew, do not keep compacting.** Renew a session after 3 compactions, or when its feature is
+  merged and stable; never mid-edit. Steps: `/handoff role`, the user reads
+  `coordination/handoffs/<role>.md`, archive, start a fresh one with the same name, model and effort,
+  which reads that file first. Only checked facts go under "Verified". The Reviewer always starts
+  fresh. **Milestone clean-up:** after a merge, Documentation writes the record in `docs/`, then
+  every session that worked on it is renewed.
+- One checkout, no git worktrees (no `node_modules`). Short `claude/<task>` branches only when the
+  user asks (CI runs on them). Parallel work only when files do not overlap and only one session
+  builds or runs `npm test`.
 - Run `git` through the Bash tool, where the RTK hook compresses its output; PowerShell commands are
   not rewritten.
 - Make the smallest complete change. Reuse existing patterns; no speculative abstractions.
@@ -185,7 +192,8 @@ Magento, live Notion writes, a GitHub Actions run. Say so instead of implying th
 
 `HANDOFF.md` (state), `docs/REFERENCE.md` (commands, Node 22, file map, Notion, risks),
 `docs/README.md` (lane docs), `docs/shared/RELEASE-WORKFLOW.md` (promotion, pilot install),
-`SKILLS.md` (tools). Codex-era history: `docs/shared/AGENT-WORKFLOW.md`, `AGENT-CHATS.md`, `.codex/`.
+`SKILLS.md` (the map: which role uses which tools), `coordination/handoffs/` (role handoffs, ignored
+by Git). Codex-era history: `docs/shared/AGENT-WORKFLOW.md`, `AGENT-CHATS.md`, `.codex/`.
 
 Git, the files and the checks win over any document, including this one. Notion holds decisions and
 background: read-only unless asked; load the `notion-workspace` skill first.

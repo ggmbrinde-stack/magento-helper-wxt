@@ -1,11 +1,12 @@
 ---
 name: handoff
-description: Rewrite HANDOFF.md with a short, verified checkpoint of the current BOG Studio state from Git evidence. Use at a milestone, before pausing or archiving a session, before switching agents, or when the user asks for a handoff. Never commits.
+description: Write a short, verified checkpoint from Git evidence. Plain /handoff rewrites HANDOFF.md with the project state (Command Center). "/handoff role" writes this session's own role handoff to coordination/handoffs/ before the session is renewed. Use at a milestone, before pausing, archiving or renewing a session, or when the user asks. Never commits.
 ---
 
 # Handoff
 
 Write a factual checkpoint so the next session can continue without reading this conversation.
+A handoff is still a summary: only what was checked goes under "Verified".
 
 ## 1. Collect evidence (do not rely on memory)
 
@@ -22,7 +23,7 @@ node -p "require('./package.json').version"
 
 Add the exit codes and Node version of any checks run in this session (Node 22 only counts).
 
-## 2. Rewrite HANDOFF.md
+## 2a. Project handoff: rewrite HANDOFF.md (Command Center only)
 
 Keep the existing section order and replace stale content:
 
@@ -32,10 +33,26 @@ Keep the existing section order and replace stale content:
 4. **Decisions** and **Open decisions** (change these only when the user decided).
 5. **Next actions:** at most three bounded steps, each with its role and what needs approval.
 
+## 2b. Role handoff: "/handoff role" (any role, before renewal)
+
+Write `coordination/handoffs/<role>.md` (the folder is ignored by Git; create it if missing; one
+file per role, overwritten each time). About 60 lines at most, in this order:
+
+1. **Role and date**, branch and HEAD.
+2. **Task in hand:** the brief's goal and done-when, and how far it is.
+3. **Verified:** what you checked, each with its command and exit code or the file and line.
+4. **Not verified:** what you believe but did not check. Say so plainly.
+5. **Decisions:** what the user or the Command Center decided, with the date.
+6. **Wrong turns:** things you tried that failed or were wrong, so the next session does not
+   repeat them. One line each.
+7. **Next action:** one step, and what needs approval.
+
+Then tell the user: the handoff is written, where it is, and that they should read it before the
+session is archived and a fresh one starts with the same name, model and effort.
+
 ## Rules
 
-- English, facts only, about 100 lines at most. Mark claims not checked this session as "reported"
-  with their date.
+- English, facts only. Mark claims not checked this session as "reported" with their date.
 - No dated snapshot files; delete sections that are no longer true (Git keeps history).
 - Never include credentials, tokens, Magento admin URLs or customer data.
 - Do not commit or push. Tell the user the handoff is written and what changed.

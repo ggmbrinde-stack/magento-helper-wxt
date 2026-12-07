@@ -1,89 +1,73 @@
 # BOG Studio: Handoff
 
 Short verified state. Rules: [AGENTS.md](AGENTS.md). Commands and links:
-[docs/REFERENCE.md](docs/REFERENCE.md). Older handoffs in `docs/shared/` are history.
+[docs/REFERENCE.md](docs/REFERENCE.md). The map of roles and tools: [SKILLS.md](SKILLS.md).
+Role handoffs: `coordination/handoffs/<role>.md` (ignored by Git). Older handoffs in `docs/shared/`
+are history.
 
-## Current state (2026-12-04)
+## Current state (2026-12-07)
 
-- Checkout `C:\Users\User\Videos\GGM\repos\bog-studio`, branch `experimental`.
-- `experimental` pushed through `41cc055` (BOG Helper tool); the follow-up fixes from the user's
-  real-PC tests are the next commit.
-- **BOG Helper tool** (`41cc055` + fixes): `install.cmd` installs on first run, then opens a pt-PT
-  menu (install or update, check, repair, rollback to any GitHub release or one of 3 local verified
-  versions, remove, open folder). It places itself at `%LOCALAPPDATA%\BOG-Helper\BOG-Helper.cmd`
-  (Win+R), self-updates from a verified `install.cmd` release asset when `# BOG-TOOL-VERSION` is
-  higher, keeps `state.json`, a lock and `logs\bog-helper.log`. Check reads Chrome
-  `Secure Preferences`/`Preferences` read-only: an entry counts only when its path holds a
-  `manifest.json` (current Chrome stores unpacked installs name-less, Secure-only).
-  `npm run test:install` (95 PowerShell tests, not in `npm test`). Reviewed three times.
-- Step 2 (approved, not started): dashboard-only update notice (daily GitHub check, "Copiar
-  comando" for Win+R, "Recarregar" self-reload). Needs `api.github.com` access.
-- `main` at `dba3f42` (2026-11-06), protected, not promoted since. No version tags yet; the first
-  release will be tag `0.2.2` (no `v`). Archive tags: `archive/experimental-2026-12-03`,
-  `preservation/20261125/experimental-drime-integration`.
-- Version in `package.json`: `0.2.1`.
-- The Claude Code setup is commit `ce97ee1`.
-- `2dbcf73`: the manifest `key` pins the extension ID to `eebpgbhafbgfielomiflmmogplbdoaeg`. The
-  private key is outside the repo at `C:\Users\User\Videos\GGM\keys\bog-helper\` (back it up).
-  Guide: `docs/shared/INSTALACAO-COLEGAS.md` (PT).
-- Colleagues get `install.cmd` from a checkout or as a release asset, never from a raw GitHub link
-  (the index stores LF; CRLF comes only on checkout).
-- Sessions (sidebar `BOG_Studio`): Command Center (Opus, medium) with standing Coding (Sonnet,
-  medium), Complex Coding (Opus, high), Reviewer (Opus, medium), Release (Opus, medium).
-  `SendMessage` briefs and reports work both ways.
+- Checkout `C:\Users\User\Videos\GGM\repos\bog-studio`, branch `experimental`, HEAD `7e80101`
+  (= `origin/experimental`, nothing unpushed, no stashes).
+- `main` at `32323f3` (PR #2 merge). GitHub release **BOG Helper 0.2.2** (tag `0.2.2`) published
+  2026-12-04. `package.json` version `0.2.2` (the "Current version 0.2.1" line in `AGENTS.md` is stale).
+- PP Apply/Save is off (`PP_WRITES_ENABLED = false`); PP Preview is read-only.
+- `7e80101` (2026-12-05): PP Preview reads only the "New" location table of a Notion PP page,
+  media blocks no longer mark a page partial, the batch counts "previewed" codes, the picked row is
+  tracked by page id. Reviewed by the Reviewer session.
+- **Uncommitted, 17 entries, two groups:**
+  1. **Team system** (10): `AGENTS.md`, `SKILLS.md` (now the map), `.claude/team.json`,
+     `.claude/agents/{tickets,docs}.md` (new), one line in `coder/reviewer/release/rea.md`,
+     `.claude/skills/handoff/SKILL.md` (adds `/handoff role`). Finished and checked; waits for the
+     user's yes to commit.
+  2. **Updates section** (7): `package.json` (adds `test:updates`), `Dashboard.tsx`,
+     `dashboard.css`, `sections/ui/Updates.tsx`, `sections/ui/updatesModel.ts`,
+     `shell/useUpdates.ts`, `tests/updates.test.ts`. Dashboard update notice (step 2 of the
+     installer plan). Builds and tests pass; waits for the user's Chrome test, then a commit.
 
 ## Verified
 
-2026-12-03, Node 22.23.5, this checkout (all exit 0):
-
-- `npm test` 414/414 pass; `npm run typecheck` pass (lanes L1-L5, features F1-F5); `npm run check:ui`
-  (G1-G6) pass; `npm run check:notion` pass; `npm run zip` builds
-  `magento-helper-wxt-0.2.1-chrome.zip`, whose manifest contains the `key`.
-- `install.cmd` in test mode (`BOG_TEST=1`, temp `LOCALAPPDATA`): `npm run test:install` 95/95.
-- 2026-12-04, user's PC: real double-click, arrow-key menu, Verificar, Remover (names Profile 11
-  when it loads BOG Helper), double Remove, "nenhuma versão publicada" header and install error.
-- 2026-12-03, user in a new Chrome profile: test-mode install of 0.2.1 loaded with ID
-  `eebpgbhafbgfielomiflmmogplbdoaeg`; update to a temp 0.2.1.1 build plus Reload kept the setting;
-  `-Rollback` plus Reload returned to 0.2.1. pt-PT labels confirmed. The installer copies the
-  `current` path to the clipboard for Load unpacked.
-- CI green on `ce97ee1`, `c3479c1` and `2dbcf73`.
-- GitHub: secret scanning and push protection on; the exposed Notion token was rotated; the four
-  alerts are resolved as revoked.
+2026-12-07, Node 22.23.5, this checkout with all 17 entries in place (all exit 0):
+`npm run typecheck`, `npm test` (18 suites, 0 failures, includes `test:updates`),
+`npm run check:ui`, `npm run check:notion`, `npm run build`.
+`.claude/team.json` parses (exit 0); `AGENTS.md` is 199 lines; no em dashes in the team files.
+CI green on `7e80101` (2026-12-05).
 
 ## Not verified
 
-- Authenticated Chrome/Magento behaviour and live Notion access.
-- `install.cmd` downloading from a real GitHub release (none exists yet; double-click with no
-  release correctly reports "no release"), and Chrome locking files.
-- The PowerShell forms of the permission rules (they load; not exercised).
+- Updates section in a real Chrome (menu, daily GitHub check, "Copiar comando", "Recarregar").
+  No Reviewer pass recorded for it yet (QA 2).
+- PP 42 preview in the user's Chrome with the `7e80101` build.
+- Authenticated Magento, live Notion reads from the extension, `install.cmd` against release 0.2.2.
+- A fresh Coding session naming only its block of `SKILLS.md`.
 
 ## Decisions
 
-- 2026-12-03: `experimental` for all work, `main` for tested releases via PR + green `validate` +
-  merge commit. Feature freeze lifted; Magento/Notion write changes, UI redesigns and broad refactors
-  still need approval.
-- 2026-12-03: repository stays public (owner decision).
-- 2026-12-03: Claude Code Command Center with standing specialists (Coding, Complex Coding,
-  Reviewer, Release); release tags `n.n.n` without `v`; the handoff lives in this root file.
-- 2026-12-03: colleagues install with a script (option A), Chrome only, into
-  `%LOCALAPPDATA%\BOG-Helper\`; they receive only `install.cmd`; guide in Portuguese for now. Chrome
-  Web Store (unlisted) may come later and would change the ID once more.
-- `.codex/` stays for Codex; `docs/shared/AGENT-WORKFLOW.md` and `AGENT-CHATS.md` are history.
+- 2026-12-03: `experimental` for all work, `main` via PR + green `validate` + merge commit; tags
+  `n.n.n` without `v`; repository stays public; colleagues install with `install.cmd`.
+- 2026-12-04: PP Apply/Save is the one approved Magento write exception; switched off from 0.2.2
+  until PP429/PP601 entity ids are added and a live throwaway test passes.
+- 2026-12-05, PP sync direction (user): Notion is the source of truth and always wins. Only
+  `Estado = Validado` may sync; any other status is blocked with an alert. A PP only in Notion is
+  created in Magento. Review and confirm by batch.
+- 2026-12-05: team system (areas, Tickets and Documentation roles, the map, renewal after 3
+  compactions). Desktop sessions cannot start as a role file and connectors are not per session, so
+  the map is an instruction, not a hard limit.
 - PP429 uncertain (never replay); PP601 protected.
 
 ## Open decisions
 
-- Whether CI attaches the ZIP (and `install.cmd`, `.sha256`) to releases automatically (Release, CI
-  change needs approval).
-- A project specialist (Magento/PP) later, if needed.
-- Retire the old installs in the frozen checkout (`chrome-installs/`) once the installer is piloted.
-- Triage of 17 npm vulnerabilities.
-- Notion update: BOG Studio home and the AI Setup handoff page are stale.
+- PP sync design, waiting on the user: drop the Reconcile card (duplicate-and-reduce)?
+  `AS>PP0042` always equals Notion `42`? How a PP is created in Magento by hand? Magento-only PPs?
+  Option names equal or mapped? PP429/PP601 stay blocked? Test on the QA Magento first? Approval to
+  widen Magento writes (create records, remove rows, batch)?
+- Notion API version update (`2022-06-28`), QA 3, separate task.
+- Open PP findings: F4 (partial Apply recorded as Applied), F6 (Stop busy during Notion lookup),
+  F7 (unreachable check), N3 (8-request cap on converted pages).
+- CI attaching release assets; Magento/PP specialist; 17 npm vulnerabilities; stale Notion pages.
 
 ## Next actions
 
-1. User: authenticated read-only checks (Magento UI, Resolver, Disable to Enable), see
-   `docs/shared/RELEASE-WORKFLOW.md`.
-2. Release: first promotion (PR to `main`, version `0.2.2`, tag `0.2.2`, GitHub release with the ZIP).
-3. User: run `install.cmd` by double-click against release `0.2.2` (real GitHub download).
-4. One colleague, then everyone.
+1. User: commit the team system (Command Center, with the user's yes).
+2. User: Chrome test of the Updates section and PP 42 preview; then Reviewer pass and commit.
+3. User: answer the PP sync questions; then the Command Center writes the sync plan (no code).
