@@ -53,7 +53,7 @@ export async function readPpListInPage(args: { pageSize: number; maxPages: numbe
     };
     let render = renderIn(document);
     // Only the PP Options Grid page is fetched again: replaying any other admin address could repeat an action.
-    if (!render && location.pathname.indexOf('/toogas_attributesetcustomoptions/attributesetcustomoptions/index/') !== -1) {
+    if (!render && /^\/[^/]+\/toogas_attributesetcustomoptions\/attributesetcustomoptions\/index(?:\/|$)/.test(location.pathname)) {
       // Magento's mage/apply removes the x-magento-init scripts after load (REA 2026-12-07), so read this page's own HTML once more.
       const response = await fetch(location.href, { method: 'GET', credentials: 'same-origin', redirect: 'manual', cache: 'no-store', headers: { Accept: 'text/html' } })
         .catch(() => null);
@@ -394,8 +394,9 @@ const timed = <T>(promise: Promise<T>): Promise<T> => new Promise((resolve, reje
 export async function readPpList(catalogue: boolean, labelsFor?: string): Promise<PpListResponse> {
   try {
     const tabs = (await timed(chrome.tabs.query({ url: [...HOSTS].map(host => `https://${host}/*`) }))).filter(adminTab);
-    // A PP grid or edit tab first: it is certain to carry the list address.
-    tabs.sort((a, b) => Number(!/toogas_attributesetcustomoptions/.test(a.url!)) - Number(!/toogas_attributesetcustomoptions/.test(b.url!)));
+    // The PP Options Grid (index route) first, then PP edit tabs, so many edit tabs cannot hide the grid within MAX_TABS.
+    const rank = (tab: chrome.tabs.Tab): number => /\/toogas_attributesetcustomoptions\/attributesetcustomoptions\/index(?:\/|$)/.test(tab.url!) ? 0 : /toogas_attributesetcustomoptions/.test(tab.url!) ? 1 : 2;
+    tabs.sort((a, b) => rank(a) - rank(b));
     if (!tabs.length) return fail('no-admin-tab', 'Open any Magento admin page (for example the Options Grid) and sign in, then retry.');
     for (const tab of tabs.slice(0, MAX_TABS)) {
       const host = new URL(tab.url!).hostname;
@@ -408,7 +409,7 @@ export async function readPpList(catalogue: boolean, labelsFor?: string): Promis
       if (read?.state === 'no-key') continue;
       return ppListResponse(read, Date.now(), host);
     }
-    return fail('no-key', 'No open Magento admin page gave the PP list address. Open the PP Options Grid in Magento, then retry.');
+    return fail('no-key', 'No open Magento admin page gave the PP list address. Open the PP Options Grid in Magento and check you are signed in, then retry.');
   } catch {
     return fail('unavailable', 'The Magento list could not be read safely. Retry.');
   }

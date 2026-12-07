@@ -221,6 +221,13 @@ test('page read: any other admin page without the address is never fetched again
   assert.equal(result.state, 'no-key'); assert.equal(calls.own.length, 0); assert.equal(calls.length, 0);
 });
 
+test('page read: a PP edit page with the live DOM (no list address) is no-key with no page GET', async t => {
+  const calls = page(t, listingPage(`${ADMIN}/mui/index/render/key/${FAKE_KEY}/`), () => assert.fail('no list request'),
+    { url: `${ADMIN}/toogas_attributesetcustomoptions/attributesetcustomoptions/edit/attributesetcustomoptions_id/7/key/${FAKE_KEY}/` });
+  const result = await readPpListInPage({ pageSize: 1000, maxPages: 5, catalogue: true });
+  assert.equal(result.state, 'no-key'); assert.equal(calls.own.length, 0); assert.equal(calls.length, 0);
+});
+
 test('page read: the list address still in the DOM needs no page GET', async t => {
   const calls = page(t, listingPage(`${ADMIN}/mui/index/render/key/${FAKE_KEY}/`), () => ({ status: 200, body: JSON.stringify({ items: [listItem(42, 'AS>PP0042')], totalRecords: 1 }) }), { inDom: true, url: `${ADMIN}/catalog/product/edit/id/7/key/${FAKE_KEY}/` });
   assert.equal((await readPpListInPage({ pageSize: 1000, maxPages: 5, catalogue: false })).state, 'read');
@@ -282,6 +289,14 @@ test('background: injects one read-only function into an open admin tab, PP tabs
   assert.deepEqual(injected[0].target, { tabId: 3, frameIds: [0] }); assert.equal(injected[0].world, undefined, 'default isolated world');
   assert.equal(injected[0].func, readPpListInPage);
   assert.deepEqual(injected[0].args, [{ pageSize: 1000, maxPages: 5, catalogue: true }]);
+});
+
+test('background: the Options Grid tab is tried before PP edit tabs, even past the tab limit', async t => {
+  const edits = [1, 2, 3, 4, 5, 6].map(id => tab(id, `${ADMIN}/toogas_attributesetcustomoptions/attributesetcustomoptions/edit/attributesetcustomoptions_id/${id}/key/${FAKE_KEY}/`));
+  const injected = chromeStub(t, [...edits, tab(9, `${ADMIN}/toogas_attributesetcustomoptions/attributesetcustomoptions/index/key/${FAKE_KEY}/`)],
+    [listRead([okPage(strip([listItem(42, 'AS>PP0042')]))])]);
+  assert.equal((await readPpList(false)).status, 'ok');
+  assert.equal(injected[0].target.tabId, 9);
 });
 
 test('background: no admin tab, or no list address in any of them', async t => {
