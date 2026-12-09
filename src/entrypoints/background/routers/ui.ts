@@ -59,7 +59,7 @@ export const handleUiMessage: LaneRouter = (message, ctx) => {
   if (message?.type === 'COPY_PP') {
     const requestId = typeof message.requestId === 'string' ? message.requestId.slice(0, 80) : '';
     if (!isPpPreviewSender(ctx)) ctx.sendResponse({ source: 'magento-pp-copy', requestId, status: 'refused', reason: 'Open PP Preview in the extension dashboard.', steps: [], created: {} });
-    else void copyPp(requestId, message.plan, message.confirm).then(ctx.sendResponse);
+    else void copyPp(requestId, message.plan, message.confirm, ctx.senderTabId).then(ctx.sendResponse);
     return true;
   }
 

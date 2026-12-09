@@ -77,7 +77,8 @@ Current version: **0.2.1** (`package.json`, which also drives the manifest and t
   set Based On the source set, follows the row's own Duplicate link, sets only `option_title` and
   `attribute_set_id` on the copy and presses the native Save (reusing `pressPpSave`, plus the
   read-only `readPpSaveOutcome`/`readPpReadiness`), then reads back. Our confirm screen replaces
-  Magento's Duplicate confirm modal. One PP at a time, only after the user's confirmation, refuses PP429 and PP601, never undoes.
+  Magento's Duplicate confirm modal. Its helper tab opens in front and focus returns to the
+  dashboard after the run. One PP at a time, only after the user's confirmation, refuses PP429 and PP601, never undoes.
   Off (`PP_COPY_ENABLED = false`) until a live test on throwaway codes passes.
 - **Category tree:** keep the real `Default Category` root checked and enabled.
 - **Diagnostics** (`scripts/diag-*`, `probe-*`, `check-*live*`) must not save or change Magento data.

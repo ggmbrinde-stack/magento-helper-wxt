@@ -9,10 +9,21 @@ export interface PpCopyPageStep { ok: boolean; reason: string }
 
 /**
  * From any admin page: open Stores > Attribute Set through the admin menu's own link. On the
- * Attribute Set grid: press its native Add Attribute Set button (no URL on it, so it is clicked).
- * Selected by data-ui-id: Magento's button ids change on every load (REA 2026-12-09).
+ * Attribute Set grid: press its native Add Attribute Set button (no URL on it, so it is clicked),
+ * once the page's scripts are ready. Selected by data-ui-id: Magento's button ids change on every
+ * load (REA 2026-12-09). Runs in the MAIN world.
  */
-export function goPpSetAdd(): PpCopyPageStep {
+export async function goPpSetAdd(args: { readyWait: number }): Promise<PpCopyPageStep> {
+  // A late navigation from an earlier press already reached the form: never press or leave it.
+  if (location.pathname.indexOf('/catalog/product_set/add/') !== -1) return { ok: true, reason: 'add' };
+  // Magento's buttons call its global setLocation, defined only after the page's scripts ran
+  // (about 0.3 s after load, far later in a hidden tab, REA 2026-12-09). A click before that throws
+  // inside the page and does nothing, so wait for it first. MAIN world: the isolated world cannot see it.
+  const deadline = Date.now() + args.readyWait;
+  while (!(document.readyState === 'complete' && typeof (window as unknown as { setLocation?: unknown }).setLocation === 'function')) {
+    if (Date.now() > deadline) return { ok: false, reason: `The Magento page's scripts did not load within ${Math.round(args.readyWait / 1000)} seconds, so nothing was clicked. Nothing was created.` };
+    await new Promise(resolve => setTimeout(resolve, 100));
+  }
   const inModal = (node: Element): boolean => !!node.closest('.modal-popup, .modal-slide, .admin__modal');
   if (/\/catalog\/product_set\/(?:index\/|key\/|$)/.test(location.pathname)) {
     const add = Array.from(document.querySelectorAll<HTMLButtonElement>('button[data-ui-id="page-actions-toolbar-addbutton"]')).find(node => !inModal(node));
@@ -34,13 +45,21 @@ export function goPpSetAdd(): PpCopyPageStep {
  * The New Attribute Set form: refuse when a set for the new code already exists or the base set is
  * not the confirmed one, then fill Name and Based On and press Magento's own Save.
  */
-export function fillPpSetForm(args: { setName: string; baseSetId: string; baseSetName: string; targetCode: string }): PpCopyPageStep {
+export async function fillPpSetForm(args: { setName: string; baseSetId: string; baseSetName: string; targetCode: string; readyWait: number }): Promise<PpCopyPageStep> {
   const named = (value: unknown): boolean => {
     for (const hit of String(value ?? '').matchAll(/(?<![a-z])PP\s*[-_#.]?\s*0*(\d+)/gi)) if (hit[1] === '429' || hit[1] === '601') return true;
     return false;
   };
   if (named(args.setName) || named('PP' + args.targetCode)) return { ok: false, reason: 'Refused: the new set names PP429 or PP601. Nothing was created.' };
   if (location.pathname.indexOf('/catalog/product_set/add/') === -1) return { ok: false, reason: 'The helper tab is not on the New Attribute Set form. Nothing was created.' };
+  // Magento's buttons call its global setLocation, defined only after the page's scripts ran
+  // (about 0.3 s after load, far later in a hidden tab, REA 2026-12-09). A click before that throws
+  // inside the page and does nothing, so wait for it first. MAIN world: the isolated world cannot see it.
+  const deadline = Date.now() + args.readyWait;
+  while (!(document.readyState === 'complete' && typeof (window as unknown as { setLocation?: unknown }).setLocation === 'function')) {
+    if (Date.now() > deadline) return { ok: false, reason: `The Magento page's scripts did not load within ${Math.round(args.readyWait / 1000)} seconds, so nothing was clicked. Nothing was created.` };
+    await new Promise(resolve => setTimeout(resolve, 100));
+  }
   const form = document.querySelector<HTMLFormElement>('form#set-prop-form');
   const name = form?.querySelector<HTMLInputElement>('input[name="attribute_set_name"]') ?? null;
   const base = form?.querySelector<HTMLSelectElement>('select[name="skeleton_set"]') ?? null;
@@ -64,6 +83,16 @@ export function fillPpSetForm(args: { setName: string; baseSetId: string; baseSe
   const button = Array.from(document.querySelectorAll<HTMLButtonElement>('[data-ui-id="page-actions-toolbar-save-button"]'))
     .find(node => !node.closest('.modal-popup, .modal-slide, .admin__modal'));
   if (!button || button.disabled) return { ok: false, reason: 'Magento Save was not found on the New Attribute Set form. Nothing was created.' };
+  // Save is wired by Magento's widgets (data-mage-init, removed once applied) or an onclick
+  // property; a press before that does nothing. shortcut: the live wiring was not captured, so a
+  // handler bound only by delegation would be refused here (safe, before any write).
+  const jq = (window as unknown as { jQuery?: { _data?: (node: Element, key: string) => Record<string, unknown> | undefined } }).jQuery;
+  const wired = (): boolean => !button.hasAttribute('data-mage-init') && !form!.hasAttribute('data-mage-init')
+    && (typeof button.onclick === 'function' || !!jq?._data?.(button, 'events')?.click);
+  while (!wired()) {
+    if (Date.now() > deadline) return { ok: false, reason: `Magento Save on the New Attribute Set form was not ready within ${Math.round(args.readyWait / 1000)} seconds, so it was not pressed. Nothing was created.` };
+    await new Promise(resolve => setTimeout(resolve, 100));
+  }
   button.click();
   return { ok: true, reason: '' };
 }

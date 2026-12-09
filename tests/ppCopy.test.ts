@@ -83,6 +83,7 @@ test('read back: pass and fail per field; leftovers say what exists', () => {
   assert.deepEqual(renamed.filter(check => !check.pass).map(check => check.field), ['Translations (kept from the source)']);
   assert.match(ppCopyLeftovers({ setId: '1110', recordId: '968' }, plan), /attribute set 1110 .* record 968 was created .* Nothing was undone/);
   assert.match(ppCopyLeftovers({}, plan), /Nothing was created/);
+  assert.match(ppCopyLeftovers({ setId: '1110' }, plan, { duplicate: true, copyId: '969' }), /a copy of PP661 may have been created as record 969/);
 });
 
 test('copy gate: off flag, confirm and plan are refused before any tab call', async t => {
@@ -121,8 +122,8 @@ function admin(t: { after: (fn: () => void) => void }, items: Array<Record<strin
       return [{ result: steps[name] ? steps[name]!({ args: details.args?.[0], go, items }) : { ok: true, reason: '' } }];
     } },
   };
-  ppCopyTiming.poll = 1; ppCopyTiming.wait = 300;
-  t.after(() => { globals.chrome = old; ppCopyTiming.poll = 150; ppCopyTiming.wait = 45_000; });
+  ppCopyTiming.poll = 1; ppCopyTiming.wait = 300; ppCopyTiming.click = 40;
+  t.after(() => { globals.chrome = old; ppCopyTiming.poll = 150; ppCopyTiming.wait = 45_000; ppCopyTiming.click = 8_000; });
   return { calls, helper, grid };
 }
 
@@ -164,7 +165,7 @@ test('copy run: set, Duplicate, relink and Save, then a passing read back', asyn
   const gridAt = `${ADMIN}/toogas_attributesetcustomoptions/attributesetcustomoptions/index/key/${FAKE_KEY}/`;
   const { calls, helper } = admin(t, items, {
     goSetAdd: ({ go }) => { go(`${ADMIN}/catalog/product_set/add/key/${FAKE_KEY}/`); return { ok: true, reason: 'add' }; },
-    fillSet: ({ go, args }) => { assert.deepEqual(args, { setName: 'AS>PP0945_Caneca nova', baseSetId: '658', baseSetName: 'AS>PP0661_Caneca', targetCode: '945' });
+    fillSet: ({ go, args }) => { assert.deepEqual({ ...args, readyWait: 0 }, { setName: 'AS>PP0945_Caneca nova', baseSetId: '658', baseSetName: 'AS>PP0661_Caneca', targetCode: '945', readyWait: 0 });
       go(`${ADMIN}/catalog/product_set/edit/id/1110/key/${FAKE_KEY}/`); return { ok: true, reason: '' }; },
     follow: ({ go, items: rows, args }) => {
       if (args.action === 'duplicate') { assert.equal(args.entityId, '661'); rows.push(listItem(968, 'AS>PP0661_Caneca', { attribute_set_id: ['658'], option_title: 'PP_Caneca - Copy', translations: LABELS })); go(gridAt); }
@@ -188,45 +189,102 @@ test('copy run: set, Duplicate, relink and Save, then a passing read back', asyn
   assert.equal(result.readBack?.every(check => check.pass), true);
   assert.ok(calls.includes('fillCopy@main') && calls.includes('save@main') && calls.includes('ready@main'));
   assert.equal(calls.filter(call => call === 'create').length, 1, 'one helper tab');
+  assert.equal(calls.filter(call => call === 'fillSet@main').length, 1, 'the set Save is pressed once');
   assert.equal(helper.closed, true);
 });
 
-test('page step: the set form refuses a taken code or a base set with another name', async t => {
+// A jsdom page with Magento's globals; `ready` says whether setLocation exists yet.
+async function magentoPage(url: string, html: string, ready: boolean) {
   // @ts-expect-error - untyped transitive dependency
   const { JSDOM } = await import('jsdom');
-  const form = (options: string) => new JSDOM(`<!doctype html><body><form id="set-prop-form"><input name="attribute_set_name"><select name="skeleton_set">${options}</select></form><button id="save">Old</button><button id="id_x9" data-ui-id="page-actions-toolbar-save-button">Save</button></body>`,
-    { url: `${ADMIN}/catalog/product_set/add/key/${FAKE_KEY}/` });
-  const run = (dom: any, args = { setName: 'AS>PP0945_Caneca nova', baseSetId: '658', baseSetName: 'AS>PP0661_Caneca', targetCode: '945' }) => {
-    const globals = globalThis as Record<string, unknown>;
-    const saved = ['document', 'location', 'Event'].map(key => [key, Object.getOwnPropertyDescriptor(globalThis, key)] as const);
-    for (const key of ['document', 'location', 'Event']) Object.defineProperty(globalThis, key, { configurable: true, value: key === 'document' ? dom.window.document : dom.window[key] });
-    try { return fillPpSetForm(args); } finally { for (const [key, d] of saved) { if (d) Object.defineProperty(globalThis, key, d); else delete globals[key]; } }
-  };
-  const ok = form('<option value="4" selected>Default</option><option value="658">AS&gt;PP0661_Caneca</option>');
+  const dom = new JSDOM(html, { url });
+  if (ready) dom.window.setLocation = () => {};
+  return dom;
+}
+async function inPage<T>(dom: any, step: () => Promise<T>): Promise<T> {
+  const globals = globalThis as Record<string, unknown>;
+  const keys = ['document', 'location', 'Event', 'window'];
+  const saved = keys.map(key => [key, Object.getOwnPropertyDescriptor(globalThis, key)] as const);
+  for (const key of keys) Object.defineProperty(globalThis, key, { configurable: true, value: key === 'document' ? dom.window.document : key === 'window' ? dom.window : dom.window[key] });
+  try { return await step(); } finally { for (const [key, d] of saved) { if (d) Object.defineProperty(globalThis, key, d); else delete globals[key]; } }
+}
+
+test('page step: the set form refuses a taken code or a base set with another name', async t => {
+  const html = (options: string) => `<!doctype html><body><form id="set-prop-form"><input name="attribute_set_name"><select name="skeleton_set">${options}</select></form><button id="save">Old</button><button id="id_x9" data-ui-id="page-actions-toolbar-save-button">Save</button></body>`;
+  const form = (options: string) => magentoPage(`${ADMIN}/catalog/product_set/add/key/${FAKE_KEY}/`, html(options), true);
+  const base = { setName: 'AS>PP0945_Caneca nova', baseSetId: '658', baseSetName: 'AS>PP0661_Caneca', targetCode: '945', readyWait: 500 };
+  const run = (dom: any, args = base) => inPage(dom, () => fillPpSetForm(args));
+  const ok = await form('<option value="4" selected>Default</option><option value="658">AS&gt;PP0661_Caneca</option>');
   let clicked = 0, wrong = 0;
   ok.window.document.getElementById('id_x9').addEventListener('click', () => clicked++);
+  ok.window.document.getElementById('id_x9').onclick = () => {};
   ok.window.document.getElementById('save').addEventListener('click', () => wrong++);
-  assert.deepEqual(run(ok), { ok: true, reason: '' }); assert.equal(clicked, 1); assert.equal(wrong, 0, 'selected by data-ui-id, never by id');
+  assert.deepEqual(await run(ok), { ok: true, reason: '' }); assert.equal(clicked, 1); assert.equal(wrong, 0, 'selected by data-ui-id, never by id');
   assert.equal(ok.window.document.querySelector('select').value, '658');
-  assert.match(run(form('<option value="658">AS&gt;PP0661_Caneca</option><option value="1200">AS&gt;PP0945_Old</option>')).reason, /already exists/);
-  assert.match(run(form('<option value="658">AS&gt;PP0661_Other</option>')).reason, /not named as confirmed/);
-  assert.match(run(form('<option value="658">AS&gt;PP0661_Caneca</option>'), { setName: 'AS>PP0429_X', baseSetId: '658', baseSetName: 'AS>PP0661_Caneca', targetCode: '429' }).reason, /Refused/);
-  t.after(() => { ok.window.close(); });
+  assert.match((await run(await form('<option value="658">AS&gt;PP0661_Caneca</option><option value="1200">AS&gt;PP0945_Old</option>'))).reason, /already exists/);
+  assert.match((await run(await form('<option value="658">AS&gt;PP0661_Other</option>'))).reason, /not named as confirmed/);
+  assert.match((await run(await form('<option value="658">AS&gt;PP0661_Caneca</option>'), { ...base, setName: 'AS>PP0429_X', targetCode: '429' })).reason, /Refused/);
+  const slow = await magentoPage(`${ADMIN}/catalog/product_set/add/key/${FAKE_KEY}/`, html('<option value="658">AS&gt;PP0661_Caneca</option>'), false);
+  let pressed = 0; slow.window.document.getElementById('id_x9').addEventListener('click', () => pressed++);
+  const never = await run(slow, { ...base, readyWait: 200 });
+  assert.equal(never.ok, false); assert.match(never.reason, /scripts did not load/); assert.equal(pressed, 0, 'Save is never pressed before the page is ready');
+  t.after(() => { ok.window.close(); slow.window.close(); });
 });
 
-test('page step: the Add Attribute Set button is clicked by its data-ui-id on the set grid', async () => {
-  // @ts-expect-error - untyped transitive dependency
-  const { JSDOM } = await import('jsdom');
-  const dom = new JSDOM('<!doctype html><body><button id="id_r4" data-ui-id="page-actions-toolbar-addbutton">Add Attribute Set</button></body>',
-    { url: `${ADMIN}/catalog/product_set/index/key/${FAKE_KEY}/` });
-  const globals = globalThis as Record<string, unknown>;
-  const saved = ['document', 'location'].map(key => [key, Object.getOwnPropertyDescriptor(globalThis, key)] as const);
-  Object.defineProperty(globalThis, 'document', { configurable: true, value: dom.window.document });
-  Object.defineProperty(globalThis, 'location', { configurable: true, value: dom.window.location });
-  let clicked = 0;
-  dom.window.document.querySelector('button').addEventListener('click', () => clicked++);
-  try { assert.deepEqual(goPpSetAdd(), { ok: true, reason: 'add' }); assert.equal(clicked, 1); }
-  finally { for (const [key, d] of saved) { if (d) Object.defineProperty(globalThis, key, d); else delete globals[key]; } dom.window.close(); }
+test('page step: the set Save waits for its handler; never wired means no press and "Nothing was created"', async () => {
+  const html = '<!doctype html><body><form id="set-prop-form"><input name="attribute_set_name"><select name="skeleton_set"><option value="658">AS&gt;PP0661_Caneca</option></select></form>'
+    + `<button id="s" data-ui-id="page-actions-toolbar-save-button" data-mage-init='{"button":{"event":"save","target":"#set-prop-form"}}'>Save</button></body>`;
+  const args = { setName: 'AS>PP0945_Caneca nova', baseSetId: '658', baseSetName: 'AS>PP0661_Caneca', targetCode: '945', readyWait: 200 };
+  const url = `${ADMIN}/catalog/product_set/add/key/${FAKE_KEY}/`;
+  const never = await magentoPage(url, html, true);
+  let pressed = 0; never.window.document.getElementById('s').addEventListener('click', () => pressed++);
+  const refused = await inPage(never, () => fillPpSetForm(args));
+  assert.equal(refused.ok, false); assert.match(refused.reason, /Save .* was not ready/); assert.match(refused.reason, /Nothing was created/);
+  assert.equal(pressed, 0);
+  const late = await magentoPage(url, html, true);
+  const button = late.window.document.getElementById('s');
+  const presses: boolean[] = [];
+  button.addEventListener('click', () => presses.push(!button.hasAttribute('data-mage-init')));
+  setTimeout(() => { button.removeAttribute('data-mage-init'); button.onclick = () => {}; }, 100);
+  assert.deepEqual(await inPage(late, () => fillPpSetForm({ ...args, readyWait: 3000 })), { ok: true, reason: '' });
+  assert.deepEqual(presses, [true], 'one press, after Magento wired the button');
+  never.window.close(); late.window.close();
+});
+
+test('page step: already on the New Attribute Set form, Add is neither pressed nor left', async () => {
+  const dom = await magentoPage(`${ADMIN}/catalog/product_set/add/key/${FAKE_KEY}/`,
+    '<!doctype html><body><nav data-ui-id="menu-magento-catalog-catalog-attributes-sets"><a href="/admin/catalog/product_set/index/">Sets</a></nav>' + addButton.slice(addButton.indexOf('<button')), false);
+  let pressed = 0;
+  dom.window.document.querySelector('button').addEventListener('click', () => pressed++);
+  try {
+    assert.deepEqual(await inPage(dom, () => goPpSetAdd({ readyWait: 100 })), { ok: true, reason: 'add' });
+    assert.equal(pressed, 0); assert.match(dom.window.location.pathname, /product_set\/add\//);
+  } finally { dom.window.close(); }
+});
+
+const SET_GRID = `${ADMIN}/catalog/product_set/index/key/${FAKE_KEY}/`;
+const addButton = '<!doctype html><body><button id="id_r4" data-ui-id="page-actions-toolbar-addbutton">Add Attribute Set</button></body>';
+
+test('page step: the Add button is pressed once the page scripts are ready, never before', async () => {
+  const dom = await magentoPage(SET_GRID, addButton, false);
+  const presses: string[] = [];
+  dom.window.document.querySelector('button').addEventListener('click', () => presses.push(typeof dom.window.setLocation));
+  setTimeout(() => { dom.window.setLocation = () => {}; }, 150);
+  try {
+    assert.deepEqual(await inPage(dom, () => goPpSetAdd({ readyWait: 3000 })), { ok: true, reason: 'add' });
+    assert.deepEqual(presses, ['function'], 'one press, after setLocation exists');
+  } finally { dom.window.close(); }
+});
+
+test('page step: scripts that never load give a clear refusal and no press', async () => {
+  const dom = await magentoPage(SET_GRID, addButton, false);
+  let pressed = 0;
+  dom.window.document.querySelector('button').addEventListener('click', () => pressed++);
+  try {
+    const result = await inPage(dom, () => goPpSetAdd({ readyWait: 200 }));
+    assert.equal(result.ok, false); assert.match(result.reason, /scripts did not load/); assert.match(result.reason, /Nothing was created/);
+    assert.equal(pressed, 0);
+  } finally { dom.window.close(); }
 });
 
 const toSetAdd = ({ go }: { go: (url: string) => void }) => { go(`${ADMIN}/catalog/product_set/add/key/${FAKE_KEY}/`); return { ok: true, reason: 'add' }; };
@@ -381,4 +439,142 @@ test('page step: the copy form stops before Save when it cannot be filled safely
     assert.deepEqual(fillPpCopyForm(args), { ok: true, reason: '', filled: ['attribute set', 'title'] });
     assert.deepEqual(sets.value(), ['1110']); assert.equal(title.value(), 'PP_Caneca nova');
   });
+});
+
+test('copy run: an Add press that does nothing is pressed again, up to 3 times, then stops clearly', async t => {
+  const items = [source(), listItem(42, 'AS>PP0042_Pen')];
+  let presses = 0;
+  const { calls } = admin(t, items, {
+    goSetAdd: ({ go, args }) => {
+      assert.equal(typeof args.readyWait, 'number');
+      return presses++ === 0 ? (go(SET_GRID), { ok: true, reason: 'menu' }) : { ok: true, reason: 'add' };
+    },
+  });
+  const result = await runPpCopy('a1', planFor(items), true);
+  assert.equal(result.status, 'failed');
+  assert.match(result.reason, /The Add Attribute Set button did nothing after 3 presses/); assert.match(result.reason, /Nothing was created in Magento/);
+  assert.equal(presses, 4, 'one menu hop, then 3 presses');
+  assert.equal(calls.filter(call => call === 'goSetAdd@main').length, 4, 'pressed in the page world');
+  assert.equal(calls.includes('fillSet@main'), false);
+});
+
+test('copy run: a second Add press that works goes on to the form', async t => {
+  const items = [source(), listItem(42, 'AS>PP0042_Pen')];
+  let presses = 0;
+  admin(t, items, {
+    goSetAdd: ({ go }) => {
+      presses++;
+      if (presses === 1) go(SET_GRID);
+      if (presses === 3) go(`${ADMIN}/catalog/product_set/add/key/${FAKE_KEY}/`);
+      return { ok: true, reason: '' };
+    },
+    fillSet: () => ({ ok: false, reason: 'Based On has no set 658. Nothing was created.' }),
+  });
+  const result = await runPpCopy('a2', planFor(items), true);
+  assert.equal(presses, 3); assert.match(result.reason, /Based On has no set 658/);
+});
+
+test('copy run: scripts that never load on the set grid stop with "Nothing was created"', async t => {
+  const items = [source(), listItem(42, 'AS>PP0042_Pen')];
+  admin(t, items, { goSetAdd: () => ({ ok: false, reason: "The Magento page's scripts did not load within 30 seconds, so nothing was clicked. Nothing was created." }) });
+  const result = await runPpCopy('a3', planFor(items), true);
+  assert.match(result.reason, /scripts did not load/); assert.match(result.reason, /Nothing was created in Magento/);
+});
+
+test('copy run: the helper tab opens in front and the dashboard comes back at the end', async t => {
+  const items = [source(), listItem(42, 'AS>PP0042_Pen')];
+  const globals = globalThis as Record<string, any>;
+  admin(t, items, { goSetAdd: () => ({ ok: false, reason: 'stop here. Nothing was created.' }) });
+  const created: unknown[] = [], focused: unknown[] = [];
+  const create = globals.chrome.tabs.create, update = globals.chrome.tabs.update;
+  globals.chrome.tabs.create = (props: unknown) => { created.push(props); return create(props); };
+  globals.chrome.tabs.update = async (id: number, props: unknown) => { focused.push([id, props]); await update(id, props); return { id, windowId: 5 }; };
+  globals.chrome.windows = { update: async (id: number, props: unknown) => { focused.push(['window', id, props]); return {}; } };
+  await runPpCopy('a4', planFor(items), true, 7);
+  assert.equal((created[0] as { active: boolean }).active, true);
+  assert.deepEqual(focused.slice(-2), [[7, { active: true }], ['window', 5, { focused: true }]]);
+});
+
+test('copy run: a late Add navigation that lands on the form goes on with one set Save', async t => {
+  const items = [source(), listItem(42, 'AS>PP0042_Pen')];
+  const form = `${ADMIN}/catalog/product_set/add/key/${FAKE_KEY}/`;
+  let presses = 0, late = false;
+  const { calls } = admin(t, items, {
+    goSetAdd: ({ go }) => {
+      presses++;
+      if (presses === 1) { go(SET_GRID); return { ok: true, reason: 'menu' }; }
+      if (presses === 2) { late = true; return { ok: true, reason: 'add' }; } // the page moves only later
+      if (late) go(form); // press 1's navigation lands just before this injection; the real step then returns ok untouched
+      return { ok: true, reason: 'add' };
+    },
+    fillSet: () => ({ ok: false, reason: 'Based On has no set 658. Nothing was created.' }),
+  });
+  const result = await runPpCopy('a5', planFor(items), true);
+  assert.equal(presses, 3); assert.match(result.reason, /Based On has no set 658/);
+  assert.equal(calls.filter(call => call === 'fillSet@main').length, 1);
+});
+
+test('router: COPY_PP takes the dashboard tab from the sender, never from the message', async () => {
+  const { handleUiMessage } = await import('../src/entrypoints/background/routers/ui');
+  const refused: any = await new Promise(resolve => handleUiMessage({ type: 'COPY_PP', requestId: 'x', plan: planFor(), confirm: true },
+    { senderUrl: `${ADMIN}/catalog/product_set/index/`, senderFrameId: 0, senderTabId: 4, sendResponse: resolve } as any));
+  assert.equal(refused.status, 'refused');
+  const source = (await import('node:fs')).readFileSync('src/entrypoints/background/routers/ui.ts', 'utf8'); // bundled tests run from the repo root
+  assert.match(source, /copyPp\(requestId, message\.plan, message\.confirm, ctx\.senderTabId\)/);
+});
+
+// Duplicate redirects to the copy's edit page (live r3 run); `landOn` is the id in that address.
+function duplicateSteps(plan: PpCopyPlan, landOn: number | 'grid') {
+  const gridAt = `${ADMIN}/toogas_attributesetcustomoptions/attributesetcustomoptions/index/key/${FAKE_KEY}/`;
+  const editAt = (id: number | string) => `${ADMIN}/toogas_attributesetcustomoptions/attributesetcustomoptions/edit/attributesetcustomoptions_id/${id}/key/${FAKE_KEY}/`;
+  return {
+    goSetAdd: ({ go }: any) => { go(`${ADMIN}/catalog/product_set/add/key/${FAKE_KEY}/`); return { ok: true, reason: 'add' }; },
+    fillSet: ({ go }: any) => { go(`${ADMIN}/catalog/product_set/edit/id/1110/key/${FAKE_KEY}/`); return { ok: true, reason: '' }; },
+    follow: ({ go, items: rows, args }: any) => {
+      if (args.action === 'duplicate') {
+        rows.push(listItem(968, 'AS>PP0661_Caneca', { attribute_set_id: ['658'], option_title: 'PP_Caneca - Copy', translations: LABELS }));
+        go(landOn === 'grid' ? gridAt : editAt(landOn));
+      } else { assert.equal(args.entityId, '968'); go(editAt(968)); }
+      return { ok: true, reason: '' };
+    },
+    outcome: () => ({ success: ['You saved the attribute set custom option 968'], errors: [] }),
+    ready: () => ({ stage: 'ready', identity: 'matching' }),
+    fillCopy: () => ({ ok: true, reason: '', filled: [] }),
+    save: ({ go, items: rows }: any) => {
+      const index = rows.findIndex((row: Record<string, unknown>) => row.attributesetcustomoptions_id === '968');
+      rows[index] = { ...rows[index], attribute_set_name: plan.setName, attribute_set_id: ['1110'], option_title: plan.optionTitle };
+      go(gridAt); return { clicked: true, label: 'Save', reason: '' };
+    },
+  };
+}
+
+test('copy run: Duplicate landing on the copy\'s edit page with the matching id goes on to Save', async t => {
+  const items = [source(), listItem(42, 'AS>PP0042_Pen')];
+  const plan = planFor(items);
+  const { calls } = admin(t, items, duplicateSteps(plan, 968));
+  const result = await runPpCopy('d1', plan, true);
+  assert.equal(result.status, 'done', result.reason);
+  assert.deepEqual(result.created, { setId: '1110', recordId: '968' });
+  assert.equal(calls.filter(call => call === 'save@main').length, 1);
+});
+
+test('copy run: Duplicate landing on another record\'s edit page stops and names that copy', async t => {
+  const items = [source(), listItem(42, 'AS>PP0042_Pen')];
+  const plan = planFor(items);
+  const { calls } = admin(t, items, duplicateSteps(plan, 970));
+  const result = await runPpCopy('d2', plan, true);
+  assert.equal(result.status, 'failed');
+  assert.match(result.reason, /step "duplicate": Magento opened record 970 after Duplicate, but the list shows 968 as new/);
+  assert.match(result.reason, /a copy of PP661 may have been created as record 970/);
+  assert.deepEqual(result.created, { setId: '1110' });
+  assert.equal(calls.includes('fillCopy@main') || calls.includes('save@main'), false);
+});
+
+test('copy run: Duplicate that returns to the grid still works', async t => {
+  const items = [source(), listItem(42, 'AS>PP0042_Pen')];
+  const plan = planFor(items);
+  admin(t, items, duplicateSteps(plan, 'grid'));
+  const result = await runPpCopy('d3', plan, true);
+  assert.equal(result.status, 'done', result.reason);
+  assert.deepEqual(result.created, { setId: '1110', recordId: '968' });
 });

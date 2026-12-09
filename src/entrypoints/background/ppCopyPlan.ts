@@ -116,12 +116,12 @@ export function ppCopyReadBack(after: readonly PpListRecord[], plan: PpCopyPlan,
 
 /** What a stopped copy leaves behind, in plain words, so the user can finish or remove it by hand. */
 export function ppCopyLeftovers(created: CopyPpResponse['created'], plan: PpCopyPlan,
-  tried: { set?: boolean; duplicate?: boolean } = {}): string {
+  tried: { set?: boolean; duplicate?: boolean; copyId?: string } = {}): string {
   const parts: string[] = [];
   if (created.setId) parts.push(`attribute set ${created.setId} (${plan.setName}) was created`);
   // A pressed Save or a followed Duplicate may have written even when its answer was lost.
   else if (tried.set) parts.push(`a new attribute set (${plan.setName}) may have been created: look for it in Stores > Attribute Set`);
   if (created.recordId) parts.push(`record ${created.recordId} was created and may still be linked to the source set ${plan.baseSetId}, so the source's products can show its options twice until you relink or remove it`);
-  else if (tried.duplicate) parts.push(`a copy of PP${plan.sourceCode} may have been created: check the Options Grid for a record titled "${plan.sourceTitle} - Copy", still linked to the source set ${plan.baseSetId}`);
+  else if (tried.duplicate) parts.push(`a copy of PP${plan.sourceCode} may have been created${tried.copyId ? ` as record ${tried.copyId}` : ''}: check the Options Grid for a record titled "${plan.sourceTitle} - Copy", still linked to the source set ${plan.baseSetId}`);
   return parts.length ? ` In Magento: ${parts.join('; ')}. Nothing was undone.` : ' Nothing was created in Magento.';
 }

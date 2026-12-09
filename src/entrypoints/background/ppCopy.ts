@@ -13,10 +13,13 @@ import { pressPpSave, readPpSaveOutcome, type PpSaveOutcome, type PpSavePress } 
 import { readPpReadiness } from '../../page/features/pp-scan/readiness';
 
 const GRID_ROUTE = /\/toogas_attributesetcustomoptions\/attributesetcustomoptions\/index(?:\/|$)/;
+// Duplicate answers with a redirect to the copy's own edit page (live r3 run, 2026-12-09).
+const COPY_EDIT = /\/toogas_attributesetcustomoptions\/attributesetcustomoptions\/edit\/attributesetcustomoptions_id\/(\d{1,16})(?:\/|$)/;
 const SIGN_IN_ROUTE = /\/(?:auth\/login|admin\/index\/index)(?:\/|$)/i;
 const INJECT_WAIT = 60_000;
 /** Poll gap and page wait while a helper navigation finishes; tests shorten them. */
-export const ppCopyTiming = { poll: 150, wait: 45_000 };
+export const ppCopyTiming = { poll: 150, wait: 45_000, ready: 30_000, click: 8_000 };
+const SET_ROUTE = /\/catalog\/product_set\/(?:index\/|add\/|key\/|$)/, SET_ADD = /\/catalog\/product_set\/add\//;
 let running = false;
 
 class CopyStop extends Error {}
@@ -34,13 +37,13 @@ function isPlan(value: unknown): value is PpCopyPlan {
 }
 
 /** The background entry: the flag, the confirm gate and one copy at a time, before any tab call. */
-export async function copyPp(requestId: string, plan: unknown, confirm: unknown): Promise<CopyPpResponse> {
+export async function copyPp(requestId: string, plan: unknown, confirm: unknown, owner?: number): Promise<CopyPpResponse> {
   if (!PP_COPY_ENABLED) return { source: 'magento-pp-copy', requestId, status: 'off', reason: PP_COPY_OFF_REASON, steps: [], created: {} };
-  return runPpCopy(requestId, plan, confirm);
+  return runPpCopy(requestId, plan, confirm, owner);
 }
 
 /** The copy itself. Exported for tests, which cannot turn the flag on. */
-export async function runPpCopy(requestId: string, plan: unknown, confirm: unknown): Promise<CopyPpResponse> {
+export async function runPpCopy(requestId: string, plan: unknown, confirm: unknown, owner?: number): Promise<CopyPpResponse> {
   const steps: PpCopyStep[] = (['check', 'set', 'duplicate', 'save', 'read-back'] as const).map(step => ({ step, state: 'not-run', detail: '' }));
   const created: CopyPpResponse['created'] = {};
   const out = (status: CopyPpResponse['status'], reason: string, extra: Partial<CopyPpResponse> = {}): CopyPpResponse =>
@@ -56,7 +59,7 @@ export async function runPpCopy(requestId: string, plan: unknown, confirm: unkno
   let current: PpCopyStep['step'] = 'check';
   let helper: number | undefined;
   // Set before each write step runs, so a lost answer is never reported as "nothing created".
-  const tried = { set: false, duplicate: false };
+  const tried: { set: boolean; duplicate: boolean; copyId?: string } = { set: false, duplicate: false };
   try {
     // Pre-checks on a fresh list read, against the plan the user confirmed.
     const fresh = await readPpList(false);
@@ -77,7 +80,9 @@ export async function runPpCopy(requestId: string, plan: unknown, confirm: unkno
     const gridUrl = grids[0]!.url!, origin = new URL(gridUrl).origin;
     mark('check', 'done', `PP${plan.sourceCode} is record ${plan.sourceRecordId} on set ${plan.baseSetId}; PP${plan.targetCode} is free.`);
 
-    const tab = await timed(chrome.tabs.create({ url: gridUrl, active: false }));
+    // In front, so Chrome does not throttle the page's scripts as it does in hidden tabs (23 s late
+    // live). Only this new tab is shown; the dashboard is brought back at the end.
+    const tab = await timed(chrome.tabs.create({ url: gridUrl, active: true }));
     if (typeof tab.id !== 'number') throw new CopyStop('No helper tab could be opened.');
     helper = tab.id;
     const helperId = helper;
@@ -87,13 +92,17 @@ export async function runPpCopy(requestId: string, plan: unknown, confirm: unkno
       return injection?.result as Awaited<R>;
     };
     /** Wait for the helper's next page: a navigation seen (loading or a new address), then complete, on our origin. */
-    const settle = async (from: string | null, route: RegExp): Promise<string> => {
-      const deadline = Date.now() + ppCopyTiming.wait;
+    // `start` bounds the wait for a navigation to begin; once one is seen, the full page wait applies.
+    // With `quiet`, a page that never moved gives '' instead of an error.
+    const settle = async (from: string | null, route: RegExp, start = ppCopyTiming.wait, quiet = false): Promise<string> => {
+      let deadline = Date.now() + start;
       let moved = from === null;
       while (Date.now() < deadline) {
         const now = await timed(chrome.tabs.get(helperId));
         const url = now.url ?? '';
-        if (now.status !== 'complete' || now.pendingUrl || (from !== null && url !== from)) moved = true;
+        if (!moved && (now.status !== 'complete' || now.pendingUrl || (from !== null && url !== from))) {
+          moved = true; deadline = Math.max(deadline, Date.now() + ppCopyTiming.wait);
+        }
         if (moved && now.status === 'complete' && !now.pendingUrl && url) {
           const parsed = new URL(url);
           if (parsed.origin !== origin) throw new CopyStop('The helper tab left the Magento admin.');
@@ -103,6 +112,7 @@ export async function runPpCopy(requestId: string, plan: unknown, confirm: unkno
         }
         await pause(ppCopyTiming.poll);
       }
+      if (quiet && !moved) return '';
       throw new CopyStop('A Magento page did not finish loading in time.');
     };
     const readList = async (): Promise<PpListResponse> => {
@@ -118,14 +128,18 @@ export async function runPpCopy(requestId: string, plan: unknown, confirm: unkno
 
     // Step 1: the attribute set, through the menu and the native Add form.
     current = 'set';
-    for (let hop = 0; hop < 3 && !/\/catalog\/product_set\/add\//.test(at); hop++) {
-      const moved = await run(goPpSetAdd, []);
-      page(moved, 'The Attribute Set page could not be opened.');
-      at = await settle(at, /\/catalog\/product_set\/(?:index\/|add\/|key\/|$)/);
+    if (!SET_ROUTE.test(new URL(at).pathname)) {
+      page(await run(goPpSetAdd, [{ readyWait: ppCopyTiming.ready }], true), 'The Attribute Set page could not be opened.');
+      at = await settle(at, SET_ROUTE);
     }
-    if (!/\/catalog\/product_set\/add\//.test(at)) throw new CopyStop('The New Attribute Set form did not open.');
+    // The Add button only opens the empty form, so pressing it again is safe; Save is never repeated.
+    for (let clicks = 0; !SET_ADD.test(new URL(at).pathname); clicks++) {
+      if (clicks === 3) throw new CopyStop('The Add Attribute Set button did nothing after 3 presses.');
+      page(await run(goPpSetAdd, [{ readyWait: ppCopyTiming.ready }], true), 'The Add Attribute Set button could not be pressed.');
+      at = await settle(at, SET_ROUTE, ppCopyTiming.click, true) || at;
+    }
     tried.set = true;
-    const filledSet = await run(fillPpSetForm, [{ setName: plan.setName, baseSetId: plan.baseSetId, baseSetName: plan.sourceLabel, targetCode: plan.targetCode }]);
+    const filledSet = await run(fillPpSetForm, [{ setName: plan.setName, baseSetId: plan.baseSetId, baseSetName: plan.sourceLabel, targetCode: plan.targetCode, readyWait: ppCopyTiming.ready }], true);
     if (filledSet?.ok === false) tried.set = false; // refused in the form: Save was not pressed
     page(filledSet, 'The New Attribute Set form could not be filled.');
     at = await settle(at, /\/catalog\/product_set\/(?:edit|add)\//);
@@ -146,12 +160,17 @@ export async function runPpCopy(requestId: string, plan: unknown, confirm: unkno
     const followed = await run(followPpListAction, [{ action: 'duplicate' as const, entityId: plan.sourceRecordId, label: plan.sourceLabel, pageSize: PP_LIST_PAGE_SIZE, maxPages: PP_LIST_MAX_PAGES }]);
     if (followed?.ok === false) tried.duplicate = false; // refused in the page: the link was not followed
     page(followed, 'The Duplicate link could not be followed.');
-    at = await settle(at, GRID_ROUTE);
+    at = await settle(at, new RegExp(`${GRID_ROUTE.source}|${COPY_EDIT.source}`));
+    const landed = COPY_EDIT.exec(new URL(at).pathname)?.[1];
+    if (landed) tried.copyId = landed;
     const said = await run(readPpSaveOutcome, []) as PpSaveOutcome | undefined;
     if (said?.errors?.length) throw new CopyStop(`Magento reported: ${said.errors[0]}`);
+    // The list is read only on the grid, so leave the copy's edit page (nothing is pressed there).
+    if (landed) { await timed(chrome.tabs.update(helperId, { url: gridUrl })); at = await settle(at, GRID_ROUTE); }
     const after = await readList();
     const added = ppCopyNewRecord(before, after.records!, plan, ppCopyMessageId(said?.success ?? []));
     if (!added.record) throw new CopyStop(added.reason);
+    if (landed && added.record.entityId !== landed) throw new CopyStop(`Magento opened record ${landed} after Duplicate, but the list shows ${added.record.entityId} as new. Not guessed.`);
     const recordId = added.record.entityId;
     created.recordId = recordId;
     mark('duplicate', 'done', `${added.reason} It is linked to the source set until the next step.`);
@@ -194,5 +213,8 @@ export async function runPpCopy(requestId: string, plan: unknown, confirm: unkno
   } finally {
     running = false;
     if (helper !== undefined) { try { await chrome.tabs.remove(helper); } catch { /* the user may have closed it */ } }
+    if (typeof owner === 'number' && owner >= 0) {
+      try { const back = await chrome.tabs.update(owner, { active: true }); if (back?.windowId !== undefined) await chrome.windows.update(back.windowId, { focused: true }); } catch { /* the dashboard may be closed */ }
+    }
   }
 }
