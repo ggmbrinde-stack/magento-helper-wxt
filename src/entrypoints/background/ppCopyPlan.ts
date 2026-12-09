@@ -1,7 +1,7 @@
 // Copy PP to a new code: the pure decisions (plan, new record by id diff, read back), shared by the
 // dashboard summary screen and the background handler, which re-plans from a fresh list read.
 // No chrome calls and no page functions here, so the dashboard bundle stays small.
-import type { CopyPpResponse, PpCopyCheck, PpCopyPlan, PpDraftValue, PpListRecord, PpListResponse } from '../../core/messages';
+import type { CopyPpBatchResponse, CopyPpResponse, PpCopyCheck, PpCopyPlan, PpDraftValue, PpListRecord, PpListResponse } from '../../core/messages';
 import { ppBusinessCode, protectedPpCodeIn, PROTECTED_PP_CODE_LIST } from '../../page/features/pp-scan/protected';
 import { ppListMatch, ppListProtected } from './ppList';
 
@@ -61,6 +61,41 @@ export function ppCopyPlan(list: PpListResponse | null, sourceCode: unknown, tar
     sourceTitle: text(record.fields.option_title), baseSetId: ppCopySetIds(record.fields.attribute_set_id)[0]!,
     setName: ppCopySetName(target, title), optionTitle: `PP_${title}`, title,
   } };
+}
+
+/** The most rows one batch copies; the panel and the background both refuse more. */
+export const PP_COPY_BATCH_CAP = 10;
+export const ppCopyBatchCapReason = (rows: number): string => `${rows} rows are in the batch. A batch copies at most ${PP_COPY_BATCH_CAP}. Nothing was started.`;
+
+/**
+ * A batch, checked as a whole before anything runs: every row passes the single copy's checks, no new
+ * code is used twice, and no new code is another row's source. Any problem in any row blocks all rows.
+ */
+export function ppCopyBatchPlan(list: PpListResponse | null,
+  rows: ReadonlyArray<{ sourceCode: unknown; targetCode: unknown; title: unknown }>): { plans?: PpCopyPlan[]; problems: string[][] } {
+  const checked = rows.map(row => ppCopyPlan(list, row.sourceCode, row.targetCode, row.title));
+  const sources = rows.map(row => ppBusinessCode(row.sourceCode)), targets = rows.map(row => ppBusinessCode(row.targetCode));
+  checked.forEach((result, i) => {
+    const from = sources[i], target = targets[i];
+    if (from && sources.some((code, j) => j !== i && code === from)) result.problems.push(`PP${from} is the source of more than one row.`);
+    if (!target) return;
+    if (targets.some((code, j) => j !== i && code === target)) result.problems.push(`PP${target} is the new code of more than one row.`);
+    if (sources.some((code, j) => j !== i && code === target)) result.problems.push(`PP${target} is the source of another row.`);
+  });
+  const problems = checked.map(result => result.problems);
+  if (!rows.length || problems.some(list => list.length)) return { problems };
+  return { problems, plans: checked.map(result => result.plan!) };
+}
+
+/**
+ * The dashboard lost the batch (the extension restarted): the row that was copying may have written
+ * part of its copy, so it becomes unknown with what to look for; nothing else changes and nothing retries.
+ */
+export function ppCopyBatchLost(batch: CopyPpBatchResponse): CopyPpBatchResponse {
+  const rows = batch.rows.map(row => row.state !== 'running' ? row : { ...row, state: 'unknown' as const,
+    detail: `Unknown: the batch status was lost while this row was copying. Check the Options Grid for a copy of PP${row.sourceCode} and Stores > Attribute Set for a set named AS>PP${row.targetCode.padStart(4, '0')}_...` });
+  return { ...batch, status: 'failed', rows,
+    reason: 'The batch status was lost (the extension may have restarted). The rows not started were not copied. Check Magento before retrying.' };
 }
 
 /** Two plans are the same copy when every field the user confirmed is equal. */

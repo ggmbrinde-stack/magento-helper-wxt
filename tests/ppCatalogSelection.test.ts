@@ -103,6 +103,7 @@ function fixture(connectionResult?: any, mode: 'form' | 'list' = 'form') {
   globals.chrome = { runtime: { sendMessage: (message: any) => {
     messages.push(message);
     if (message.type === 'GET_PP_FRESH_FORM_STATE') return Promise.resolve({ status: 'idle' });
+    if (message.type === 'READ_PP_COPY_BATCH') return Promise.resolve({ source: 'magento-pp-copy-batch', requestId: '', status: 'none', reason: '', rows: [] });
     if (message.type === 'CHECK_PP_CONNECTION' && connectionResult !== 'pending') return Promise.resolve(connectionResult ?? { status: 'ready', reason: 'Connection ready', tabs: [{ tabId: 88, selectionToken: 'a'.repeat(64), host: 'bestofgifts.pt', kind: message.referenceSource === 'options-grid' ? 'options-grid' : 'edit', loading: false }] });
     return new Promise((resolve, reject) => pending.push({ message, resolve, reject }));
   } } };

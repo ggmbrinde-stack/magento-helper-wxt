@@ -416,3 +416,33 @@ export interface CopyPpResponse {
   created: { setId?: string; recordId?: string };
   readBack?: PpCopyCheck[];
 }
+/**
+ * Copy the ticked PPs, one single copy after another, after one confirmation of the whole list. The
+ * background answers once the pre-check passed or failed; the dashboard then reads the progress.
+ */
+export interface CopyPpBatchRequest {
+  type: 'COPY_PP_BATCH';
+  requestId: string;
+  plans: PpCopyPlan[];
+  confirm: boolean;
+}
+/** The current or last batch copy, for the progress and the end result. */
+export interface ReadPpCopyBatchRequest { type: 'READ_PP_COPY_BATCH' }
+export interface PpCopyBatchRow {
+  sourceCode: string;
+  targetCode: string;
+  /** 'unknown': the dashboard lost the batch (extension restart) while this row was copying. */
+  state: 'not-started' | 'running' | 'done' | 'failed' | 'unknown';
+  /** The single copy's own answer: done, or where it stopped and what may exist in Magento. */
+  detail: string;
+  created: { setId?: string; recordId?: string };
+  /** Pre-check problems; any problem in any row means nothing starts. */
+  problems?: string[];
+}
+export interface CopyPpBatchResponse {
+  source: 'magento-pp-copy-batch';
+  requestId: string;
+  status: 'off' | 'none' | 'refused' | 'running' | 'failed' | 'done';
+  reason: string;
+  rows: PpCopyBatchRow[];
+}

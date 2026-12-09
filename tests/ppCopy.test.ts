@@ -5,8 +5,10 @@ import assert from 'node:assert/strict';
 import type { PpCopyPlan, PpListResponse } from '../src/core/messages';
 import type { PpListPage } from '../src/entrypoints/background/ppList';
 import { readPpListInPage } from '../src/entrypoints/background/ppList';
-import { ppCopyLeftovers, ppCopyMessageId, ppCopyNewRecord, ppCopyPlan, ppCopyPrefill, ppCopyReadBack, ppCopySamePlan, ppCopySetIds } from '../src/entrypoints/background/ppCopyPlan';
-import { copyPp, runPpCopy, ppCopyTiming } from '../src/entrypoints/background/ppCopy';
+import { PP_COPY_BATCH_CAP, ppCopyBatchLost, ppCopyBatchPlan, ppCopyLeftovers, ppCopyMessageId, ppCopyNewRecord, ppCopyPlan, ppCopyPrefill, ppCopyReadBack, ppCopySamePlan, ppCopySetIds } from '../src/entrypoints/background/ppCopyPlan';
+import { copyPp, copyPpBatch, runPpCopy, ppCopyBatchSettled, ppCopyBatchStatus, ppCopyTiming, startPpCopyBatch } from '../src/entrypoints/background/ppCopy';
+import { PpCopyBatch, ppCopyBatchTiming } from '../src/dashboard/sections/ui/PpCopyBatch';
+import { h, render } from 'preact';
 import { fillPpCopyForm, fillPpSetForm, followPpListAction, goPpSetAdd } from '../src/page/features/pp-scan/copy';
 import { pressPpSave, readPpSaveOutcome } from '../src/page/features/pp-scan/save';
 import { readPpReadiness } from '../src/page/features/pp-scan/readiness';
@@ -577,4 +579,386 @@ test('copy run: Duplicate that returns to the grid still works', async t => {
   const result = await runPpCopy('d3', plan, true);
   assert.equal(result.status, 'done', result.reason);
   assert.deepEqual(result.created, { setId: '1110', recordId: '968' });
+});
+
+// Batch copy: the whole list is pre-checked, confirmed once, then the unchanged single copy runs per row.
+const pen = (id: number, code: string) => listItem(id, `AS>PP${code.padStart(4, '0')}_Pen ${code}`, { attribute_set_id: [String(id + 1000)], option_title: `PP_Pen ${code}` });
+const batchItems = () => [source(), pen(70, '70'), pen(80, '80')];
+const rowsOf = (...pairs: Array<[string, string]>) => pairs.map(([sourceCode, targetCode]) => ({ sourceCode, targetCode, title: `T ${targetCode}` }));
+const batchPlans = (...pairs: Array<[string, string]>) => ppCopyBatchPlan(listOf(batchItems()), rowsOf(...pairs)).plans!;
+
+test('batch pre-check: every row passes, or nothing starts and the bad rows say why', () => {
+  const ok = ppCopyBatchPlan(listOf(batchItems()), rowsOf(['661', '945'], ['70', '946'], ['80', '947']));
+  assert.deepEqual(ok.problems, [[], [], []]);
+  assert.deepEqual(ok.plans!.map(plan => `${plan.sourceCode}>${plan.targetCode}`), ['661>945', '70>946', '80>947']);
+  const bad = (items: unknown[], ...pairs: Array<[string, string]>) => {
+    const result = ppCopyBatchPlan(listOf(items), rowsOf(...pairs));
+    assert.equal(result.plans, undefined); return result.problems;
+  };
+  const twice = bad(batchItems(), ['661', '945'], ['70', '945'], ['80', '947']);
+  assert.match(twice[0]!.join(' '), /PP945 is the new code of more than one row/); assert.match(twice[1]!.join(' '), /more than one row/); assert.deepEqual(twice[2], []);
+  const chained = bad(batchItems(), ['661', '70'], ['70', '946']);
+  assert.match(chained[0]!.join(' '), /PP70 is the source of another row/);
+  const guarded = bad(batchItems(), ['661', '945'], ['429', '946'], ['80', '601']);
+  assert.deepEqual(guarded[0], []); assert.match(guarded[1]!.join(' '), /PP429 is protected/); assert.match(guarded[2]!.join(' '), /PP601 is protected/);
+  const taken = bad([...batchItems(), listItem(950, 'AS>PP0950_X')], ['661', '945'], ['70', '950']);
+  assert.match(taken[1]!.join(' '), /PP950 already has a Magento record/);
+  assert.deepEqual(ppCopyBatchPlan(listOf(batchItems()), []), { problems: [] });
+});
+
+// Only the list read: one Options Grid tab that answers with `items`.
+function listTab(t: { after: (fn: () => void) => void }, items: unknown[]) {
+  const globals = globalThis as Record<string, unknown>, old = globals.chrome;
+  const grid = `${ADMIN}/toogas_attributesetcustomoptions/attributesetcustomoptions/index/key/${FAKE_KEY}/`;
+  globals.chrome = { tabs: { query: async () => [{ id: 3, url: grid, status: 'complete' }] },
+    scripting: { executeScript: async () => [{ result: listRead([okPage(items)]) }] } };
+  t.after(() => { globals.chrome = old; });
+}
+type Stub = { log: string[]; copy: typeof runPpCopy; release: (i: number) => void };
+// A stand-in for the single copy that logs start and end, and waits for `release` when asked.
+function stubCopy(fail: Record<number, string> = {}, hold: number[] = []): Stub {
+  const log: string[] = [], gates = new Map<number, () => void>();
+  let n = 0;
+  const copy = (async (id: string, plan: PpCopyPlan) => {
+    const i = ++n; log.push(`start ${plan.sourceCode}>${plan.targetCode}`);
+    if (hold.includes(i)) await new Promise<void>(resolve => gates.set(i, resolve));
+    await Promise.resolve(); log.push(`end ${plan.sourceCode}>${plan.targetCode}`);
+    return fail[i]
+      ? { source: 'magento-pp-copy', requestId: id, status: 'failed', reason: fail[i]!, steps: [], created: { setId: '1110' } }
+      : { source: 'magento-pp-copy', requestId: id, status: 'done', reason: 'ok', steps: [], created: { setId: String(2000 + i), recordId: String(3000 + i) } };
+  }) as typeof runPpCopy;
+  return { log, copy, release: i => gates.get(i)?.() };
+}
+
+test('batch gate: off flag, confirmation and an incomplete list are refused before any tab call', async t => {
+  const globals = globalThis as Record<string, unknown>, old = globals.chrome;
+  let touched = 0;
+  globals.chrome = new Proxy({}, { get: () => { touched++; return undefined; } });
+  t.after(() => { globals.chrome = old; });
+  const plans = batchPlans(['661', '945']);
+  assert.equal((await copyPpBatch('b0', plans, true)).status, 'off');
+  const stub = stubCopy();
+  assert.match((await startPpCopyBatch('b1', plans, false, undefined, stub.copy)).reason, /confirmation of the whole list/);
+  assert.equal((await startPpCopyBatch('b2', [], true, undefined, stub.copy)).status, 'refused');
+  assert.equal((await startPpCopyBatch('b3', [{ ...plans[0]!, title: 7 }], true, undefined, stub.copy)).status, 'refused');
+  assert.equal((await startPpCopyBatch('b4', plans[0], true, undefined, stub.copy)).status, 'refused');
+  assert.equal(touched, 0); assert.deepEqual(stub.log, []);
+});
+
+test('batch run: a row that fails the fresh pre-check means no copy starts', async t => {
+  const plans = batchPlans(['661', '945'], ['70', '946']);
+  listTab(t, [...batchItems(), listItem(946, 'AS>PP0946_Taken')]);
+  const stub = stubCopy();
+  const answer = await startPpCopyBatch('b5', plans, true, undefined, stub.copy);
+  await ppCopyBatchSettled();
+  assert.equal(answer.status, 'refused'); assert.match(answer.reason, /no copy started/);
+  assert.equal(answer.rows[0]!.problems, undefined); assert.match(answer.rows[1]!.problems!.join(' '), /PP946 already has a Magento record/);
+  assert.deepEqual(answer.rows.map(row => row.state), ['not-started', 'not-started']);
+  assert.deepEqual(stub.log, []);
+});
+
+test('batch run: strictly one after another, in the confirmed order', async t => {
+  const plans = batchPlans(['661', '945'], ['70', '946'], ['80', '947']);
+  listTab(t, batchItems());
+  const stub = stubCopy();
+  const answer = await startPpCopyBatch('b6', plans, true, 7, stub.copy);
+  assert.equal(answer.status, 'running'); assert.match(answer.reason, /Copying 1 of 3/);
+  await ppCopyBatchSettled();
+  assert.deepEqual(stub.log, ['start 661>945', 'end 661>945', 'start 70>946', 'end 70>946', 'start 80>947', 'end 80>947']);
+  const status = ppCopyBatchStatus();
+  assert.equal(status.status, 'done'); assert.equal(status.requestId, 'b6'); assert.match(status.reason, /All 3 copies are done/);
+  assert.deepEqual(status.rows.map(row => [row.state, row.created.recordId, row.created.setId]), [['done', '3001', '2001'], ['done', '3002', '2002'], ['done', '3003', '2003']]);
+});
+
+test('batch run: the first failure stops the batch; later rows are not started and nothing is undone', async t => {
+  const plans = batchPlans(['661', '945'], ['70', '946'], ['80', '947']);
+  listTab(t, batchItems());
+  const why = 'Stopped at step "duplicate": No new record appeared. In Magento: attribute set 1110 (AS>PP0946_T 946) was created; a copy of PP70 may have been created as record 970: check the Options Grid. Nothing was undone.';
+  const stub = stubCopy({ 2: why });
+  await startPpCopyBatch('b7', plans, true, undefined, stub.copy);
+  await ppCopyBatchSettled();
+  assert.deepEqual(stub.log, ['start 661>945', 'end 661>945', 'start 70>946', 'end 70>946']);
+  const status = ppCopyBatchStatus();
+  assert.equal(status.status, 'failed'); assert.match(status.reason, /Stopped at row 2 of 3 \(PP70 to PP946\)\. 1 row\(s\) after it were not started\. Nothing was undone\./);
+  assert.deepEqual(status.rows.map(row => row.state), ['done', 'failed', 'not-started']);
+  assert.match(status.rows[1]!.detail, /may have been created as record 970/); assert.deepEqual(status.rows[1]!.created, { setId: '1110' });
+});
+
+test('batch lock: one batch at a time, and no second start while the first is checking or running', async t => {
+  const plans = batchPlans(['661', '945'], ['70', '946']);
+  listTab(t, batchItems());
+  const stub = stubCopy({}, [1]);
+  const first = startPpCopyBatch('b8', plans, true, undefined, stub.copy);
+  const during = await startPpCopyBatch('b9', plans, true, undefined, stub.copy); // while the first reads the list
+  assert.equal(during.status, 'refused'); assert.match(during.reason, /Another copy is running/);
+  assert.equal((await first).status, 'running');
+  for (let i = 0; i < 5; i++) await Promise.resolve();
+  const running = await startPpCopyBatch('b10', plans, true, undefined, stub.copy); // while row 1 is copying
+  assert.equal(running.status, 'refused');
+  assert.equal(ppCopyBatchStatus().requestId, 'b8'); assert.equal(ppCopyBatchStatus().rows[0]!.state, 'running');
+  stub.release(1);
+  await ppCopyBatchSettled();
+  assert.equal(ppCopyBatchStatus().status, 'done');
+  assert.deepEqual(stub.log, ['start 661>945', 'end 661>945', 'start 70>946', 'end 70>946']);
+  const stub2 = stubCopy();
+  assert.equal((await startPpCopyBatch('b11', batchPlans(['80', '948']), true, undefined, stub2.copy)).status, 'running');
+  await ppCopyBatchSettled();
+});
+
+test('batch run: each row is the real single copy (one row through the stubbed admin)', async t => {
+  const items = [source(), listItem(42, 'AS>PP0042_Pen')];
+  const plan = planFor(items);
+  admin(t, items, duplicateSteps(plan, 'grid'));
+  const answer = await startPpCopyBatch('b12', [plan], true);
+  assert.equal(answer.status, 'running');
+  await ppCopyBatchSettled();
+  const status = ppCopyBatchStatus();
+  assert.equal(status.status, 'done', status.rows[0]?.detail ?? '');
+  assert.deepEqual(status.rows[0]!.created, { setId: '1110', recordId: '968' });
+});
+
+test('router: COPY_PP_BATCH and its status read answer only the extension dashboard', async t => {
+  const globals = globalThis as Record<string, unknown>, old = globals.chrome;
+  let touched = 0;
+  globals.chrome = new Proxy({}, { get: (_target, key) => { if (key === 'runtime') return { getURL: () => 'chrome-extension://fixture/dashboard.html' }; touched++; return undefined; } });
+  t.after(() => { globals.chrome = old; });
+  for (const message of [{ type: 'COPY_PP_BATCH', requestId: 'x', plans: batchPlans(['661', '945']), confirm: true }, { type: 'READ_PP_COPY_BATCH' }]) {
+    const response: any = await new Promise(resolve => handleUiMessage(message as any, { senderUrl: `${ADMIN}/dashboard/`, sendResponse: resolve } as any));
+    assert.equal(response.status, 'refused'); assert.equal(response.source, 'magento-pp-copy-batch');
+  }
+  assert.equal(touched, 0);
+  const text = (await import('node:fs')).readFileSync('src/entrypoints/background/routers/ui.ts', 'utf8'); // bundled tests run from the repo root
+  assert.match(text, /copyPpBatch\(requestId, message\.plans, message\.confirm, ctx\.senderTabId\)/);
+});
+
+test('batch panel: empty, rows from the ticks, blocked rows, then the summary with Copy off', async t => {
+  // @ts-expect-error - untyped transitive dependency
+  const { JSDOM } = await import('jsdom');
+  const dom = new JSDOM('<!doctype html><body><div id="root"></div></body>', { url: 'https://fixture.test/dashboard.html' });
+  const globals = globalThis as Record<string, unknown>, saved: Record<string, unknown> = {};
+  const keys = ['window', 'document', 'Event', 'HTMLElement', 'Node'];
+  for (const key of [...keys, 'chrome']) saved[key] = globals[key];
+  for (const key of keys) globals[key] = dom.window[key];
+  const sent: string[] = [];
+  globals.chrome = { runtime: { sendMessage: async (message: { type: string }) => { sent.push(message.type); return listOf(batchItems()); } } };
+  const root = dom.window.document.getElementById('root');
+  t.after(() => { render(null, root); for (const key of Object.keys(saved)) globals[key] = saved[key]; dom.window.close(); });
+  const flush = async () => { for (let i = 0; i < 20; i++) await new Promise(resolve => setTimeout(resolve, 0)); };
+  const text = () => root.textContent as string;
+  const type = (label: string, value: string) => {
+    const input = root.querySelector(`input[aria-label="${label}"]`);
+    input.value = value; input.dispatchEvent(new dom.window.Event('input', { bubbles: true }));
+  };
+  const button = (name: string) => [...root.querySelectorAll('button')].find((item: any) => item.textContent.startsWith(name)) as any;
+  render(h(PpCopyBatch, { onPreview: () => '', ticked: [] }), root); await flush();
+  assert.match(text(), /No rows yet/);
+  render(h(PpCopyBatch, { onPreview: () => '', ticked: ['661', '429'] }), root); await flush();
+  assert.equal(root.querySelectorAll('tbody tr').length, 2);
+  type('New code for PP661', '945'); type('New code for PP429', '946'); await flush();
+  button('Check the rows').click(); await flush();
+  assert.match(text(), /Blocked: fix the rows/); assert.match(text(), /PP429 is protected/);
+  assert.equal(button('Copy '), undefined);
+  render(h(PpCopyBatch, { onPreview: () => '', ticked: ['661', '70'] }), root); await flush();
+  type('New code for PP70', '946'); await flush();
+  button('Check the rows').click(); await flush();
+  assert.match(text(), /Every row passed/);
+  assert.match(text(), /PP661 to PP945: set AS>PP0945_Caneca/); assert.match(text(), /PP70 to PP946: set AS>PP0946_Pen 70/);
+  assert.match(text(), /switched off/);
+  assert.equal(button('Copy 2 PPs').disabled, true);
+  assert.deepEqual(sent.filter(type => type === 'READ_PP_LIST'), ['READ_PP_LIST', 'READ_PP_LIST']);
+  assert.equal(sent[0], 'READ_PP_COPY_BATCH');
+});
+
+const ppCopyBatchStatusNone = { source: 'magento-pp-copy-batch', requestId: '', status: 'none', reason: 'No batch copy has run since the extension started.', rows: [] };
+
+test('batch pre-check: the same source on two rows is refused (N4)', () => {
+  const result = ppCopyBatchPlan(listOf(batchItems()), rowsOf(['661', '945'], ['661', '946'], ['70', '947']));
+  assert.equal(result.plans, undefined);
+  assert.match(result.problems[0]!.join(' '), /PP661 is the source of more than one row/);
+  assert.match(result.problems[1]!.join(' '), /PP661 is the source of more than one row/);
+  assert.deepEqual(result.problems[2], []);
+});
+
+test('batch cap: more than the cap is refused before any tab call (N3)', async t => {
+  const globals = globalThis as Record<string, unknown>, old = globals.chrome;
+  let touched = 0;
+  globals.chrome = new Proxy({}, { get: () => { touched++; return undefined; } });
+  t.after(() => { globals.chrome = old; });
+  const one = batchPlans(['661', '945'])[0]!;
+  const many = Array.from({ length: PP_COPY_BATCH_CAP + 1 }, (_, i) => ({ ...one, targetCode: String(900 + i) }));
+  const stub = stubCopy();
+  const answer = await startPpCopyBatch('c1', many, true, undefined, stub.copy);
+  assert.equal(answer.status, 'refused'); assert.equal(PP_COPY_BATCH_CAP, 10);
+  assert.match(answer.reason, /11 rows are in the batch. A batch copies at most 10\. Nothing was started\./);
+  assert.equal(touched, 0); assert.deepEqual(stub.log, []);
+});
+
+test('batch lost: the copying row becomes unknown with what to check; others keep their state (N1)', () => {
+  const lost = ppCopyBatchLost({ source: 'magento-pp-copy-batch', requestId: 'b', status: 'running', reason: 'Copying 2 of 3.', rows: [
+    { sourceCode: '661', targetCode: '945', state: 'done', detail: 'ok', created: { setId: '2001', recordId: '3001' } },
+    { sourceCode: '70', targetCode: '46', state: 'running', detail: '', created: {} },
+    { sourceCode: '80', targetCode: '947', state: 'not-started', detail: '', created: {} },
+  ] });
+  assert.equal(lost.status, 'failed'); assert.match(lost.reason, /status was lost/);
+  assert.deepEqual(lost.rows.map(row => row.state), ['done', 'unknown', 'not-started']);
+  assert.match(lost.rows[1]!.detail, /a copy of PP70 and Stores > Attribute Set for a set named AS>PP0046_/);
+});
+
+// The panel against a stubbed runtime: `answer` decides each reply by message type.
+async function panel(t: { after: (fn: () => void) => void }, answer: (type: string) => unknown) {
+  // @ts-expect-error - untyped transitive dependency
+  const { JSDOM } = await import('jsdom');
+  const dom = new JSDOM('<!doctype html><body><div id="root"></div></body>', { url: 'https://fixture.test/dashboard.html' });
+  const globals = globalThis as Record<string, unknown>, saved: Record<string, unknown> = {};
+  const keys = ['window', 'document', 'Event', 'HTMLElement', 'Node'];
+  for (const key of [...keys, 'chrome']) saved[key] = globals[key];
+  for (const key of keys) globals[key] = dom.window[key];
+  const sent: string[] = [];
+  globals.chrome = { runtime: { sendMessage: async (message: { type: string }) => { sent.push(message.type); return answer(message.type); } } };
+  const root = dom.window.document.getElementById('root');
+  ppCopyBatchTiming.poll = 5;
+  t.after(() => { render(null, root); for (const key of Object.keys(saved)) globals[key] = saved[key]; dom.window.close(); ppCopyBatchTiming.poll = 1000; });
+  const flush = async (n = 20) => { for (let i = 0; i < n; i++) await new Promise(resolve => setTimeout(resolve, 0)); };
+  const field = (label: string): any => root.querySelector(`input[aria-label="${label}"]`)
+    ?? [...root.querySelectorAll('label')].find((item: any) => item.querySelector(':scope > span')?.textContent === label)?.querySelector('input');
+  const type = (label: string, value: string) => {
+    const input = field(label);
+    input.value = value; input.dispatchEvent(new dom.window.Event('input', { bubbles: true }));
+  };
+  const button = (name: string) => [...root.querySelectorAll('button')].find((item: any) => item.textContent.startsWith(name)) as any;
+  return { root, sent, flush, field, type, button, text: () => root.textContent as string };
+}
+
+test('batch panel: a reopened dashboard follows the running batch, and a lost status marks the row unknown (N1, N2)', async t => {
+  const running = { source: 'magento-pp-copy-batch', requestId: 'b20', status: 'running', reason: 'Copying 2 of 2.', rows: [
+    { sourceCode: '661', targetCode: '945', state: 'done', detail: 'ok', created: { setId: '2001', recordId: '3001' } },
+    { sourceCode: '70', targetCode: '946', state: 'running', detail: '', created: {} },
+  ] };
+  let reads = 0, lost = false;
+  const ui = await panel(t, type => type === 'READ_PP_COPY_BATCH' ? (++reads, lost ? ppCopyBatchStatusNone : running) : null);
+  // Preact runs effects after paint (a 100 ms timer in jsdom).
+  render(h(PpCopyBatch, { onPreview: () => '', ticked: [] }), ui.root); await new Promise(resolve => setTimeout(resolve, 200)); await ui.flush();
+  assert.match(ui.text(), /Copying 2 of 2/); assert.match(ui.text(), /PP661 to PP945: done, record 3001 on set 2001/);
+  assert.ok(reads >= 2); // the mount read, then the poll
+  lost = true;
+  await new Promise(resolve => setTimeout(resolve, 60)); await ui.flush();
+  assert.match(ui.text(), /1 of 2 done\. The batch status was lost/);
+  assert.match(ui.text(), /PP70 to PP946: Unknown: the batch status was lost while this row was copying/);
+  assert.doesNotMatch(ui.text(), /copying now/);
+});
+
+test('batch panel: over the cap nothing can be checked; duplicate ticks keep distinct rows (N3, N4)', async t => {
+  const ui = await panel(t, type => type === 'READ_PP_LIST' ? listOf(batchItems()) : null);
+  const eleven = Array.from({ length: 11 }, (_, i) => String(100 + i));
+  render(h(PpCopyBatch, { onPreview: () => '', ticked: eleven }), ui.root); await ui.flush();
+  assert.match(ui.text(), /11 rows are in the batch. A batch copies at most 10\./);
+  assert.equal(ui.button('Check the rows').disabled, true);
+  render(h(PpCopyBatch, { onPreview: () => '', ticked: ['661', '661'] }), ui.root); await ui.flush();
+  assert.equal(ui.root.querySelectorAll('tbody tr').length, 2);
+  ui.type('New code for PP661', '945'); await ui.flush();
+  ui.button('Check the rows').click(); await ui.flush();
+  assert.match(ui.text(), /PP661 is the source of more than one row/);
+  assert.deepEqual(ui.sent.filter(type => type === 'READ_PP_LIST'), ['READ_PP_LIST']);
+});
+
+// Typed rows: an old PP code typed by hand (it may exist only in Magento), checked like a ticked row.
+async function typedPanel(t: { after: (fn: () => void) => void }, ticked: string[]) {
+  const ui = await panel(t, type => type === 'READ_PP_LIST' ? listOf(batchItems()) : null);
+  render(h(PpCopyBatch, { onPreview: () => '', ticked }), ui.root); await new Promise(resolve => setTimeout(resolve, 150)); await ui.flush();
+  const addRow = async (from: string, to: string) => {
+    ui.type('Old PP code', from); ui.type('New PP code', to); await ui.flush();
+    ui.button('Add row').click(); await ui.flush();
+  };
+  const check = async () => { ui.button('Check the rows').click(); await ui.flush(); };
+  return { ...ui, addRow, check };
+}
+
+test('batch panel: a typed row with no tick passes the same check, with no Notion read', async t => {
+  const ui = await typedPanel(t, []);
+  assert.match(ui.text(), /No rows yet\. Add one above/);
+  await ui.addRow('PP 70', '946');
+  assert.equal(ui.root.querySelectorAll('tbody tr').length, 1);
+  assert.equal((ui.root.querySelector('input[aria-label="New code for PP70"]') as any).value, '946');
+  await ui.check();
+  assert.match(ui.text(), /Every row passed/); assert.match(ui.text(), /PP70 to PP946: set AS>PP0946_Pen 70/);
+  assert.deepEqual(ui.sent, ['READ_PP_COPY_BATCH', 'READ_PP_LIST']);
+});
+
+test('batch panel: ticked and typed rows mix; typed rows stay when the ticks change and can be removed', async t => {
+  const ui = await typedPanel(t, ['661']);
+  ui.type('New code for PP661', '945'); await ui.flush();
+  await ui.addRow('70', '946');
+  await ui.check();
+  assert.match(ui.text(), /Every row passed/);
+  assert.match(ui.text(), /PP661 to PP945[\s\S]*PP70 to PP946/);
+  render(h(PpCopyBatch, { onPreview: () => '', ticked: [] }), ui.root); await ui.flush();
+  assert.equal(ui.root.querySelectorAll('tbody tr').length, 1); assert.match(ui.text(), /Remove PP70/);
+  ui.button('Remove PP70').click(); await ui.flush();
+  assert.equal(ui.root.querySelectorAll('tbody tr').length, 0);
+});
+
+test('batch panel: a typed copy of a ticked source, and typed 429/601, are refused', async t => {
+  const ui = await typedPanel(t, ['661']);
+  ui.type('New code for PP661', '945'); await ui.flush();
+  await ui.addRow('661', '946');
+  await ui.check();
+  assert.match(ui.text(), /Blocked: fix the rows/); assert.match(ui.text(), /PP661 is the source of more than one row/);
+  ui.button('Remove PP661').click(); await ui.flush();
+  await ui.addRow('429', '947'); await ui.addRow('70', '601');
+  await ui.check();
+  assert.match(ui.text(), /PP429 is protected/); assert.match(ui.text(), /PP601 is protected/);
+  assert.equal(ui.button('Copy '), undefined);
+  ui.type('Old PP code', 'abc'); await ui.flush(); ui.button('Add row').click(); await ui.flush();
+  assert.match(ui.text(), /Enter the old PP code as digits/);
+});
+
+test('batch panel: the cap counts typed rows', async t => {
+  const ui = await typedPanel(t, Array.from({ length: 10 }, (_, i) => String(100 + i)));
+  assert.equal(ui.button('Check the rows').disabled, false);
+  await ui.addRow('70', '946');
+  assert.match(ui.text(), /11 rows are in the batch. A batch copies at most 10\./);
+  assert.equal(ui.button('Check the rows').disabled, true);
+});
+
+// The merged card (r4 layout): one card, marked as changing Magento, top-down steps, a single copy is a one-row batch.
+test('copy card: its own card marked "Changes Magento", steps top down, no separate single panel', async t => {
+  const ui = await typedPanel(t, []);
+  const card = ui.root.querySelector('section.db-card');
+  assert.equal(card.querySelector('.db-card-head h2').textContent, 'Copy PPs to new codes');
+  assert.equal(card.querySelector('.db-card-head .db-badge').textContent, 'Changes Magento');
+  assert.deepEqual([...card.querySelectorAll('h3')].map((item: any) => item.textContent), ['1. Add a row', '2. Rows (0 of at most 10)', '3. Check']);
+  assert.deepEqual([...card.querySelectorAll('label.db-field > span')].map((item: any) => item.textContent), ['Old PP code', 'New PP code', 'New title']);
+  assert.match(ui.text(), /No rows yet\. Add one above/);
+  const preview = (await import('node:fs')).readFileSync('src/dashboard/sections/ui/PpPreview.tsx', 'utf8'); // bundled tests run from the repo root
+  assert.doesNotMatch(preview, /<PpCopy\b(?!Batch)|from '\.\/PpCopy'/);
+  assert.ok(preview.indexOf('<PpCopyBatch') < preview.indexOf('Diagnostics and details'));
+});
+
+test('copy card: one typed row with its title is a single copy, planned exactly as the single copy plans it', async t => {
+  const ui = await typedPanel(t, []);
+  ui.type('Old PP code', '661'); ui.type('New PP code', '945'); ui.type('New title', TITLE); await ui.flush();
+  ui.button('Add row').click(); await ui.flush();
+  assert.equal(ui.field('Old PP code').value, '');
+  assert.equal(ui.field(`New title for PP661`).value, TITLE);
+  await ui.check();
+  assert.match(ui.text(), /4\. Confirm and copy/);
+  assert.match(ui.text(), /PP661 to PP945: set AS>PP0945_Caneca nova \(Based On 658\), copy of record 661, title PP_Caneca nova\./);
+  assert.equal(ui.button('Copy 1 PP').disabled, true); // the flag is off in the repository
+  // The same plan, through the background batch, runs the unchanged single copy end to end.
+  const items = [source(), listItem(42, 'AS>PP0042_Pen')];
+  const one = ppCopyBatchPlan(listOf(items), [{ sourceCode: '661', targetCode: '945', title: TITLE }]).plans!;
+  assert.equal(one.length, 1); assert.equal(ppCopySamePlan(one[0]!, planFor(items)), true);
+  admin(t, items, duplicateSteps(one[0]!, 'grid'));
+  assert.equal((await startPpCopyBatch('r4', one, true)).status, 'running');
+  await ppCopyBatchSettled();
+  assert.equal(ppCopyBatchStatus().status, 'done');
+  assert.deepEqual(ppCopyBatchStatus().rows[0]!.created, { setId: '1110', recordId: '968' });
+});
+
+test('copy card: "Fill the title from the source" fills that row only', async t => {
+  const ui = await typedPanel(t, []);
+  await ui.addRow('70', '946'); await ui.addRow('80', '947');
+  ui.button('Fill the title from the source').click(); await ui.flush();
+  assert.equal(ui.field('New title for PP70').value, 'Pen 70'); assert.equal(ui.field('New title for PP80').value, '');
+  assert.match(ui.text(), /Title of PP70 filled from the source/);
 });

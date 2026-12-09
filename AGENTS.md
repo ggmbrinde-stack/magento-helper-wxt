@@ -79,6 +79,9 @@ Current version: **0.2.1** (`package.json`, which also drives the manifest and t
   read-only `readPpSaveOutcome`/`readPpReadiness`), then reads back. Our confirm screen replaces
   Magento's Duplicate confirm modal. Its helper tab opens in front and focus returns to the
   dashboard after the run. One PP at a time, only after the user's confirmation, refuses PP429 and PP601, never undoes.
+  A batch (user decision 2026-12-09) runs the same single copy for each ticked PP, one after another,
+  after one confirmation of the whole from-to list; every row is pre-checked first, and the batch
+  stops at the first failure.
   Off (`PP_COPY_ENABLED = false`) until a live test on throwaway codes passes.
 - **Category tree:** keep the real `Default Category` root checked and enabled.
 - **Diagnostics** (`scripts/diag-*`, `probe-*`, `check-*live*`) must not save or change Magento data.

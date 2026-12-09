@@ -3,11 +3,11 @@
 // grid row's own Duplicate link, and the record form's Save. The first failure stops the copy and
 // says what already exists; nothing is deleted or undone. Only the title and the attribute set
 // change on the copy; its translations (customer labels) stay as copied. Behind PP_COPY_ENABLED (off).
-import type { CopyPpResponse, PpCopyPlan, PpCopyStep, PpListResponse } from '../../core/messages';
+import type { CopyPpBatchResponse, CopyPpResponse, PpCopyPlan, PpCopyStep, PpListResponse } from '../../core/messages';
 import { PP_COPY_ENABLED } from '../../shared/flags';
 import { PP_ADMIN_HOSTS as HOSTS } from '../../shared/ppHosts';
 import { readPpList, readPpListInPage, ppListResponse, PP_LIST_MAX_PAGES, PP_LIST_PAGE_SIZE } from './ppList';
-import { PP_COPY_OFF_REASON, ppCopyLeftovers, ppCopyMessageId, ppCopyNewRecord, ppCopyPlan, ppCopyReadBack, ppCopySamePlan } from './ppCopyPlan';
+import { PP_COPY_BATCH_CAP, PP_COPY_OFF_REASON, ppCopyBatchCapReason, ppCopyBatchPlan, ppCopyLeftovers, ppCopyMessageId, ppCopyNewRecord, ppCopyPlan, ppCopyReadBack, ppCopySamePlan } from './ppCopyPlan';
 import { fillPpCopyForm, fillPpSetForm, followPpListAction, goPpSetAdd, type PpCopyPageStep } from '../../page/features/pp-scan/copy';
 import { pressPpSave, readPpSaveOutcome, type PpSaveOutcome, type PpSavePress } from '../../page/features/pp-scan/save';
 import { readPpReadiness } from '../../page/features/pp-scan/readiness';
@@ -21,6 +21,9 @@ const INJECT_WAIT = 60_000;
 export const ppCopyTiming = { poll: 150, wait: 45_000, ready: 30_000, click: 8_000 };
 const SET_ROUTE = /\/catalog\/product_set\/(?:index\/|add\/|key\/|$)/, SET_ADD = /\/catalog\/product_set\/add\//;
 let running = false;
+/** The current or last batch; while its status is 'running' no other copy or batch starts. */
+let batch: CopyPpBatchResponse | null = null;
+let batchJob: Promise<void> = Promise.resolve();
 
 class CopyStop extends Error {}
 const pause = (ms: number): Promise<void> => new Promise(resolve => setTimeout(resolve, ms));
@@ -39,6 +42,7 @@ function isPlan(value: unknown): value is PpCopyPlan {
 /** The background entry: the flag, the confirm gate and one copy at a time, before any tab call. */
 export async function copyPp(requestId: string, plan: unknown, confirm: unknown, owner?: number): Promise<CopyPpResponse> {
   if (!PP_COPY_ENABLED) return { source: 'magento-pp-copy', requestId, status: 'off', reason: PP_COPY_OFF_REASON, steps: [], created: {} };
+  if (batch?.status === 'running') return { source: 'magento-pp-copy', requestId, status: 'refused', reason: 'A batch copy is running. Wait for it to finish. Nothing was changed.', steps: [], created: {} };
   return runPpCopy(requestId, plan, confirm, owner);
 }
 
@@ -217,4 +221,79 @@ export async function runPpCopy(requestId: string, plan: unknown, confirm: unkno
       try { const back = await chrome.tabs.update(owner, { active: true }); if (back?.windowId !== undefined) await chrome.windows.update(back.windowId, { focused: true }); } catch { /* the dashboard may be closed */ }
     }
   }
+}
+
+const batchCopy = (value: CopyPpBatchResponse): CopyPpBatchResponse => JSON.parse(JSON.stringify(value)) as CopyPpBatchResponse;
+
+/** The current or last batch, for the dashboard's progress reads. */
+export function ppCopyBatchStatus(): CopyPpBatchResponse {
+  return batch ? batchCopy(batch) : { source: 'magento-pp-copy-batch', requestId: '', status: 'none', reason: 'No batch copy has run since the extension started.', rows: [] };
+}
+/** Resolves when the running batch has finished; for tests. */
+export const ppCopyBatchSettled = (): Promise<void> => batchJob;
+
+/** The batch entry: the flag first, before any tab call. */
+export async function copyPpBatch(requestId: string, plans: unknown, confirm: unknown, owner?: number): Promise<CopyPpBatchResponse> {
+  if (!PP_COPY_ENABLED) return { source: 'magento-pp-copy-batch', requestId, status: 'off', reason: PP_COPY_OFF_REASON, rows: [] };
+  return startPpCopyBatch(requestId, plans, confirm, owner);
+}
+
+/**
+ * The confirm gate, one batch at a time, the pre-check of every row on a fresh list read, then the
+ * rows in the background, each one the unchanged single copy. Answers once the pre-check is decided,
+ * so no message waits for the whole batch. Exported for tests, which cannot turn the flag on and
+ * pass a stub for the single copy.
+ */
+export async function startPpCopyBatch(requestId: string, plans: unknown, confirm: unknown, owner?: number,
+  copy: typeof runPpCopy = runPpCopy): Promise<CopyPpBatchResponse> {
+  const out = (status: CopyPpBatchResponse['status'], reason: string, rows: CopyPpBatchResponse['rows'] = []): CopyPpBatchResponse =>
+    ({ source: 'magento-pp-copy-batch', requestId, status, reason, rows });
+  if (confirm !== true) return out('refused', 'The batch needs your confirmation of the whole list. Nothing was changed.');
+  if (!Array.isArray(plans) || !plans.length || !plans.every(isPlan)) return out('refused', 'The batch list is not complete. Check it again. Nothing was changed.');
+  if (plans.length > PP_COPY_BATCH_CAP) return out('refused', ppCopyBatchCapReason(plans.length));
+  if (running || batch?.status === 'running') return out('refused', 'Another copy is running. Wait for it to finish. Nothing was changed.');
+  const list = plans as PpCopyPlan[];
+  // Locked before the list read, so a second press cannot pass while the first is checking.
+  batch = out('running', 'Checking every row against a fresh Magento list.',
+    list.map(plan => ({ sourceCode: plan.sourceCode, targetCode: plan.targetCode, state: 'not-started', detail: '', created: {} })));
+  const current = batch;
+  try {
+    const again = ppCopyBatchPlan(await readPpList(false), list.map(plan => ({ sourceCode: plan.sourceCode, targetCode: plan.targetCode, title: plan.title })));
+    if (!again.plans) {
+      again.problems.forEach((problems, i) => { if (problems.length) current.rows[i]!.problems = problems; });
+      current.status = 'refused'; current.reason = 'Some rows failed the checks, so no copy started. Nothing was changed.';
+      return batchCopy(current);
+    }
+    if (again.plans.some((plan, i) => !ppCopySamePlan(plan, list[i]!))) {
+      current.status = 'refused'; current.reason = 'The Magento list changed since you confirmed. Check the list again. Nothing was changed.';
+      return batchCopy(current);
+    }
+  } catch {
+    current.status = 'refused'; current.reason = 'The Magento list could not be read. Nothing was changed.';
+    return batchCopy(current);
+  }
+  current.reason = `Copying 1 of ${list.length}.`;
+  batchJob = runBatchRows(current, list, owner, copy);
+  return batchCopy(current);
+}
+
+/** Strictly one after another; the first copy that is not done stops the batch. Nothing is undone. */
+async function runBatchRows(current: CopyPpBatchResponse, list: PpCopyPlan[], owner: number | undefined, copy: typeof runPpCopy): Promise<void> {
+  for (const [i, plan] of list.entries()) {
+    const row = current.rows[i]!;
+    row.state = 'running';
+    current.reason = `Copying ${i + 1} of ${list.length}: PP${plan.sourceCode} to PP${plan.targetCode}.`;
+    let result: Pick<CopyPpResponse, 'status' | 'reason' | 'created'>;
+    try { result = await copy(`${current.requestId}-${i + 1}`, plan, true, owner); }
+    catch { result = { status: 'failed', reason: 'The copy stopped with a script error. Check Magento for this row.', created: {} }; }
+    row.created = result.created ?? {}; row.detail = result.reason;
+    if (result.status !== 'done') {
+      row.state = 'failed'; current.status = 'failed';
+      const left = list.length - i - 1;
+      current.reason = `Stopped at row ${i + 1} of ${list.length} (PP${plan.sourceCode} to PP${plan.targetCode}).${left ? ` ${left} row(s) after it were not started.` : ''} Nothing was undone.`;
+      return;
+    }
+    row.state = 'done';
+  }
+  current.status = 'done'; current.reason = `All ${list.length} copies are done.`;
 }

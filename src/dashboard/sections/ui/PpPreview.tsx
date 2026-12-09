@@ -10,7 +10,7 @@ import type { PpOrderDiagnostics } from '../../../page/features/pp-scan/apply';
 import { attributeSetConsistency, catalogProblems, loadPpIndex, ppApplyPlannedOrder, ppCatalogueReason, ppCatalogueStatus, ppCell, PP_NEUTRAL_NOTICE, PP_NOT_LOADED, ppDropRemovedRows, ppExtraCopies, ppFaceRows, ppMergeReadBack, ppLanguage, ppNotionLists, ppOptionRows, ppOrderCheck, ppPartialMatches, ppSearchMode, ppSearchRows, PP_SEARCH_CAP, ppRemovedVerification, ppReviewLabel, ppSaveRows, ppSavedVerification, ppSnapshotSummary, ppUpdatePlan, ppWithLocationWarnings, PP_STORE_LANGUAGES, type PpIndexLoad, ppVerdict, ppTitleWithoutCode, ppUnclaimedRows, NO_MAGENTO_FACE, LIST_READ_WARNING, ppListFresh, ppConfirmGate, ppConfirmedChanged, ppSummarize, type PpVerdictInput } from './ppPreviewModel';
 import { PpBatchWork, ppBatchCounts, ppPreviewBatchResult, PP_BATCH_RUN_CAP, ppAttentionResult, type PpBatchResult, type PpBatchStatus, type PpBatchSummary, type PpBatchRun } from './PpBatchWork';
 import { ppPlanFaces } from './ppReconcileModel';
-import { PpCopy } from './PpCopy';
+import { PpCopyBatch } from './PpCopyBatch';
 
 // Apply, Save, Remove and Order are switched off in this build; Preview keeps working.
 const writesOff = !PP_WRITES_ENABLED;
@@ -1041,6 +1041,7 @@ export function PpPreview() {
       </> : null}
       <p class="db-note">Catalogue ids are raw Magento values; labels are display only.</p>
     </details></section> : null}
+    <PpCopyBatch onPreview={previewCode} ticked={index.rows.filter(row => row.pageId && checked.includes(row.pageId)).map(row => ppBusinessCode(row.code ?? '')).filter((code): code is string => !!code)} />
     <section class="db-card">
       <div class="db-card-head"><h2>Diagnostics and details</h2><span class="db-badge">Read-only</span></div>
       <details class="db-disclosure"><summary>Catalogue</summary>
@@ -1089,7 +1090,6 @@ export function PpPreview() {
         <p class="db-note">{plan.catalogueSize} catalogue entries read. {plan.locations} location row(s) in Notion.</p>
       </details> : null}
       {draft ? <details><summary>Show raw Magento snapshot</summary><pre class="db-pp-data">{show(draft)}</pre></details> : null}
-      <PpCopy onPreview={previewCode} />
     </section>
   </div>;
 }
