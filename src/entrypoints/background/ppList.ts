@@ -376,14 +376,16 @@ export function ppListSnapshot(record: PpListRecord, catalogue: Array<{ id: stri
 }
 
 /** An admin tab on a supported host: its address carries a Magento admin secret key. */
-const adminTab = (tab: chrome.tabs.Tab): boolean => {
+const adminTab = (tab: chrome.tabs.Tab): boolean => adminAddress(tab) && tab.status === 'complete' && !tab.pendingUrl && !tab.discarded;
+const adminAddress = (tab: chrome.tabs.Tab): boolean => {
   try {
     const url = new URL(tab.url ?? '');
     return url.protocol === 'https:' && HOSTS.has(url.hostname) && !url.port && /\/key\/[A-Za-z0-9]+(?:\/|$)/.test(url.pathname) &&
-      Number.isSafeInteger(tab.id) && tab.id! >= 0 && tab.status === 'complete' && !tab.pendingUrl;
+      Number.isSafeInteger(tab.id) && tab.id! >= 0;
   } catch { return false; }
 };
 
+const ASLEEP_REASON = 'Your Magento tab is asleep or still loading. Click it (refresh if needed), then retry.';
 const timed = <T>(promise: Promise<T>): Promise<T> => new Promise((resolve, reject) => {
   const timer = setTimeout(() => reject(new Error('Read timed out')), READ_TIMEOUT);
   promise.then(value => { clearTimeout(timer); resolve(value); }, error => { clearTimeout(timer); reject(error); });
@@ -393,22 +395,31 @@ const timed = <T>(promise: Promise<T>): Promise<T> => new Promise((resolve, reje
 /** `labelsFor`: the host whose labels the dashboard already holds; another host reads its own. */
 export async function readPpList(catalogue: boolean, labelsFor?: string): Promise<PpListResponse> {
   try {
-    const tabs = (await timed(chrome.tabs.query({ url: [...HOSTS].map(host => `https://${host}/*`) }))).filter(adminTab);
+    const found = (await timed(chrome.tabs.query({ url: [...HOSTS].map(host => `https://${host}/*`) }))).filter(adminAddress);
+    // A sleeping (discarded, status 'unloaded') or still loading admin tab is never injected into.
+    const tabs = found.filter(adminTab);
     // The PP Options Grid (index route) first, then PP edit tabs, so many edit tabs cannot hide the grid within MAX_TABS.
     const rank = (tab: chrome.tabs.Tab): number => /\/toogas_attributesetcustomoptions\/attributesetcustomoptions\/index(?:\/|$)/.test(tab.url!) ? 0 : /toogas_attributesetcustomoptions/.test(tab.url!) ? 1 : 2;
     tabs.sort((a, b) => rank(a) - rank(b));
+    if (!tabs.length && found.length) return fail('unavailable', ASLEEP_REASON);
     if (!tabs.length) return fail('no-admin-tab', 'Open any Magento admin page (for example the Options Grid) and sign in, then retry.');
+    let asleep = false, timedOut = false;
     for (const tab of tabs.slice(0, MAX_TABS)) {
       const host = new URL(tab.url!).hostname;
-      // The default (isolated) world: page scripts cannot reach the functions this read uses.
-      const [injection] = await timed(chrome.scripting.executeScript({
-        target: { tabId: tab.id!, frameIds: [0] }, func: readPpListInPage,
-        args: [{ pageSize: PP_LIST_PAGE_SIZE, maxPages: PP_LIST_MAX_PAGES, catalogue: catalogue && host !== labelsFor }],
-      }));
+      let injection;
+      try {
+        // The default (isolated) world: page scripts cannot reach the functions this read uses.
+        [injection] = await timed(chrome.scripting.executeScript({
+          target: { tabId: tab.id!, frameIds: [0] }, func: readPpListInPage,
+          args: [{ pageSize: PP_LIST_PAGE_SIZE, maxPages: PP_LIST_MAX_PAGES, catalogue: catalogue && host !== labelsFor }],
+        }));
+      } catch (error) { if (error instanceof Error && error.message === 'Read timed out') timedOut = true; else asleep = true; continue; }
       const read = injection?.result as PpListPageRead | undefined;
       if (read?.state === 'no-key') continue;
       return ppListResponse(read, Date.now(), host);
     }
+    if (asleep) return fail('unavailable', ASLEEP_REASON);
+    if (timedOut) return fail('unavailable', 'The Magento tab did not answer in time (the read timed out). Retry, or refresh the tab first.');
     return fail('no-key', 'No open Magento admin page gave the PP list address. Open the PP Options Grid in Magento and check you are signed in, then retry.');
   } catch {
     return fail('unavailable', 'The Magento list could not be read safely. Retry.');

@@ -393,26 +393,21 @@ test('connection replies after entity changes cannot enable or relabel a stale s
   } finally { f.close(); }
 });
 
-test('the batch tab queues the ticked codes and hands each one to the Single screen', async () => {
+test('the merged page has no Single/Batch tabs; ticked codes sit in one results table and a row opens that PP', async () => {
   const f = fixture();
   try {
     await f.prepare();
-    const tab = (text: string) => Array.from(f.root.querySelectorAll<HTMLElement>('[role="tab"]'))
-      .find(node => node.textContent!.startsWith(text))!;
-    act(() => tab('Batch').click());
-    assert.match(f.root.textContent!, /Batch 0 of 2 done/);
+    assert.equal(f.root.querySelectorAll('[role="tab"]').length, 0);
+    for (const gone of ['Current code', 'Open this code in Single', 'Next code', 'Choose codes in Single']) assert.doesNotMatch(f.root.textContent!, new RegExp(gone));
+    assert.match(f.root.textContent!, /0 of 2 done/);
     assert.match(f.root.textContent!, /2 queued/);
     assert.match(f.root.textContent!, /2 left/);
-    // The current code is the first queued one, and it is only a handoff, never a write.
-    assert.match(f.root.textContent!, /PP  0049 /);
-    f.click('Skip this code');
-    assert.match(f.root.textContent!, /1 left/);
-    assert.match(f.root.textContent!, /Skipped/);
-    assert.match(f.root.textContent!, /1 of 2 done \(1 skipped\)/);
-    assert.match(f.root.textContent!, /PP 50/);
-    f.click('Open this code in Single');
-    assert.match(f.root.textContent!, /Pick a Notion PP/);
+    assert.deepEqual(queueStatus(f.root), [[' 0049 ', 'Waiting'], ['50', 'Waiting']]);
+    // Skip is offered for flagged rows only, and Open is only a pick, never a write.
+    assert.equal(Array.from(f.root.querySelectorAll('button')).some(b => b.textContent === 'Skip'), false);
+    openRow(f.root, '50');
     assert.equal(f.catalogueRows()[1]!.getAttribute('aria-current'), 'true');
+    assert.equal(resultRows(f.root)[1]!.getAttribute('aria-current'), 'true', 'the open row is marked');
     assert.match(f.root.textContent!, /Pairing 50 · PP 2 with Magento entity \(not entered\)/);
     assert.equal(f.messages.some(m => m.type === 'APPLY_PP_PLAN' || m.type === 'SAVE_PP_FORM' ||
       m.type === 'READ_PP_FRESH_FORM'), false);
@@ -427,9 +422,7 @@ test('opening a batch code keeps the source and tab, clears the entity ID and pa
     const request = f.pending.find(p => p.message.type === 'READ_PP_FRESH_FORM')!.message;
     await f.resolve('READ_PP_FRESH_FORM', { ...fresh(request.requestId), reference: { kind: 'exact-record' } });
     assert.match(f.root.textContent!, /Fresh native title/);
-    act(() => tabNamed(f.root, 'Batch').click());
-    // 0049 is previewed, so the current code is 50.
-    f.click('Open this code in Single');
+    openRow(f.root, '50');
     assert.equal((f.field('Magento address source') as HTMLSelectElement).value, 'exact-record');
     assert.equal((f.field('Exact Magento custom-option entity ID') as HTMLInputElement).value, '');
     assert.equal(f.root.querySelector<HTMLInputElement>('input[type="checkbox"]:not([aria-label])')!.checked, false);
@@ -548,7 +541,6 @@ test('picking another record while a preview is reading cancels that read and ac
     assert.equal((f.field('Exact Magento custom-option entity ID') as HTMLInputElement).value, '');
     assert.equal(f.previewDisabled(), true);
     // Neither the old record nor the new one is marked previewed.
-    act(() => tabNamed(f.root, 'Batch').click());
     assert.deepEqual(queueStatus(f.root), [[' 0049 ', 'Waiting'], ['50', 'Waiting']]);
     f.noWrites();
   } finally { f.close(); }
@@ -619,10 +611,10 @@ test('with the PP lane switched off, Preview still works and every Apply, Save, 
   } finally { f.close(); }
 });
 
-const tabNamed = (root: HTMLElement, text: string) => Array.from(root.querySelectorAll<HTMLElement>('[role="tab"]'))
-  .find(node => node.textContent!.startsWith(text))!;
-const queueStatus = (root: HTMLElement) => Array.from(root.querySelectorAll('tbody tr'))
-  .map(tr => [tr.children[1]!.textContent, tr.children[4]!.querySelector('.db-pill')!.textContent]);
+const resultRows = (root: HTMLElement) => Array.from(root.querySelectorAll<HTMLElement>('table.db-results tbody tr'));
+const queueStatus = (root: HTMLElement) => resultRows(root).map(tr => [tr.children[0]!.textContent, tr.children[3]!.querySelector('.db-pill')!.textContent]);
+// Clicking a result row opens that PP (and previews it with the list read).
+const openRow = (root: HTMLElement, code: string) => act(() => resultRows(root).find(tr => tr.children[0]!.textContent === code)!.click());
 
 test('a successful preview marks the code it ran for as Previewed, and the queue moves on while writes are off', async () => {
   const f = fixture();
@@ -638,14 +630,13 @@ test('a successful preview marks the code it ran for as Previewed, and the queue
     assert.match(f.root.textContent!, /Notion reference details and warnings \(2\)/);
     // Choosing another code afterwards does not move the mark to it.
     f.pickRow(1);
-    act(() => tabNamed(f.root, 'Batch').click());
-    assert.match(f.root.textContent!, /Batch 1 of 2 done/);
+    assert.match(f.root.textContent!, /1 of 2 done/);
     assert.deepEqual(queueStatus(f.root), [[' 0049 ', 'Previewed'], ['50', 'Waiting']]);
-    assert.match(f.root.textContent!, /Incomplete coverage\. Nothing was changed\./);
+    assert.match(f.root.textContent!, /Previewed · Magento read partly/);
+    assert.doesNotMatch(f.root.textContent!, /Incomplete coverage|PreviewedNotion|Previewed Previewed/);
     // Preview only: a previewed code is done, so the current code moves on to the next one.
     assert.match(f.root.textContent!, /1 of 2 done/);
     assert.match(f.root.textContent!, /1 left/);
-    assert.match(f.root.textContent!, /PP 50/);
     assert.match(f.root.textContent!, /A code is done once previewed/);
     assert.doesNotMatch(f.root.textContent!, /preview, apply, order and save/);
     f.noWrites();
@@ -658,51 +649,36 @@ test('a preview that does not complete records nothing in the queue', async () =
     await f.prepare();
     f.click('Preview selected PP');
     await f.resolve('FETCH_PP_PREVIEW_CATALOG', { status: 'not-found', code: ' 0049 ', checkedAt: '2026-11-16T10:00:00Z', reason: 'No catalogue record matched' });
-    act(() => tabNamed(f.root, 'Batch').click());
-    assert.match(f.root.textContent!, /Batch 0 of 2 done/);
+    assert.match(f.root.textContent!, /0 of 2 done/);
     assert.deepEqual(queueStatus(f.root), [[' 0049 ', 'Waiting'], ['50', 'Waiting']]);
   } finally { f.close(); }
 });
 
-test('the picked queue row is kept by page id when codes are ticked or unticked', () => {
+test('the results table shows the open row by page id, Skip only on flagged rows, and sends nothing itself', () => {
   const dom = new JSDOM('<!doctype html><div id="app"></div>');
   const previous = new Map<string, PropertyDescriptor | undefined>();
   for (const key of ['window', 'document', 'Event', 'HTMLElement']) { previous.set(key, Object.getOwnPropertyDescriptor(globalThis, key)); Object.defineProperty(globalThis, key, { configurable: true, value: dom.window[key] }); }
   const root: HTMLElement = dom.window.document.getElementById('app')!;
   const [a, b, c] = [row(11, '11'), row(12, '12'), row(13, '13')];
-  const opened: string[] = [];
-  const view = (rows: PpCatalogIndexRow[], results: Record<string, PpBatchResult> = {}) => act(() => render(h(PpBatchWork, {
-    rows, results, summaries: {}, run: null, onPreviewAll: () => {}, onStop: () => {}, onOpen: r => opened.push(r.code!), onSkip: () => {}, onBrowse: () => {} }), root));
-  const current = () => root.querySelector('section:nth-of-type(2) p strong')!.textContent;
-  const selected = () => root.querySelector('tr.db-row--selected')!.children[1]!.textContent;
-  const pickRow = (code: string) => act(() => Array.from(root.querySelectorAll<HTMLElement>('tbody tr'))
-    .find(tr => tr.children[1]!.textContent === code)!.click());
+  const opened: string[] = [], skipped: string[] = [];
+  const view = (rows: PpCatalogIndexRow[], openId: string, results: Record<string, PpBatchResult> = {}) => act(() => render(h(PpBatchWork, {
+    rows, results, summaries: {}, openId, onOpen: r => opened.push(r.code!), onSkip: r => skipped.push(r.code!) }), root));
+  const selected = () => root.querySelector('tr.db-row--selected')!.children[0]!.textContent;
+  const click = (code: string) => act(() => Array.from(root.querySelectorAll<HTMLElement>('tbody tr')).find(tr => tr.children[0]!.textContent === code)!.click());
   try {
-    view([a, b, c]);
-    assert.match(current()!, /^11 /);
-    pickRow('12');
-    assert.match(current()!, /^12 /);
-    // Unticking 11 shifts every position; the current code stays PP 12 instead of jumping to 13.
-    view([b, c]);
-    assert.match(current()!, /^12 /); assert.equal(selected(), '12');
-    view([a, b, c]);
-    assert.match(current()!, /^12 /); assert.equal(selected(), '12');
-    pickRow('13');
-    // Unticking 12 leaves 13 at position 1: it stays the current code.
-    view([a, c]);
-    assert.match(current()!, /^13 /); assert.equal(selected(), '13');
-    act(() => Array.from(root.querySelectorAll('button')).find(x => x.textContent === 'Open this code in Single')!.click());
-    assert.deepEqual(opened, ['13']);
-    // A picked code that leaves the queue falls back to the first open one.
-    view([a, b]);
-    assert.match(current()!, /^11 /);
-    pickRow('11');
-    // A picked row stays current even when it is done; Next code moves past the finished ones.
-    view([a, b, c], { [a.pageId!]: { status: 'previewed', note: 'Nothing was changed.', at: 1 } });
-    assert.match(current()!, /^11 /, 'the picked row is still 11 by id');
-    act(() => Array.from(root.querySelectorAll('button')).find(x => x.textContent === 'Next code')!.click());
-    assert.match(current()!, /^12 /);
-    assert.match(root.textContent!, /1 of 3 done/); assert.match(root.textContent!, /2 left/);
+    view([a, b, c], b.pageId!);
+    assert.equal(selected(), '12');
+    // Unticking 11 shifts every position; the open row stays PP 12 because it is kept by id.
+    view([b, c], b.pageId!); assert.equal(selected(), '12');
+    view([a, b, c], b.pageId!); assert.equal(selected(), '12');
+    view([a, c], b.pageId!); assert.equal(root.querySelector('tr.db-row--selected'), null);
+    click('13'); assert.deepEqual(opened, ['13']);
+    assert.equal(Array.from(root.querySelectorAll('button')).some(x => x.textContent === 'Skip'), false);
+    view([a, b, c], '', { [a.pageId!]: { status: 'previewed', note: 'Nothing was changed.', at: 1 }, [b.pageId!]: { status: 'attention', note: 'Needs review.', at: 1 } });
+    act(() => Array.from(root.querySelectorAll('button')).find(x => x.textContent === 'Skip')!.click());
+    assert.deepEqual(skipped, ['12'], 'only the flagged row offers Skip');
+    assert.deepEqual(opened, ['13'], 'Skip does not open the row');
+    assert.match(root.textContent!, /1 of 3 done/); assert.match(root.textContent!, /2 left/); assert.match(root.textContent!, /1 need attention/);
   } finally {
     act(() => render(null, root)); dom.window.close();
     for (const [key, descriptor] of previous) { if (descriptor) Object.defineProperty(globalThis, key, descriptor); else Reflect.deleteProperty(globalThis, key); }
@@ -952,10 +928,9 @@ async function batchListFixture(ticks: number[]) {
   f.click('Load PP catalogue');
   await f.resolve('FETCH_PP_CATALOG_INDEX_PAGE', page([{ ...row(1, ' 0049 '), name: '0049 — Mug' }, row(2, '50'), row(3, '365'), row(4, '429'), row(5, '77')]));
   for (const n of ticks) f.checkRow(n);
-  const tab = (text: string) => Array.from(f.root.querySelectorAll<HTMLElement>('[role="tab"]')).find(node => node.textContent!.startsWith(text))!;
-  const toBatch = () => act(() => tab('Batch').click());
+  const toBatch = () => {};
   const queue = () => queueStatus(f.root);
-  const select = (n: number) => act(() => f.root.querySelectorAll<HTMLElement>('tbody tr')[n]!.click());
+  const select = (n: number) => act(() => resultRows(f.root)[n]!.click());
   return { f, toBatch, queue, select };
 }
 
@@ -966,9 +941,9 @@ test('batch with the list read: three ticked codes previewed in turn end at "3 o
     const rows = [row(1, ' 0049 '), row(2, '50'), row(5, '77')];
     toBatch();
     assert.match(f.root.textContent!, /3 queued/); assert.match(f.root.textContent!, /0 of 3 done/);
-    assert.match(f.root.textContent!, /Mug/); assert.doesNotMatch(f.root.textContent!, /0049 — Mug/, 'the same-code prefix is dropped');
+    assert.match(f.root.textContent!, /Mug/); assert.doesNotMatch(resultRows(f.root).map(tr => tr.textContent).join(' '), /0049 — Mug/, 'the same-code prefix is dropped');
     for (let i = 0; i < 3; i++) {
-      f.click('Open this code in Single');
+      openRow(f.root, [' 0049 ', '50', '77'][i]!);
       // The list is read once, for the first code; the others find their record in it.
       if (i === 0) await f.resolve('READ_PP_LIST', listReply(items));
       assert.equal(f.pending.filter(p => p.message.type === 'READ_PP_LIST').length, 1, 'one list read for the whole batch');
@@ -986,12 +961,9 @@ test('batch with the list read: three ticked codes previewed in turn end at "3 o
 test('batch with the list read: several records, a protected code and a missing record are marked "Needs attention" with the reason', async () => {
   const { f, toBatch, queue, select } = await batchListFixture([2, 3, 4]);
   try {
-    toBatch();
-    f.click('Open this code in Single');
+    openRow(f.root, '365');
     await f.resolve('READ_PP_LIST', listReply(listItems()));
-    toBatch(); select(1); f.click('Open this code in Single');
-    toBatch(); select(2); f.click('Open this code in Single');
-    toBatch();
+    openRow(f.root, '429'); openRow(f.root, '77');
     assert.deepEqual(queue().map(entry => entry[1]), ['Needs attention', 'Needs attention', 'Needs attention']);
     assert.match(f.root.textContent!, /PP 365 has 2 Magento records/);
     assert.match(f.root.textContent!, /Refused: PP429 is protected/);
@@ -1004,13 +976,11 @@ test('batch with the list read: several records, a protected code and a missing 
 test('batch with the list read: an attention code whose block is cleared and then previewed becomes "Previewed" and counts as done', async () => {
   const { f, toBatch, queue } = await batchListFixture([2]);
   try {
-    toBatch(); f.click('Open this code in Single');
+    openRow(f.root, '365');
     await f.resolve('READ_PP_LIST', listReply(listItems()));
-    toBatch();
     assert.deepEqual(queue().map(entry => entry[1]), ['Needs attention']); assert.match(f.root.textContent!, /0 of 1 done/);
     // The duplicate record is gone from the list: one record is left for 365.
     const fixed = listItems().filter(item => !JSON.stringify(item).includes('PP0365_Bag copy'));
-    f.click('Open this code in Single');
     f.click('Read the Magento list again'); await f.resolve('READ_PP_LIST', listReply(fixed), 1);
     f.click('Preview selected PP');
     await f.resolve('READ_PP_LIST', listReply(fixed), 2);
@@ -1025,11 +995,10 @@ test('batch with the list read: an attention code whose block is cleared and the
 test('batch with the list read: skipping an attention code counts it as skipped', async () => {
   const { f, toBatch, queue } = await batchListFixture([2, 4]);
   try {
-    toBatch(); f.click('Open this code in Single');
+    openRow(f.root, '365');
     await f.resolve('READ_PP_LIST', listReply(listItems()));
-    toBatch();
     assert.equal(queue()[0]![1], 'Needs attention');
-    f.click('Skip this code');
+    f.click('Skip');
     assert.deepEqual(queue().map(entry => entry[1]), ['Skipped', 'Waiting']);
     assert.match(f.root.textContent!, /1 of 2 done \(1 skipped\)/);
   } finally { f.close(); }
@@ -1039,12 +1008,13 @@ test('batch Preview all: one list read, each code in turn, 868 stops with its re
   const { f, toBatch, queue } = await batchListFixture([0, 1, 2]);
   try {
     toBatch();
-    f.click('Preview all');
+    f.click('Preview ticked (3)');
     assert.equal(f.pending.filter(p => p.message.type === 'READ_PP_LIST').length, 1);
     await f.resolve('READ_PP_LIST', listReply(listItems()));
     // Sequential: the second code is not asked for before the first one is answered.
     assert.equal(f.pending.filter(p => p.message.type === 'FETCH_PP_PREVIEW_CATALOG').length, 1);
     assert.match(f.root.textContent!, /Previewing 1 of 3/);
+    assert.equal(f.root.querySelector('details.db-pick')!.textContent!.includes('Change selection'), true, 'the long list folds when a run starts');
     await f.resolve('FETCH_PP_PREVIEW_CATALOG', desired(row(1, ' 0049 ')), 0);
     assert.equal(f.pending.filter(p => p.message.type === 'FETCH_PP_PREVIEW_CATALOG').length, 2);
     await f.resolve('FETCH_PP_PREVIEW_CATALOG', desired(row(2, '50')), 1);
@@ -1055,12 +1025,15 @@ test('batch Preview all: one list read, each code in turn, 868 stops with its re
     assert.match(f.root.textContent!, /2 of 3 done/);
     const headers = Array.from(f.root.querySelectorAll('thead th')).map(th => th.textContent);
     for (const name of ['Missing', 'Present', 'Needs review', 'Extras', 'Verdict']) assert.ok(headers.includes(name), name);
-    const first = f.root.querySelectorAll('tbody tr')[0]!;
-    assert.equal(first.children[5]!.textContent, '0'); assert.match(first.children[9]!.textContent!, /no comparison/);
+    const first = resultRows(f.root)[0]!;
+    assert.equal(first.children[4]!.textContent, '0'); assert.match(first.children[8]!.textContent!, /no comparison/);
     assert.ok(Array.from(first.querySelectorAll('button')).some(b => b.textContent === 'Open'));
-    // Open shows the code in Single, which previews it from the same fresh list.
-    act(() => Array.from(first.querySelectorAll('button')).find(b => b.textContent === 'Open')!.click());
-    assert.match(f.root.textContent!, /Pick a Notion PP/);
+    // A click on the row opens that PP: its full preview is shown from the same fresh list, with one Notion read.
+    act(() => first.click());
+    await f.resolve('FETCH_PP_PREVIEW_CATALOG', desired(row(1, ' 0049 ')), 2);
+    assert.match(f.root.textContent!, /Magento record 49 · matched by label/);
+    assert.equal(f.pending.filter(p => p.message.type === 'READ_PP_LIST').length, 1, 'the cached list is reused');
+    assert.equal(resultRows(f.root)[0]!.getAttribute('aria-current'), 'true');
     f.noWrites();
   } finally { f.close(); }
 });
@@ -1069,7 +1042,7 @@ test('batch Preview all: a signed-out list ends the run once, flags nothing, and
   const { f, toBatch, queue } = await batchListFixture([0, 1, 2]);
   try {
     toBatch();
-    f.click('Preview all');
+    f.click('Preview ticked (3)');
     await f.resolve('READ_PP_LIST', respond(listRead([{ status: 200, contentType: 'text/html', redirected: false, parseError: true }]), 1));
     assert.equal(f.pending.filter(p => p.message.type === 'READ_PP_LIST').length, 1, 'no read per code');
     assert.equal(f.pending.some(p => p.message.type === 'FETCH_PP_PREVIEW_CATALOG'), false);
@@ -1078,11 +1051,29 @@ test('batch Preview all: a signed-out list ends the run once, flags nothing, and
   } finally { f.close(); }
 });
 
+test('merged page: a click-preview adds its row to the results, and a blocked click adds a flagged row with Skip', async () => {
+  const { f, queue } = await batchListFixture([]);
+  try {
+    assert.deepEqual(queue(), []);
+    f.pickRow(0);
+    await f.resolve('READ_PP_LIST', listReply(listItems()));
+    await f.resolve('FETCH_PP_PREVIEW_CATALOG', desired(row(1, ' 0049 ')));
+    assert.deepEqual(queue(), [[' 0049 ', 'Previewed']]);
+    assert.match(f.root.textContent!, /Change PP/);
+    f.pickRow(2); await f.flush();
+    assert.deepEqual(queue(), [[' 0049 ', 'Previewed'], ['365', 'Needs attention']]);
+    assert.match(f.root.textContent!, /PP 365 has 2 Magento records/);
+    f.click('Skip');
+    assert.deepEqual(queue().map(e => e[1]), ['Previewed', 'Skipped']);
+    f.noWrites();
+  } finally { f.close(); }
+});
+
 test('batch Preview all: Stop halts the run before the next code', async () => {
   const { f, toBatch, queue } = await batchListFixture([0, 1]);
   try {
     toBatch();
-    f.click('Preview all');
+    f.click('Preview ticked (2)');
     await f.resolve('READ_PP_LIST', listReply(listItems()));
     f.click('Stop');
     await f.resolve('FETCH_PP_PREVIEW_CATALOG', desired(row(1, ' 0049 ')), 0);

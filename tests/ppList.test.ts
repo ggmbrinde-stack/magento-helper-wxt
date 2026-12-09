@@ -272,7 +272,7 @@ function chromeStub(t: { after: (fn: () => void) => void }, tabs: unknown[], res
   globals.chrome = {
     runtime: { getURL: () => 'chrome-extension://fixture/dashboard.html' },
     tabs: { query: async () => tabs },
-    scripting: { executeScript: async (details: unknown) => { injected.push(details); return [{ result: results.shift() }]; } },
+    scripting: { executeScript: async (details: any) => { injected.push(details); if (results[0] === 'throw') { results.shift(); throw new Error('The tab was discarded'); } return [{ result: results.shift() }]; } },
   };
   t.after(() => { globals.chrome = old; globals.fetch = oldFetch; });
   return injected;
@@ -308,6 +308,29 @@ test('background: a tab without the list address moves on to the next one', asyn
   const injected = chromeStub(t, [tab(2, `${ADMIN}/dashboard/index/key/${FAKE_KEY}/`), tab(5, `${ADMIN}/sales/key/${FAKE_KEY}/`)],
     [{ state: 'no-key', pages: [] }, { state: 'no-key', pages: [] }]);
   assert.equal((await readPpList(false)).status, 'no-key'); assert.equal(injected.length, 2);
+});
+
+test('background: a tab whose injection throws is skipped and the next tab is read', async t => {
+  const injected = chromeStub(t, [tab(3, `${ADMIN}/toogas_attributesetcustomoptions/attributesetcustomoptions/index/key/${FAKE_KEY}/`), tab(5, `${ADMIN}/sales/key/${FAKE_KEY}/`)],
+    ['throw', listRead([okPage(strip([listItem(42, 'AS>PP0042')]))])]);
+  assert.equal((await readPpList(false)).status, 'ok'); assert.equal(injected.length, 2);
+});
+
+test('background: every tab throwing gives the asleep reason, and a discarded tab is never injected', async t => {
+  const injected = chromeStub(t, [tab(3, `${ADMIN}/toogas_attributesetcustomoptions/attributesetcustomoptions/index/key/${FAKE_KEY}/`), tab(5, `${ADMIN}/sales/key/${FAKE_KEY}/`)], ['throw', 'throw']);
+  const response = await readPpList(false);
+  assert.equal(response.status, 'unavailable'); assert.match(response.reason, /asleep or still loading/); assert.equal(injected.length, 2);
+  const sleeping = chromeStub(t, [{ ...tab(3, `${ADMIN}/sales/key/${FAKE_KEY}/`, 'unloaded'), discarded: true }], []);
+  const again = await readPpList(false);
+  assert.equal(sleeping.length, 0); assert.match(again.reason, /asleep or still loading/);
+});
+
+test('background: the only admin tab asleep or loading gives the asleep reason, never "open a page", and is not injected', async t => {
+  for (const status of ['unloaded', 'loading']) {
+    const injected = chromeStub(t, [{ ...tab(3, `${ADMIN}/sales/key/${FAKE_KEY}/`, status), discarded: status === 'unloaded' }], []);
+    const response = await readPpList(false);
+    assert.equal(response.status, 'unavailable'); assert.match(response.reason, /asleep or still loading/); assert.equal(injected.length, 0);
+  }
 });
 
 test('router: READ_PP_LIST answers only the extension dashboard', async t => {

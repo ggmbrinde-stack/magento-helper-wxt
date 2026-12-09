@@ -56,12 +56,15 @@ async function ppPreviewFromList(row: PpCatalogIndexRow, problem: string | null 
   const snapshot = ppListSnapshot(record, labelEntries, readAt);
   return { kind: 'ok', desired, record, snapshot, status: snapshot.status === 'ok' ? 'ok' : 'partial', readAt, host: list.host, reason: list.reason };
 }
+/** Which side was read only partly, in plain words; empty when both were complete. */
+const ppPartialNote = (magento: boolean, notion: boolean): string => magento && notion ? 'Magento and Notion read partly' : magento ? 'Magento read partly' : notion ? 'Notion read partly' : '';
+const batchSummaryOf = (summary: ReturnType<typeof ppSummarize>): PpBatchSummary => ({ missing: summary.plan?.add ?? 0, present: summary.plan?.present ?? 0, review: summary.plan?.review ?? 0,
+  extras: summary.unclaimed.length, verdictOk: summary.verdict.ok, verdictText: summary.verdict.text });
 interface PreviewRequest { id: string; stopped: boolean; cancellation?: Promise<PpFreshFormResponse | null> }
 
 export function PpPreview() {
   const [index, setIndex] = useState<PpIndexLoad>(PP_NOT_LOADED);
   const [loading, setLoading] = useState(false), [filter, setFilter] = useState('');
-  const [mode, setMode] = useState<'single' | 'batch'>('single');
   const [checked, setChecked] = useState<string[]>([]), [activeId, setActiveId] = useState('');
   const [entityId, setEntityId] = useState(''), [paired, setPaired] = useState(false);
   const [referenceSource, setReferenceSource] = useState<PpReferenceSource>('options-grid');
@@ -302,8 +305,7 @@ export function PpPreview() {
       completed = true;
       setResult({ desired, current: response });
       if (['ok', 'partial'].includes(response.status)) {
-        rememberPreview(batchId, response.status === 'partial' || desired.status === 'partial'
-          ? 'Incomplete coverage. Nothing was changed.' : 'Nothing was changed.');
+        rememberPreview(batchId, ppPartialNote(response.status === 'partial', desired.status === 'partial'));
       }
       setNotice(referenceSource === 'current-draft' ? 'Manual pairing only. This is the open draft, with unsaved edits. Source changes need a new preview.' : 'Manual pairing only. Fresh form load, not a saved-server snapshot. Source changes need a new preview.');
     } catch {
@@ -383,15 +385,20 @@ export function PpPreview() {
       }
       const out = await ppPreviewFromList(row, problem, use, labelsFor(use), current);
       if (!out || !current()) return;
-      if (out.kind === 'blocked' || out.kind === 'failed') { setConfirmedId(''); setConfirmedLabel(''); setNotice(out.reason); return; }
+      if (out.kind === 'blocked' || out.kind === 'failed') {
+        setConfirmedId(''); setConfirmedLabel(''); setNotice(out.reason);
+        // A code the list cannot preview gets a flagged row with the reason (never over a finished one).
+        if (out.kind === 'blocked' && row.pageId) { const id = row.pageId; setBatchSummaries(previous => { const next = { ...previous }; delete next[id]; return next; }); setBatchResults(previous => { const next = ppAttentionResult(previous[id], out.reason, Date.now()); return next ? { ...previous, [id]: next } : previous; }); }
+        return;
+      }
       if (out.kind === 'notion') { setResult({ desired: out.desired }); setNotice(out.reason); return; }
       // With Apply and Save on, the record the operator confirmed must still be the one found.
       if (!writesOff && ppConfirmedChanged(confirmedId, confirmedLabel, out.record)) { setConfirmedId(''); setConfirmedLabel(''); setNotice('The Magento list changed for this PP. Confirm the record again.'); return; }
       setEntityId(out.record.entityId);
+      if (row.pageId) { const id = row.pageId; const sum = ppSummarize(out.desired, out.status, out.snapshot); setBatchSummaries(previous => ({ ...previous, [id]: batchSummaryOf(sum) })); }
       setResult({ desired: out.desired, current: { source: 'magento-options-list', requestId: crypto.randomUUID(), entityId: out.record.entityId, status: out.status,
         reason: out.reason, cleanup: 'not-created', host: out.host, readAt: out.readAt, snapshot: out.snapshot } });
-      rememberPreview(row.pageId, out.status === 'partial' || out.desired.status === 'partial'
-        ? 'Incomplete coverage. Nothing was changed.' : 'Nothing was changed.');
+      rememberPreview(row.pageId, ppPartialNote(out.status === 'partial', out.desired.status === 'partial'));
       setNotice('Magento list (saved data) and Notion read now. Previewing changes nothing.');
     } catch { if (current()) setNotice('Preview failed. Retry.'); }
     finally { if (listJob.current === job) { listJob.current = null; if (mounted.current) { setBusy(false); setListing(false); } } }
@@ -404,7 +411,8 @@ export function PpPreview() {
     const job = { stopped: false }; runJob.current = job;
     let done = 0; let endNote = '';
     const alive = (): boolean => mounted.current && !job.stopped;
-    setBatchSummaries({});
+    setPickerOpen(false);
+    setBatchSummaries(previous => { const next = { ...previous }; for (const row of queue) delete next[row.pageId!]; return next; });
     setRun({ running: true, done: 0, total: queue.length, current: queue[0]!.code, note: '' });
     try {
       let use: PpListResponse | null = ppListFresh(list) ? list : null;
@@ -422,9 +430,8 @@ export function PpPreview() {
         const id = row.pageId!;
         if (out.kind === 'ok') {
           const summary = ppSummarize(out.desired, out.status, out.snapshot);
-          setBatchSummaries(previous => ({ ...previous, [id]: { missing: summary.plan?.add ?? 0, present: summary.plan?.present ?? 0, review: summary.plan?.review ?? 0,
-            extras: summary.unclaimed.length, verdictOk: summary.verdict.ok, verdictText: summary.verdict.text } }));
-          rememberPreview(id, out.status === 'partial' || out.desired.status === 'partial' ? 'Incomplete coverage. Nothing was changed.' : 'Nothing was changed.');
+          setBatchSummaries(previous => ({ ...previous, [id]: batchSummaryOf(summary) }));
+          rememberPreview(id, ppPartialNote(out.status === 'partial', out.desired.status === 'partial'));
         } else {
           setBatchSummaries(previous => { const next = { ...previous }; delete next[id]; return next; });
           setBatchResults(previous => ppAttentionResult(previous[id], out.reason, Date.now()) ? { ...previous, [id]: ppAttentionResult(previous[id], out.reason, Date.now())! } : previous);
@@ -441,7 +448,6 @@ export function PpPreview() {
   const setRow = (row: PpCatalogIndexRow, value: boolean): void => {
     if (!row.pageId) return;
     setChecked(previous => value ? [...new Set([...previous, row.pageId!])] : previous.filter(id => id !== row.pageId));
-    setBatchSummaries(previous => { const next = { ...previous }; delete next[row.pageId!]; return next; });
   };
   const rememberBatch = (pageId: string | null | undefined, status: PpBatchStatus, note: string): void => {
     if (!pageId) return;
@@ -670,46 +676,21 @@ export function PpPreview() {
       return { ...previous, [id]: { status: 'attention', note: batchBlock, at: Date.now() } };
     });
   }, [chosen?.pageId, batchBlock]);
-  // The batch queue is the checked catalogue selection, in catalogue order.
-  const batchRows = index.rows.filter(row => row.pageId && checked.includes(row.pageId));
-  // One progress line per tab: where the current single PP stands, and how much of the batch is
-  // saved. Both read the same per-code result map, so the two tabs never disagree.
-  const singleStatus = saveState.response?.status === 'saved' ? 'Saved'
-    : saveState.response ? 'Save ' + saveState.response.status
-      : applyState.response && ['applied', 'partial'].includes(applyState.response.status) ? 'Applied, unsaved'
-        : plan ? 'Previewed' : result ? 'Read only' : 'No preview';
-  // Skipped codes count as done; with Apply and Save off, a previewed code is as far as one can go.
-  const batchCounts = ppBatchCounts(batchRows.map(row => row.pageId ? batchResults[row.pageId]?.status : undefined));
+  // The results table: the ticked codes plus every code a click or a run previewed or flagged.
+  const batchRows = index.rows.filter(row => row.pageId && (checked.includes(row.pageId) || batchResults[row.pageId] || batchSummaries[row.pageId]));
+  const tickedCount = checked.length;
   return <div class="db-stack">
     <p class="db-note">{writesOff ? PP_WRITES_OFF_NOTE : 'Previewing changes nothing. Apply and Save need your confirmation.'}</p>
-    <div class="db-tabs" role="tablist" aria-label="PP Preview progress">
-      <button type="button" role="tab" aria-selected={mode === 'single'} class="db-tab" onClick={() => setMode('single')}>Single <span class="db-pill">{singleStatus}</span></button>
-      <button type="button" role="tab" aria-selected={mode === 'batch'} class="db-tab" onClick={() => setMode('batch')}>Batch <span class="db-pill">{batchCounts.label}</span></button>
-    </div>
-    {mode === 'batch' ? <PpBatchWork rows={batchRows} results={batchResults} summaries={batchSummaries} run={run}
-      onPreviewAll={() => void previewAll()} onStop={() => { if (runJob.current) runJob.current.stopped = true; }} onBrowse={() => setMode('single')}
-      onOpen={row => {
-        if (!row.pageId) return;
-        // Keeps the address source and tab; the entity ID, pairing and old result belong to the
-        // previous code and are cleared, so the connection is checked again for the new ID.
-        pickRecord(row.pageId);
-        setMode('single');
-      }}
-      onSkip={row => {
-        if (!row.pageId) return;
-        setBatchResults(previous => ({ ...previous, [row.pageId!]: { status: 'skipped',
-          note: 'Skipped by the operator.', at: Date.now() } }));
-      }} /> : <>
     <section class="db-card">
       <h2><span class="db-step">1</span>Pick a Notion PP</h2>
-      <p class="db-note">Load the list, click a PP. Tick rows for Batch.</p>
+      <p class="db-note">Load the list and click a PP to preview it, or tick PPs and press Preview ticked.</p>
       <details class="db-disclosure"><summary aria-label="How this works and its limits" title="How this works and its limits">?</summary>
         <ul class="db-pp-list">
           <li>Magento list (default): reads the saved PP list from any open Magento admin tab. Exactly one record per code, which you confirm once.</li>
           <li>Options Grid reads only rows already loaded. Filter and page it yourself; freshness is not verified.</li>
           <li>Exact-record: keep one edit tab open for the entity. Only its address is copied, privately, to a fresh helper. Your draft is never read or reloaded.</li>
           <li>Current draft: select the open edit tab. Unsaved edits are read. The tab is never navigated, reloaded or closed.</li>
-          <li>Opening a Batch code keeps the Magento list; confirm its record again for each code. The old read starts a different code without entity ID, pairing or check.</li>
+          <li>Clicking a result row previews that PP again from the same Magento list read.</li>
           <li>A ready address proves the tab and the entity ID only, not a business-code match.</li>
           <li>Search filters the list, not the exact code used for lookup. Digits match the exact code only.</li>
           <li>Uniqueness is certain only once the catalogue is complete; the detail lookup rechecks it.</li>
@@ -721,9 +702,15 @@ export function PpPreview() {
         {loading ? <button type="button" class="db-btn" onClick={stopLoad}>Stop catalogue load</button> : null}
         <span class={'db-pill db-pill--' + catalogueTone} role="status" aria-live="polite">{ppCatalogueStatus(index, loading)}</span>
       </div>
+      <div class="db-actions">
+        <button type="button" class="db-btn db-btn--primary" disabled={!tickedCount || !!run?.running || readMode !== 'list'} onClick={() => void previewAll()}>{'Preview ticked (' + tickedCount + ')'}</button>
+        {run?.running ? <button type="button" class="db-btn" onClick={() => { if (runJob.current) runJob.current.stopped = true; }}>Stop</button> : null}
+      </div>
+      {tickedCount > PP_BATCH_RUN_CAP ? <p class="db-warn">{tickedCount} PPs are ticked; one run previews the first {PP_BATCH_RUN_CAP}.</p> : null}
+      {run ? <p class="db-meta" role="status" aria-live="polite">{run.running ? 'Previewing ' + Math.min(run.done + 1, run.total) + ' of ' + run.total + (run.current ? ' · ' + run.current : '') : run.note + ' ' + run.done + ' of ' + run.total + ' checked.'}</p> : null}
       {ppCatalogueReason(index, loading) ? <p class={index.coverage === 'error' ? 'db-warn' : 'db-note'} role={index.coverage === 'error' ? 'alert' : 'status'}>{index.reason}</p> : null}
       <details class="db-disclosure db-pick" open={pickerOpen} onToggle={event => setPickerOpen((event.currentTarget as HTMLDetailsElement).open)}>
-        <summary>{chosen ? 'PP ' + chosen.code + ' · ' + ppTitleWithoutCode(chosen.name, chosen.code) + ' (Change PP)' : 'Choose a PP'}</summary>
+        <summary>{run && (run.running || !chosen) ? tickedCount + ' ticked (Change selection)' : chosen ? 'PP ' + chosen.code + ' · ' + ppTitleWithoutCode(chosen.name, chosen.code) + ' (Change PP)' : 'Choose a PP'}</summary>
       <label class="db-field"><span>Search loaded codes or titles</span><input value={filter} onInput={event => setFilter(event.currentTarget.value)} /></label>
       <p class="db-meta">{chosen ? 'Picked ' + chosen.code : 'None picked'} · {checked.length} ticked for Batch{search.matches > visible.length ? ` · showing the first ${visible.length} of ${search.matches}; narrow the search to see the rest` : ''}{searchHint ? ' · ' + searchHint : ''}</p>
       {index.rows.length && index.coverage !== 'complete' ? <p class="db-note">Not yet checked (catalogue incomplete): a code may still repeat.</p> : null}
@@ -766,6 +753,9 @@ export function PpPreview() {
         : visible.length === 0 ? <p class="db-empty">No loaded record matches this search.</p> : null}
       </details>
     </section>
+    <PpBatchWork rows={batchRows} results={batchResults} summaries={batchSummaries} openId={activeId}
+      onOpen={row => { if (row.pageId) pickRecord(row.pageId); }}
+      onSkip={row => { if (row.pageId) setBatchResults(previous => ({ ...previous, [row.pageId!]: { status: 'skipped', note: 'Skipped by the operator.', at: Date.now() } })); }} />
     {readMode === 'form' ? <>
     <section class="db-card">
       <h2><span class="db-step">2</span>Point at Magento</h2>
@@ -1093,6 +1083,5 @@ export function PpPreview() {
       </details> : null}
       {draft ? <details><summary>Show raw Magento snapshot</summary><pre class="db-pp-data">{show(draft)}</pre></details> : null}
     </section>
-    </>}
   </div>;
 }
