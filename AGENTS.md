@@ -82,7 +82,8 @@ Current version: **0.2.1** (`package.json`, which also drives the manifest and t
   A batch (user decision 2026-12-09) runs the same single copy for each ticked PP, one after another,
   after one confirmation of the whole from-to list; every row is pre-checked first, and the batch
   stops at the first failure.
-  Off (`PP_COPY_ENABLED = false`) until a live test on throwaway codes passes.
+  On in `experimental` (`PP_COPY_ENABLED = true`, user decision 2026-12-09, after live tests on
+  throwaway codes passed); taking it to `main` needs the user's separate yes at release.
 - **Category tree:** keep the real `Default Category` root checked and enabled.
 - **Diagnostics** (`scripts/diag-*`, `probe-*`, `check-*live*`) must not save or change Magento data.
 - **Notion writes:** Notion calls run only in background code. Listing Errors is create-only, deduped

@@ -1,14 +1,16 @@
 // Copy PP to a new code: pre-checks, refusals, the confirm gate, the new record by id diff, the read
 // back, and the stop-on-failure path, with a stubbed helper tab. Fixture keys are fake.
 import test from 'node:test';
+import { readFileSync } from 'node:fs';
 import assert from 'node:assert/strict';
 import type { PpCopyPlan, PpListResponse } from '../src/core/messages';
 import type { PpListPage } from '../src/entrypoints/background/ppList';
 import { readPpListInPage } from '../src/entrypoints/background/ppList';
 import { PP_COPY_BATCH_CAP, ppCopyBatchLost, ppCopyBatchPlan, ppCopyLeftovers, ppCopyMessageId, ppCopyNewRecord, ppCopyPlan, ppCopyPrefill, ppCopyReadBack, ppCopySamePlan, ppCopySetIds } from '../src/entrypoints/background/ppCopyPlan';
-import { copyPp, copyPpBatch, runPpCopy, ppCopyBatchSettled, ppCopyBatchStatus, ppCopyTiming, startPpCopyBatch } from '../src/entrypoints/background/ppCopy';
+import { copyPpBatch, runPpCopy, ppCopyBatchSettled, ppCopyBatchStatus, ppCopyTiming, startPpCopyBatch } from '../src/entrypoints/background/ppCopy';
 import { PpCopyBatch, ppCopyBatchTiming } from '../src/dashboard/sections/ui/PpCopyBatch';
-import { h, render } from 'preact';
+import { h, options, render } from 'preact';
+import { PP_COPY_ENABLED } from '../src/shared/flags';
 import { fillPpCopyForm, fillPpSetForm, followPpListAction, goPpSetAdd } from '../src/page/features/pp-scan/copy';
 import { pressPpSave, readPpSaveOutcome } from '../src/page/features/pp-scan/save';
 import { readPpReadiness } from '../src/page/features/pp-scan/readiness';
@@ -93,7 +95,6 @@ test('copy gate: off flag, confirm and plan are refused before any tab call', as
   let touched = 0;
   globals.chrome = new Proxy({}, { get: () => { touched++; return undefined; } });
   t.after(() => { globals.chrome = old; });
-  assert.equal((await copyPp('r1', planFor(), true)).status, 'off');
   const unconfirmed = await runPpCopy('r2', planFor(), false);
   assert.equal(unconfirmed.status, 'refused'); assert.match(unconfirmed.reason, /confirmation/);
   assert.equal((await runPpCopy('r3', { ...planFor(), title: 7 }, true)).status, 'refused');
@@ -352,14 +353,13 @@ test('copy run: one copy at a time', async t => {
   assert.equal(third.status, 'refused'); assert.doesNotMatch(third.reason, /Another copy is running/, 'the lock is released'); assert.match(third.reason, /Magento list is not usable/);
 });
 
-test('router: COPY_PP answers only the extension dashboard', async t => {
-  const globals = globalThis as Record<string, unknown>, old = globals.chrome;
-  let touched = 0;
-  globals.chrome = new Proxy({}, { get: (_target, key) => { if (key === 'runtime') return { getURL: () => 'chrome-extension://fixture/dashboard.html' }; touched++; return undefined; } });
-  t.after(() => { globals.chrome = old; });
-  const response: any = await new Promise(resolve => handleUiMessage({ type: 'COPY_PP', requestId: 'x', plan: planFor(), confirm: true } as any,
-    { senderUrl: `${ADMIN}/dashboard/`, sendResponse: resolve } as any));
-  assert.equal(response.status, 'refused'); assert.equal(response.source, 'magento-pp-copy'); assert.equal(touched, 0);
+test('router: COPY_PP is no longer answered (a single copy is a batch of one row)', () => {
+  let answered = false;
+  const handled = handleUiMessage({ type: 'COPY_PP', requestId: 'x', plan: planFor(), confirm: true } as any,
+    { senderUrl: 'chrome-extension://fixture/dashboard.html', sendResponse: () => { answered = true; } } as any);
+  assert.equal(handled, false); assert.equal(answered, false);
+  const source = readFileSync('src/entrypoints/background/routers/ui.ts', 'utf8'); // bundled tests run from the repo root
+  assert.doesNotMatch(source, /'COPY_PP'|copyPp\(/);
 });
 
 // The injected page steps against a jsdom page.
@@ -516,15 +516,6 @@ test('copy run: a late Add navigation that lands on the form goes on with one se
   assert.equal(calls.filter(call => call === 'fillSet@main').length, 1);
 });
 
-test('router: COPY_PP takes the dashboard tab from the sender, never from the message', async () => {
-  const { handleUiMessage } = await import('../src/entrypoints/background/routers/ui');
-  const refused: any = await new Promise(resolve => handleUiMessage({ type: 'COPY_PP', requestId: 'x', plan: planFor(), confirm: true },
-    { senderUrl: `${ADMIN}/catalog/product_set/index/`, senderFrameId: 0, senderTabId: 4, sendResponse: resolve } as any));
-  assert.equal(refused.status, 'refused');
-  const source = (await import('node:fs')).readFileSync('src/entrypoints/background/routers/ui.ts', 'utf8'); // bundled tests run from the repo root
-  assert.match(source, /copyPp\(requestId, message\.plan, message\.confirm, ctx\.senderTabId\)/);
-});
-
 // Duplicate redirects to the copy's edit page (live r3 run); `landOn` is the id in that address.
 function duplicateSteps(plan: PpCopyPlan, landOn: number | 'grid') {
   const gridAt = `${ADMIN}/toogas_attributesetcustomoptions/attributesetcustomoptions/index/key/${FAKE_KEY}/`;
@@ -636,7 +627,8 @@ test('batch gate: off flag, confirmation and an incomplete list are refused befo
   globals.chrome = new Proxy({}, { get: () => { touched++; return undefined; } });
   t.after(() => { globals.chrome = old; });
   const plans = batchPlans(['661', '945']);
-  assert.equal((await copyPpBatch('b0', plans, true)).status, 'off');
+  const gate = await copyPpBatch('b0', plans, false);
+  if (PP_COPY_ENABLED) assert.match(gate.reason, /confirmation of the whole list/); else assert.equal(gate.status, 'off');
   const stub = stubCopy();
   assert.match((await startPpCopyBatch('b1', plans, false, undefined, stub.copy)).reason, /confirmation of the whole list/);
   assert.equal((await startPpCopyBatch('b2', [], true, undefined, stub.copy)).status, 'refused');
@@ -731,42 +723,28 @@ test('router: COPY_PP_BATCH and its status read answer only the extension dashbo
   assert.match(text, /copyPpBatch\(requestId, message\.plans, message\.confirm, ctx\.senderTabId\)/);
 });
 
-test('batch panel: empty, rows from the ticks, blocked rows, then the summary with Copy off', async t => {
-  // @ts-expect-error - untyped transitive dependency
-  const { JSDOM } = await import('jsdom');
-  const dom = new JSDOM('<!doctype html><body><div id="root"></div></body>', { url: 'https://fixture.test/dashboard.html' });
-  const globals = globalThis as Record<string, unknown>, saved: Record<string, unknown> = {};
-  const keys = ['window', 'document', 'Event', 'HTMLElement', 'Node'];
-  for (const key of [...keys, 'chrome']) saved[key] = globals[key];
-  for (const key of keys) globals[key] = dom.window[key];
-  const sent: string[] = [];
-  globals.chrome = { runtime: { sendMessage: async (message: { type: string }) => { sent.push(message.type); return listOf(batchItems()); } } };
-  const root = dom.window.document.getElementById('root');
-  t.after(() => { render(null, root); for (const key of Object.keys(saved)) globals[key] = saved[key]; dom.window.close(); });
-  const flush = async () => { for (let i = 0; i < 20; i++) await new Promise(resolve => setTimeout(resolve, 0)); };
-  const text = () => root.textContent as string;
-  const type = (label: string, value: string) => {
-    const input = root.querySelector(`input[aria-label="${label}"]`);
-    input.value = value; input.dispatchEvent(new dom.window.Event('input', { bubbles: true }));
-  };
-  const button = (name: string) => [...root.querySelectorAll('button')].find((item: any) => item.textContent.startsWith(name)) as any;
-  render(h(PpCopyBatch, { onPreview: () => '', ticked: [] }), root); await flush();
-  assert.match(text(), /No rows yet/);
-  render(h(PpCopyBatch, { onPreview: () => '', ticked: ['661', '429'] }), root); await flush();
-  assert.equal(root.querySelectorAll('tbody tr').length, 2);
-  type('New code for PP661', '945'); type('New code for PP429', '946'); await flush();
-  button('Check the rows').click(); await flush();
-  assert.match(text(), /Blocked: fix the rows/); assert.match(text(), /PP429 is protected/);
-  assert.equal(button('Copy '), undefined);
-  render(h(PpCopyBatch, { onPreview: () => '', ticked: ['661', '70'] }), root); await flush();
-  type('New code for PP70', '946'); await flush();
-  button('Check the rows').click(); await flush();
-  assert.match(text(), /Every row passed/);
-  assert.match(text(), /PP661 to PP945: set AS>PP0945_Caneca/); assert.match(text(), /PP70 to PP946: set AS>PP0946_Pen 70/);
-  assert.match(text(), /switched off/);
-  assert.equal(button('Copy 2 PPs').disabled, true);
-  assert.deepEqual(sent.filter(type => type === 'READ_PP_LIST'), ['READ_PP_LIST', 'READ_PP_LIST']);
-  assert.equal(sent[0], 'READ_PP_COPY_BATCH');
+test('batch panel: empty, rows from the ticks, blocked rows, then the summary and one confirmation', async t => {
+  const ui = await panel(t, () => listOf(batchItems()));
+  await ui.show([]);
+  assert.match(ui.text(), /No rows yet/);
+  await ui.show(['661', '429']);
+  assert.equal(ui.root.querySelectorAll('tbody tr').length, 2);
+  ui.type('New code for PP661', '945'); ui.type('New code for PP429', '946'); await ui.flush();
+  ui.button('Check the rows').click(); await ui.flush();
+  assert.match(ui.text(), /Blocked: fix the rows/); assert.match(ui.text(), /PP429 is protected/);
+  assert.equal(ui.button('Copy '), undefined);
+  await ui.show(['661', '70']);
+  ui.type('New code for PP70', '946'); await ui.flush();
+  ui.button('Check the rows').click(); await ui.flush();
+  assert.match(ui.text(), /Every row passed/);
+  assert.match(ui.text(), /PP661 to PP945: set AS>PP0945_Caneca/); assert.match(ui.text(), /PP70 to PP946: set AS>PP0946_Pen 70/);
+  assert.equal(/switched off/.test(ui.text()), !PP_COPY_ENABLED);
+  assert.equal(ui.button('Copy 2 PPs').disabled, true); // until the whole list is confirmed
+  const confirm = ui.root.querySelector('label.db-pair input');
+  confirm.click(); await ui.flush();
+  assert.equal(ui.button('Copy 2 PPs').disabled, !PP_COPY_ENABLED);
+  assert.deepEqual(ui.sent.filter(type => type === 'READ_PP_LIST'), ['READ_PP_LIST', 'READ_PP_LIST']);
+  assert.equal(ui.sent[0], 'READ_PP_COPY_BATCH');
 });
 
 const ppCopyBatchStatusNone = { source: 'magento-pp-copy-batch', requestId: '', status: 'none', reason: 'No batch copy has run since the extension started.', rows: [] };
@@ -817,8 +795,12 @@ async function panel(t: { after: (fn: () => void) => void }, answer: (type: stri
   globals.chrome = { runtime: { sendMessage: async (message: { type: string }) => { sent.push(message.type); return answer(message.type); } } };
   const root = dom.window.document.getElementById('root');
   ppCopyBatchTiming.poll = 5;
-  t.after(() => { render(null, root); for (const key of Object.keys(saved)) globals[key] = saved[key]; dom.window.close(); ppCopyBatchTiming.poll = 1000; });
-  const flush = async (n = 20) => { for (let i = 0; i < n; i++) await new Promise(resolve => setTimeout(resolve, 0)); };
+  // Effects run in the next task, as act() would, not on Preact's 35 ms fallback timer (jsdom has no
+  // requestAnimationFrame), which raced the flush loop: it lost on Linux CI, where timers are fast.
+  const raf = options.requestAnimationFrame;
+  options.requestAnimationFrame = (callback: () => void) => { setTimeout(callback, 0); };
+  t.after(() => { render(null, root); options.requestAnimationFrame = raf; for (const key of Object.keys(saved)) globals[key] = saved[key]; dom.window.close(); ppCopyBatchTiming.poll = 1000; });
+  const flush = async (n = 10) => { for (let i = 0; i < n; i++) await new Promise(resolve => setTimeout(resolve, 0)); };
   const field = (label: string): any => root.querySelector(`input[aria-label="${label}"]`)
     ?? [...root.querySelectorAll('label')].find((item: any) => item.querySelector(':scope > span')?.textContent === label)?.querySelector('input');
   const type = (label: string, value: string) => {
@@ -826,7 +808,10 @@ async function panel(t: { after: (fn: () => void) => void }, answer: (type: stri
     input.value = value; input.dispatchEvent(new dom.window.Event('input', { bubbles: true }));
   };
   const button = (name: string) => [...root.querySelectorAll('button')].find((item: any) => item.textContent.startsWith(name)) as any;
-  return { root, sent, flush, field, type, button, text: () => root.textContent as string };
+  const show = async (ticked: string[]) => { render(h(PpCopyBatch, { onPreview: () => '', ticked }), root); await flush(); };
+  // For the progress poll, which runs on its own timer: wait for the condition, bounded, never a fixed sleep.
+  const until = async (done: () => boolean, ms = 2000) => { const end = Date.now() + ms; while (!done() && Date.now() < end) await flush(1); await flush(); assert.ok(done(), 'condition not reached in time'); };
+  return { root, sent, flush, field, type, button, show, until, text: () => root.textContent as string };
 }
 
 test('batch panel: a reopened dashboard follows the running batch, and a lost status marks the row unknown (N1, N2)', async t => {
@@ -837,23 +822,25 @@ test('batch panel: a reopened dashboard follows the running batch, and a lost st
   let reads = 0, lost = false;
   const ui = await panel(t, type => type === 'READ_PP_COPY_BATCH' ? (++reads, lost ? ppCopyBatchStatusNone : running) : null);
   // Preact runs effects after paint (a 100 ms timer in jsdom).
-  render(h(PpCopyBatch, { onPreview: () => '', ticked: [] }), ui.root); await new Promise(resolve => setTimeout(resolve, 200)); await ui.flush();
+  await ui.show([]);
   assert.match(ui.text(), /Copying 2 of 2/); assert.match(ui.text(), /PP661 to PP945: done, record 3001 on set 2001/);
-  assert.ok(reads >= 2); // the mount read, then the poll
+  assert.equal(ui.button('Preview PP945'), undefined); // not while the batch runs
+  await ui.until(() => reads >= 2); // the mount read, then the poll
   lost = true;
-  await new Promise(resolve => setTimeout(resolve, 60)); await ui.flush();
+  await ui.until(() => /status was lost/.test(ui.text()));
   assert.match(ui.text(), /1 of 2 done\. The batch status was lost/);
   assert.match(ui.text(), /PP70 to PP946: Unknown: the batch status was lost while this row was copying/);
   assert.doesNotMatch(ui.text(), /copying now/);
+  assert.ok(ui.button('Preview PP945'));
 });
 
 test('batch panel: over the cap nothing can be checked; duplicate ticks keep distinct rows (N3, N4)', async t => {
   const ui = await panel(t, type => type === 'READ_PP_LIST' ? listOf(batchItems()) : null);
   const eleven = Array.from({ length: 11 }, (_, i) => String(100 + i));
-  render(h(PpCopyBatch, { onPreview: () => '', ticked: eleven }), ui.root); await ui.flush();
+  await ui.show(eleven);
   assert.match(ui.text(), /11 rows are in the batch. A batch copies at most 10\./);
   assert.equal(ui.button('Check the rows').disabled, true);
-  render(h(PpCopyBatch, { onPreview: () => '', ticked: ['661', '661'] }), ui.root); await ui.flush();
+  await ui.show(['661', '661']);
   assert.equal(ui.root.querySelectorAll('tbody tr').length, 2);
   ui.type('New code for PP661', '945'); await ui.flush();
   ui.button('Check the rows').click(); await ui.flush();
@@ -864,7 +851,7 @@ test('batch panel: over the cap nothing can be checked; duplicate ticks keep dis
 // Typed rows: an old PP code typed by hand (it may exist only in Magento), checked like a ticked row.
 async function typedPanel(t: { after: (fn: () => void) => void }, ticked: string[]) {
   const ui = await panel(t, type => type === 'READ_PP_LIST' ? listOf(batchItems()) : null);
-  render(h(PpCopyBatch, { onPreview: () => '', ticked }), ui.root); await new Promise(resolve => setTimeout(resolve, 150)); await ui.flush();
+  await ui.show(ticked);
   const addRow = async (from: string, to: string) => {
     ui.type('Old PP code', from); ui.type('New PP code', to); await ui.flush();
     ui.button('Add row').click(); await ui.flush();
@@ -891,7 +878,7 @@ test('batch panel: ticked and typed rows mix; typed rows stay when the ticks cha
   await ui.check();
   assert.match(ui.text(), /Every row passed/);
   assert.match(ui.text(), /PP661 to PP945[\s\S]*PP70 to PP946/);
-  render(h(PpCopyBatch, { onPreview: () => '', ticked: [] }), ui.root); await ui.flush();
+  await ui.show([]);
   assert.equal(ui.root.querySelectorAll('tbody tr').length, 1); assert.match(ui.text(), /Remove PP70/);
   ui.button('Remove PP70').click(); await ui.flush();
   assert.equal(ui.root.querySelectorAll('tbody tr').length, 0);
@@ -926,9 +913,12 @@ test('copy card: its own card marked "Changes Magento", steps top down, no separ
   const card = ui.root.querySelector('section.db-card');
   assert.equal(card.querySelector('.db-card-head h2').textContent, 'Copy PPs to new codes');
   assert.equal(card.querySelector('.db-card-head .db-badge').textContent, 'Changes Magento');
-  assert.deepEqual([...card.querySelectorAll('h3')].map((item: any) => item.textContent), ['1. Add a row', '2. Rows (0 of at most 10)', '3. Check']);
+  assert.deepEqual([...card.querySelectorAll('h3')].map((item: any) => item.textContent), ['1. Add a row', '2. Rows (0 of at most 10)', '3. Check the rows']);
   assert.deepEqual([...card.querySelectorAll('label.db-field > span')].map((item: any) => item.textContent), ['Old PP code', 'New PP code', 'New title']);
   assert.match(ui.text(), /No rows yet\. Add one above/);
+  assert.deepEqual([...card.querySelectorAll('label.mhx-field--code > span')].map((item: any) => item.textContent), ['Old PP code', 'New PP code']);
+  const css = readFileSync('src/ui/toolkit.css', 'utf8');
+  assert.match(css, /label\.mhx-field--code input \{\s*width: 9ch;/);
   const preview = (await import('node:fs')).readFileSync('src/dashboard/sections/ui/PpPreview.tsx', 'utf8'); // bundled tests run from the repo root
   assert.doesNotMatch(preview, /<PpCopy\b(?!Batch)|from '\.\/PpCopy'/);
   assert.ok(preview.indexOf('<PpCopyBatch') < preview.indexOf('Diagnostics and details'));
@@ -943,7 +933,7 @@ test('copy card: one typed row with its title is a single copy, planned exactly 
   await ui.check();
   assert.match(ui.text(), /4\. Confirm and copy/);
   assert.match(ui.text(), /PP661 to PP945: set AS>PP0945_Caneca nova \(Based On 658\), copy of record 661, title PP_Caneca nova\./);
-  assert.equal(ui.button('Copy 1 PP').disabled, true); // the flag is off in the repository
+  assert.equal(ui.button('Copy 1 PP').disabled, true); // until the list is confirmed
   // The same plan, through the background batch, runs the unchanged single copy end to end.
   const items = [source(), listItem(42, 'AS>PP0042_Pen')];
   const one = ppCopyBatchPlan(listOf(items), [{ sourceCode: '661', targetCode: '945', title: TITLE }]).plans!;
@@ -961,4 +951,20 @@ test('copy card: "Fill the title from the source" fills that row only', async t 
   ui.button('Fill the title from the source').click(); await ui.flush();
   assert.equal(ui.field('New title for PP70').value, 'Pen 70'); assert.equal(ui.field('New title for PP80').value, '');
   assert.match(ui.text(), /Title of PP70 filled from the source/);
+});
+
+test('copy card: a tick changed while the rows are being checked waits, then resets the check (B4)', async t => {
+  let release: (value: unknown) => void = () => {};
+  const ui = await panel(t, type => type === 'READ_PP_LIST' ? new Promise(resolve => { release = resolve; }) : null);
+  await ui.show(['661']);
+  ui.type('New code for PP661', '945'); await ui.flush();
+  ui.button('Check the rows').click(); await ui.flush();
+  assert.equal(ui.button('Check the rows').disabled, true);
+  await ui.show(['661', '70']); // ticked during the read
+  assert.equal(ui.root.querySelectorAll('tbody tr').length, 1);
+  assert.equal(ui.field('New code for PP661').disabled, true);
+  release(listOf(batchItems())); await ui.flush();
+  assert.equal(ui.root.querySelectorAll('tbody tr').length, 2);
+  assert.equal(ui.field('New code for PP661').value, '945');
+  assert.doesNotMatch(ui.text(), /4\. Confirm and copy/); // the answer was for one row, so it is not offered
 });

@@ -27,7 +27,7 @@ export function PpCopyBatch({ ticked, onPreview }: { ticked: string[]; onPreview
   const [confirmed, setConfirmed] = useState(false), [busy, setBusy] = useState(false);
   const [batch, setBatch] = useState<CopyPpBatchResponse | null>(null), [note, setNote] = useState('');
   const [addFrom, setAddFrom] = useState(''), [addTo, setAddTo] = useState(''), [addTitle, setAddTitle] = useState('');
-  const mounted = useRef(true), polling = useRef(false);
+  const mounted = useRef(true), polling = useRef(false), applied = useRef<string | null>(null);
   // A reopened or reloaded dashboard shows the batch that is running (or the last one) and follows it.
   useEffect(() => {
     void (async () => {
@@ -40,11 +40,16 @@ export function PpCopyBatch({ ticked, onPreview }: { ticked: string[]; onPreview
     return () => { mounted.current = false; };
   }, []);
   // The ticks decide the ticked rows (keeping what was typed in them); typed rows stay until removed.
+  // A tick changed while a Check or title fill is reading waits until it ends, so its answer never
+  // lands on rows that changed under it.
+  const tickKey = ticked.join(',');
   useEffect(() => {
+    if (busy || tickKey === applied.current) return;
+    applied.current = tickKey;
     setRows(previous => [...ticked.map(code => previous.find(row => !row.typed && row.sourceCode === code) ?? { sourceCode: code, targetCode: '', title: '' }),
       ...previous.filter(row => row.typed)]);
-    setPlans(null); setConfirmed(false); setProblems([]);
-  }, [ticked.join(',')]);
+    setPlans(null); setConfirmed(false); setProblems([]); setNote('');
+  }, [tickKey, busy]);
   const running = batch?.status === 'running', over = rows.length > PP_COPY_BATCH_CAP, locked = busy || running;
   const reset = (): void => { setPlans(null); setConfirmed(false); setProblems([]); };
   const edit = (i: number, key: 'targetCode' | 'title') => (event: Event): void => {
@@ -137,8 +142,8 @@ export function PpCopyBatch({ ticked, onPreview }: { ticked: string[]; onPreview
     <p class="db-note">For each row: a new attribute set Based On the source set, Magento's Duplicate of the source record, then the copy gets only the new set and title and Magento's Save. Translations are copied as they are. One row is a single copy; several rows run one after another. Every row is checked first; a failure stops the rest and nothing is undone.{PP_COPY_ENABLED ? '' : ' ' + PP_COPY_OFF_REASON}</p>
 
     <h3>1. Add a row</h3>
-    <label class="db-field"><span>Old PP code</span><input inputMode="numeric" maxLength={6} value={addFrom} disabled={locked} onInput={event => setAddFrom(event.currentTarget.value)} /></label>
-    <label class="db-field"><span>New PP code</span><input inputMode="numeric" maxLength={6} value={addTo} disabled={locked} onInput={event => setAddTo(event.currentTarget.value)} /></label>
+    <label class="db-field mhx-field--code"><span>Old PP code</span><input inputMode="numeric" maxLength={6} value={addFrom} disabled={locked} onInput={event => setAddFrom(event.currentTarget.value)} /></label>
+    <label class="db-field mhx-field--code"><span>New PP code</span><input inputMode="numeric" maxLength={6} value={addTo} disabled={locked} onInput={event => setAddTo(event.currentTarget.value)} /></label>
     <label class="db-field"><span>New title</span><em>Without PP_. Leave it empty to use the source title.</em><input maxLength={200} value={addTitle} disabled={locked} onInput={event => setAddTitle(event.currentTarget.value)} /></label>
     <div class="db-actions"><button type="button" class="db-btn" disabled={locked || !addFrom.trim()} onClick={add}>Add row</button></div>
     <p class="db-note">PPs ticked in the catalogue list are added as rows too.</p>
@@ -148,7 +153,7 @@ export function PpCopyBatch({ ticked, onPreview }: { ticked: string[]; onPreview
       <thead><tr><th scope="col">Old PP code</th><th scope="col">New PP code</th><th scope="col">New title</th><th scope="col">Row</th></tr></thead>
       <tbody>{rows.map((row, i) => <tr key={`${i}-${row.sourceCode}`}>
         <td>PP{row.sourceCode}{row.typed ? '' : ' (ticked)'}</td>
-        <td><label class="db-field"><input aria-label={`New code for PP${row.sourceCode}`} inputMode="numeric" maxLength={6} value={row.targetCode} disabled={locked} onInput={edit(i, 'targetCode')} /></label></td>
+        <td><label class="db-field mhx-field--code"><input aria-label={`New code for PP${row.sourceCode}`} inputMode="numeric" maxLength={6} value={row.targetCode} disabled={locked} onInput={edit(i, 'targetCode')} /></label></td>
         <td><label class="db-field"><input aria-label={`New title for PP${row.sourceCode}`} maxLength={200} value={row.title} disabled={locked} onInput={edit(i, 'title')} /></label>
           {problems[i]?.length ? <ul class="db-warn" role="alert">{problems[i]!.map((problem, k) => <li key={k}>{problem}</li>)}</ul> : null}</td>
         <td><div class="db-actions">
@@ -159,7 +164,7 @@ export function PpCopyBatch({ ticked, onPreview }: { ticked: string[]; onPreview
     </table></div>}
     {over ? <p class="db-warn" role="alert">{ppCopyBatchCapReason(rows.length)} Untick some PPs or remove typed rows.</p> : null}
 
-    <h3>3. Check</h3>
+    <h3>3. Check the rows</h3>
     <div class="db-actions"><button type="button" class="db-btn" disabled={locked || !rows.length || over} onClick={() => void check()}>Check the rows</button></div>
     {note ? <p class="db-note" role="status">{note}</p> : null}
 
@@ -175,7 +180,8 @@ export function PpCopyBatch({ ticked, onPreview }: { ticked: string[]; onPreview
       <h3>{running ? 'Progress' : 'Result'}</h3>
       <p>{running ? `Copying ${at < 0 ? done : at + 1} of ${batch.rows.length}.` : `${done} of ${batch.rows.length} done. ${batch.reason}`}</p>
       <ul>{batch.rows.map((row, i) => <li key={`${i}-${row.sourceCode}`}>PP{row.sourceCode} to PP{row.targetCode}: {row.state === 'done'
-        ? <>{`done, record ${row.created.recordId ?? '?'} on set ${row.created.setId ?? '?'} `}<button type="button" class="db-btn" onClick={() => setNote(onPreview(row.targetCode) || `Previewing PP${row.targetCode}.`)}>{`Preview PP${row.targetCode}`}</button></>
+        ? <>{`done, record ${row.created.recordId ?? '?'} on set ${row.created.setId ?? '?'} `}{running ? null
+          : <button type="button" class="db-btn" onClick={() => setNote(onPreview(row.targetCode) || `Previewing PP${row.targetCode}.`)}>{`Preview PP${row.targetCode}`}</button>}</>
         : row.state === 'failed' ? `failed. ${row.detail}` : row.state === 'unknown' ? row.detail : row.state === 'running' ? 'copying now' : row.problems?.length ? `blocked: ${row.problems.join(' ')}` : 'not started'}</li>)}</ul>
     </div> : null}
   </section>;

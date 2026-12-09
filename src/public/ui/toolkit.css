@@ -592,6 +592,13 @@
   font: inherit;
 }
 
+/* A short code field (a 3-4 digit PP code). The label is element-qualified so it also narrows a
+   host rule that sets inputs to full width, such as the dashboard's `.db-field input`. */
+label.mhx-field--code input {
+  width: 9ch;
+  max-width: 100%;
+}
+
 .mhx-field input:focus-visible,
 .mhx-field select:focus-visible,
 .mhx-field textarea:focus-visible {

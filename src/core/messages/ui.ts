@@ -393,13 +393,6 @@ export interface PpCopyPlan {
   /** The new PP title, without `PP_`. */
   title: string;
 }
-/** Copy one PP to a new code. Sent only by the user's own Copy press, after the summary screen. */
-export interface CopyPpRequest {
-  type: 'COPY_PP';
-  requestId: string;
-  plan: PpCopyPlan;
-  confirm: boolean;
-}
 export interface PpCopyStep {
   step: 'check' | 'set' | 'duplicate' | 'save' | 'read-back';
   state: 'done' | 'failed' | 'not-run';

@@ -1,8 +1,8 @@
-// Copy PP to a new code, one PP at a time, in one helper tab opened from the user's own Options
+// Copy PP to a new code, one PP at a time (each row of a batch), in one helper tab opened from the user's own Options
 // Grid tab. Every write is a native Magento page action: the Add Attribute Set form's Save, the
 // grid row's own Duplicate link, and the record form's Save. The first failure stops the copy and
 // says what already exists; nothing is deleted or undone. Only the title and the attribute set
-// change on the copy; its translations (customer labels) stay as copied. Behind PP_COPY_ENABLED (off).
+// change on the copy; its translations (customer labels) stay as copied. Behind PP_COPY_ENABLED.
 import type { CopyPpBatchResponse, CopyPpResponse, PpCopyPlan, PpCopyStep, PpListResponse } from '../../core/messages';
 import { PP_COPY_ENABLED } from '../../shared/flags';
 import { PP_ADMIN_HOSTS as HOSTS } from '../../shared/ppHosts';
@@ -39,14 +39,7 @@ function isPlan(value: unknown): value is PpCopyPlan {
     .every(key => typeof plan[key] === 'string');
 }
 
-/** The background entry: the flag, the confirm gate and one copy at a time, before any tab call. */
-export async function copyPp(requestId: string, plan: unknown, confirm: unknown, owner?: number): Promise<CopyPpResponse> {
-  if (!PP_COPY_ENABLED) return { source: 'magento-pp-copy', requestId, status: 'off', reason: PP_COPY_OFF_REASON, steps: [], created: {} };
-  if (batch?.status === 'running') return { source: 'magento-pp-copy', requestId, status: 'refused', reason: 'A batch copy is running. Wait for it to finish. Nothing was changed.', steps: [], created: {} };
-  return runPpCopy(requestId, plan, confirm, owner);
-}
-
-/** The copy itself. Exported for tests, which cannot turn the flag on. */
+/** One copy; only the batch runs it (a single copy is a batch of one row), after its own gates. Exported for tests. */
 export async function runPpCopy(requestId: string, plan: unknown, confirm: unknown, owner?: number): Promise<CopyPpResponse> {
   const steps: PpCopyStep[] = (['check', 'set', 'duplicate', 'save', 'read-back'] as const).map(step => ({ step, state: 'not-run', detail: '' }));
   const created: CopyPpResponse['created'] = {};
