@@ -876,3 +876,76 @@ export function ppPartialMatches(rows: PpCatalogIndexRow[], query: string): numb
     return code !== wanted && (row.code ?? '').toLowerCase().includes(wanted);
   }).length;
 }
+
+// ---- Verdict, title and list helpers shared by the Single and Batch screens ----
+export interface PpVerdictInput {
+  magento: string | undefined; notion: string | undefined; notionReview: string | undefined; setConsistency: string | undefined; hasPlan: boolean;
+  add: number; review: number; extras: number; orderOk: boolean; warnings: number;
+}
+/** One line above the per-face tables. Green only when nothing at all is off; otherwise the worst first. */
+export function ppVerdict(input: PpVerdictInput): { ok: boolean; text: string } {
+  const off: string[] = [];
+  if (input.magento !== 'ok') off.push(input.magento ? 'Magento read ' + input.magento : 'Magento not read');
+  if (input.notion !== 'found') off.push(input.notion ? 'Notion ' + input.notion : 'Notion not read');
+  if (input.notionReview !== undefined && input.notionReview !== 'Approved') off.push(input.notionReview === 'Needs review' ? 'Notion needs review' : 'Notion review ' + input.notionReview.toLowerCase());
+  if (!input.hasPlan) off.push('no comparison');
+  if (input.review) off.push(input.review + ' need review');
+  if (input.add) off.push(input.add + ' missing');
+  if (input.extras) off.push(input.extras + ' extra in Magento');
+  if (!input.orderOk) off.push('order off');
+  if (input.setConsistency !== undefined && input.setConsistency !== 'matching') off.push(input.setConsistency === 'different' ? 'attribute set differs' : 'attribute set unknown');
+  if (input.warnings) off.push(input.warnings === 1 ? '1 warning' : input.warnings + ' warnings');
+  return off.length ? { ok: false, text: off.join(' · ') } : { ok: true, text: 'Matches Notion' };
+}
+/** Stored rows the Notion list does not claim, per face. Same counting as ppExtraCopies, but shown even when a row needs review. */
+export function ppUnclaimedRows<T extends { face: string; catalogueId: string }>(plan: Array<{ magentoFace: string; catalogueId: string }>, stored: T[]): T[] {
+  const wanted = new Map<string, number>();
+  for (const row of plan) if (row.catalogueId) wanted.set(row.magentoFace + '|' + row.catalogueId, (wanted.get(row.magentoFace + '|' + row.catalogueId) ?? 0) + 1);
+  const used = new Map<string, number>();
+  return stored.filter(option => {
+    const key = option.face + '|' + option.catalogueId, taken = used.get(key) ?? 0;
+    if (taken < (wanted.get(key) ?? 0)) { used.set(key, taken + 1); return false; }
+    return true;
+  });
+}
+/** Notion titles often start with the code ("661 — Title"); the code is already shown, so drop it only when it is the same number. */
+export const ppTitleWithoutCode = (name: string | null | undefined, code: string | null | undefined): string => {
+  const text = name ?? '', lead = /^\s*(\d+)\s+[—–-]\s+(\S.*)$/.exec(text), digits = (code ?? '').replace(/\D/g, '');
+  return lead && digits && Number(lead[1]) === Number(digits) ? lead[2]! : text;
+};
+
+export const NO_MAGENTO_FACE = '(not found)';
+// The list read always adds this note; it is not a problem with the record.
+export const LIST_READ_WARNING = 'Read from the Magento Options Grid list (saved data), not from an edit form.';
+
+/** A list read stays usable for a few minutes, so picking the next code does not read it again. */
+export const PP_LIST_FRESH_MS = 3 * 60_000;
+export const ppListFresh = (list: { status: string; readAt?: number } | null | undefined, now: number = Date.now()): boolean =>
+  !!list && list.status === 'ok' && typeof list.readAt === 'number' && now - list.readAt >= 0 && now - list.readAt < PP_LIST_FRESH_MS;
+
+/** The confirmation tick gates Preview only on the Apply/Save path; the preview-only build never asks for it. */
+export const ppConfirmGate = (writesEnabled: boolean, confirmed: boolean): string =>
+  writesEnabled && !confirmed ? 'Confirm the Magento record in step 2.' : '';
+
+/** With Apply and Save on: the record the operator confirmed (id and label) must still be the one the list now holds. */
+export const ppConfirmedChanged = (confirmedId: string, confirmedLabel: string, found: { entityId: string; label?: string | null }): boolean =>
+  !!confirmedId && (confirmedId !== found.entityId || confirmedLabel !== (found.label ?? ''));
+
+export interface PpPreviewSummary {
+  plan: PpUpdatePlan | null; order: PpOrderCheck | null; unclaimed: PpOptionRow[];
+  review: { label: string; raw: string }; verdict: { ok: boolean; text: string };
+}
+/** The plan, the extras and the verdict for one Notion reference and one Magento snapshot. */
+export function ppSummarize(desired: PpCatalogResponse | undefined, formStatus: string | undefined, draft: ScanPpDraftResponse | undefined): PpPreviewSummary {
+  const plan = desired && draft ? ppUpdatePlan(desired, draft) : null;
+  const order = plan && draft ? ppOrderCheck(plan.rows, draft) : null;
+  const review = ppReviewLabel(desired?.definition?.reviewStatus ?? null);
+  const unclaimed = plan && draft ? ppUnclaimedRows(plan.rows, ppOptionRows(draft)) : [];
+  const verdict = ppVerdict({
+    magento: formStatus, notion: desired?.status, notionReview: desired?.definition ? review.label : undefined,
+    hasPlan: !!plan, add: plan?.add ?? 0, review: plan?.review ?? 0, extras: unclaimed.length, orderOk: !order || order.ordered,
+    setConsistency: draft ? attributeSetConsistency(draft) : undefined,
+    warnings: draft ? draft.warnings.filter(warning => warning !== LIST_READ_WARNING).length : 0,
+  });
+  return { plan, order, unclaimed, review, verdict };
+}

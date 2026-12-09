@@ -7,56 +7,55 @@ import { isPpDraftScanResponse } from '../../../entrypoints/background/ppPreview
 import { isPpListResponse, ppListMatch, ppListProtected, ppListRefusal, ppListSnapshot } from '../../../entrypoints/background/ppList';
 import { ppBusinessCode, PROTECTED_PP_CODE_LIST } from '../../../page/features/pp-scan/protected';
 import type { PpOrderDiagnostics } from '../../../page/features/pp-scan/apply';
-import { attributeSetConsistency, catalogProblems, loadPpIndex, ppApplyPlannedOrder, ppCatalogueReason, ppCatalogueStatus, ppCell, PP_NEUTRAL_NOTICE, PP_NOT_LOADED, ppDropRemovedRows, ppExtraCopies, ppFaceRows, ppMergeReadBack, ppLanguage, ppNotionLists, ppOptionRows, ppOrderCheck, ppPartialMatches, ppSearchMode, ppSearchRows, PP_SEARCH_CAP, ppRemovedVerification, ppReviewLabel, ppSaveRows, ppSavedVerification, ppSnapshotSummary, ppUpdatePlan, ppWithLocationWarnings, PP_STORE_LANGUAGES, type PpIndexLoad } from './ppPreviewModel';
-import { PpBatchWork, ppBatchCounts, ppPreviewBatchResult, type PpBatchResult, type PpBatchStatus } from './PpBatchWork';
+import { attributeSetConsistency, catalogProblems, loadPpIndex, ppApplyPlannedOrder, ppCatalogueReason, ppCatalogueStatus, ppCell, PP_NEUTRAL_NOTICE, PP_NOT_LOADED, ppDropRemovedRows, ppExtraCopies, ppFaceRows, ppMergeReadBack, ppLanguage, ppNotionLists, ppOptionRows, ppOrderCheck, ppPartialMatches, ppSearchMode, ppSearchRows, PP_SEARCH_CAP, ppRemovedVerification, ppReviewLabel, ppSaveRows, ppSavedVerification, ppSnapshotSummary, ppUpdatePlan, ppWithLocationWarnings, PP_STORE_LANGUAGES, type PpIndexLoad, ppVerdict, ppTitleWithoutCode, ppUnclaimedRows, NO_MAGENTO_FACE, LIST_READ_WARNING, ppListFresh, ppConfirmGate, ppConfirmedChanged, ppSummarize, type PpVerdictInput } from './ppPreviewModel';
+import { PpBatchWork, ppBatchCounts, ppPreviewBatchResult, PP_BATCH_RUN_CAP, ppAttentionResult, type PpBatchResult, type PpBatchStatus, type PpBatchSummary, type PpBatchRun } from './PpBatchWork';
 import { ppPlanFaces } from './ppReconcileModel';
 
 // Apply, Save, Remove and Order are switched off in this build; Preview keeps working.
 const writesOff = !PP_WRITES_ENABLED;
 export const PP_WRITES_OFF_NOTE = 'Apply and Save are switched off in this version (preview only).';
 
-export interface PpVerdictInput {
-  magento: string | undefined; notion: string | undefined; notionReview: string | undefined; setConsistency: string | undefined; hasPlan: boolean;
-  add: number; review: number; extras: number; orderOk: boolean; warnings: number;
-}
-/** One line above the per-face tables. Green only when nothing at all is off; otherwise the worst first. */
-export function ppVerdict(input: PpVerdictInput): { ok: boolean; text: string } {
-  const off: string[] = [];
-  if (input.magento !== 'ok') off.push(input.magento ? 'Magento read ' + input.magento : 'Magento not read');
-  if (input.notion !== 'found') off.push(input.notion ? 'Notion ' + input.notion : 'Notion not read');
-  if (input.notionReview !== undefined && input.notionReview !== 'Approved') off.push(input.notionReview === 'Needs review' ? 'Notion needs review' : 'Notion review ' + input.notionReview.toLowerCase());
-  if (!input.hasPlan) off.push('no comparison');
-  if (input.review) off.push(input.review + ' need review');
-  if (input.add) off.push(input.add + ' missing');
-  if (input.extras) off.push(input.extras + ' extra in Magento');
-  if (!input.orderOk) off.push('order off');
-  if (input.setConsistency !== undefined && input.setConsistency !== 'matching') off.push(input.setConsistency === 'different' ? 'attribute set differs' : 'attribute set unknown');
-  if (input.warnings) off.push(input.warnings === 1 ? '1 warning' : input.warnings + ' warnings');
-  return off.length ? { ok: false, text: off.join(' · ') } : { ok: true, text: 'Matches Notion' };
-}
-/** Stored rows the Notion list does not claim, per face. Same counting as ppExtraCopies, but shown even when a row needs review. */
-function ppUnclaimedRows<T extends { face: string; catalogueId: string }>(plan: Array<{ magentoFace: string; catalogueId: string }>, stored: T[]): T[] {
-  const wanted = new Map<string, number>();
-  for (const row of plan) if (row.catalogueId) wanted.set(row.magentoFace + '|' + row.catalogueId, (wanted.get(row.magentoFace + '|' + row.catalogueId) ?? 0) + 1);
-  const used = new Map<string, number>();
-  return stored.filter(option => {
-    const key = option.face + '|' + option.catalogueId, taken = used.get(key) ?? 0;
-    if (taken < (wanted.get(key) ?? 0)) { used.set(key, taken + 1); return false; }
-    return true;
-  });
-}
-/** Notion titles often start with the code ("661 — Title"); the code is already shown, so drop it only when it is the same number. */
-export const ppTitleWithoutCode = (name: string | null | undefined, code: string | null | undefined): string => {
-  const text = name ?? '', lead = /^\s*(\d+)\s+[—–-]\s+(\S.*)$/.exec(text), digits = (code ?? '').replace(/\D/g, '');
-  return lead && digits && Number(lead[1]) === Number(digits) ? lead[2]! : text;
-};
+export { ppVerdict, ppTitleWithoutCode, type PpVerdictInput };
 const sameEverywhere = (values: string[]): boolean => values.every(value => value === values[0]);
-const NO_MAGENTO_FACE = '(not found)';
-// The list read always adds this note; it is not a problem with the record.
-const LIST_READ_WARNING = 'Read from the Magento Options Grid list (saved data), not from an edit form.';
 
 const show = (value: unknown): string => value === undefined || value === null ? 'Unknown / not supplied' : JSON.stringify(value, null, 2);
 const time = (value: string | number | undefined | null): string => value == null ? 'Unknown' : new Date(value).toLocaleString();
+type PpListRecordOf = NonNullable<PpListResponse['records']>[number];
+type PpListPreview =
+  | { kind: 'blocked'; reason: string }
+  | { kind: 'failed'; reason: string }
+  | { kind: 'notion'; reason: string; desired: PpCatalogResponse }
+  | { kind: 'ok'; desired: PpCatalogResponse; record: PpListRecordOf; snapshot: ReturnType<typeof ppListSnapshot>; status: 'ok' | 'partial'; readAt: number; host: string | undefined; reason: string };
+/**
+ * The list match and the Notion read for one code, shared by the Single and the Batch screens. Read
+ * only and sequential: it touches no page state, and it never guesses a record (several records, no
+ * record and protected codes stop with their reason). Returns null when the caller is no longer current.
+ */
+async function ppPreviewFromList(row: PpCatalogIndexRow, problem: string | null | undefined, list: PpListResponse | null,
+  labelEntries: Array<{ id: string; label: string }> | null, alive: () => boolean): Promise<PpListPreview | null> {
+  const code = row.code ?? '';
+  const business = ppBusinessCode(row.code);
+  if (problem) return { kind: 'blocked', reason: 'Review the chosen Notion record first.' };
+  if (business && PROTECTED_PP_CODE_LIST.includes(business)) return { kind: 'blocked', reason: ppListRefusal(business) };
+  if (!list || list.status !== 'ok') return { kind: 'blocked', reason: list?.reason ?? 'The Magento list is not read.' };
+  const found = ppListMatch(list.records ?? [], row.code);
+  if (found.status === 'duplicate') return { kind: 'blocked', reason: 'PP ' + business + ' has ' + found.records.length + ' Magento records (' + found.records.map(record => record.entityId).join(', ') + '). Needs review: no record is chosen for you.' };
+  const record = found.records[0];
+  if (found.status !== 'one' || !record) return { kind: 'blocked', reason: 'No Magento record is labelled AS>PP' + (business ?? '').padStart(4, '0') + '. Needs review.' };
+  const hit = ppListProtected(record);
+  if (hit) return { kind: 'blocked', reason: ppListRefusal(hit) };
+  let parsed;
+  try { parsed = PpCatalogResponseSchema.safeParse(await chrome.runtime.sendMessage({ type: 'FETCH_PP_PREVIEW_CATALOG', code })); }
+  catch { return alive() ? { kind: 'failed', reason: 'Preview failed. Retry.' } : null; }
+  if (!alive()) return null;
+  if (!parsed.success || parsed.data.code !== code || (parsed.data.definition &&
+    (parsed.data.definition.pageId !== row.pageId || parsed.data.definition.code !== code))) return { kind: 'failed', reason: 'Notion record mismatch. Preview again.' };
+  const desired = ppWithLocationWarnings(parsed.data);
+  if (!['found', 'partial'].includes(desired.status) || !desired.definition) return { kind: 'notion', desired, reason: desired.reason };
+  const readAt = list.readAt!;
+  const snapshot = ppListSnapshot(record, labelEntries, readAt);
+  return { kind: 'ok', desired, record, snapshot, status: snapshot.status === 'ok' ? 'ok' : 'partial', readAt, host: list.host, reason: list.reason };
+}
 interface PreviewRequest { id: string; stopped: boolean; cancellation?: Promise<PpFreshFormResponse | null> }
 
 export function PpPreview() {
@@ -94,6 +93,13 @@ export function PpPreview() {
   const [labels, setLabels] = useState<{ host: string; entries: Array<{ id: string; label: string }> | null; reason: string } | null>(null);
   // The record the operator confirmed for the picked code; any target change clears it.
   const [confirmedId, setConfirmedId] = useState('');
+  const [confirmedLabel, setConfirmedLabel] = useState('');
+  // Step 1 folds once a PP is picked; "Change PP" opens it again.
+  const [pickerOpen, setPickerOpen] = useState(true);
+  // "Preview all": one summary per previewed code, and the state of the run that made them.
+  const [batchSummaries, setBatchSummaries] = useState<Record<string, PpBatchSummary>>({});
+  const [run, setRun] = useState<PpBatchRun | null>(null);
+  const runJob = useRef<{ stopped: boolean } | null>(null);
   const listJob = useRef<object | null>(null);
   const mounted = useRef(true), generation = useRef(0);
   const catalogueJob = useRef<{ stopped: boolean; timedOut: boolean; timer?: ReturnType<typeof setTimeout> } | null>(null);
@@ -149,7 +155,7 @@ export function PpPreview() {
   // the address source and the chosen tab: the next check re-validates that tab's token for the
   // new ID, and a tab that no longer qualifies is dropped there (checkConnection).
   const invalidateTarget = (): void => {
-    generation.current++; setResult(null); setApplyState({ phase: 'idle' }); setSaveState({ phase: 'idle' }); setPaired(false); setConnection(null); setConfirmedId('');
+    generation.current++; setResult(null); setApplyState({ phase: 'idle' }); setSaveState({ phase: 'idle' }); setPaired(false); setConnection(null); setConfirmedId(''); setConfirmedLabel('');
     // Removal ticks and the removal record belong to the previous preview, so they are dropped
     // with it instead of being checked against a different record's read-back.
     setRemoveIds([]); setRemoved([]); setReadBackAt(null); setAppliedRows([]); stopPreview();
@@ -160,7 +166,10 @@ export function PpPreview() {
   // The entity ID belongs to one record, so picking another record clears it with the pairing.
   const pickRecord = (pageId: string): void => {
     if (pageId === activeId) return;
-    invalidateTarget(); setActiveId(pageId); setEntityId('');
+    invalidateTarget(); setActiveId(pageId); setEntityId(''); setPickerOpen(false);
+    // One click: with Apply and Save off there is nothing to confirm, so the preview starts at once.
+    const row = index.rows.find(entry => entry.pageId === pageId);
+    if (row && readMode === 'list' && writesOff && !problems[index.rows.indexOf(row)]) void previewRow(row, false);
   };
   useEffect(() => {
     mounted.current = true;
@@ -294,7 +303,7 @@ export function PpPreview() {
       setResult({ desired, current: response });
       if (['ok', 'partial'].includes(response.status)) {
         rememberPreview(batchId, response.status === 'partial' || desired.status === 'partial'
-          ? 'Previewed with incomplete coverage. Nothing was changed.' : 'Previewed. Nothing was changed.');
+          ? 'Incomplete coverage. Nothing was changed.' : 'Nothing was changed.');
       }
       setNotice(referenceSource === 'current-draft' ? 'Manual pairing only. This is the open draft, with unsaved edits. Source changes need a new preview.' : 'Manual pairing only. Fresh form load, not a saved-server snapshot. Source changes need a new preview.');
     } catch {
@@ -340,56 +349,99 @@ export function PpPreview() {
       if (!mounted.current || listJob.current !== job) return;
       if (!isPpListResponse(response)) { setList(null); setNotice('Invalid Magento list reply. Retry.'); return; }
       keepList(response);
-      setNotice(response.status === 'ok' ? 'Magento list read. Confirm the record for the picked PP.' : response.reason);
+      setNotice(response.status === 'ok' ? 'Magento list read.' : response.reason);
     } catch { if (mounted.current && listJob.current === job) setNotice('The Magento list read failed. Retry.'); }
     finally { if (listJob.current === job) { listJob.current = null; if (mounted.current) setListing(false); } }
   };
-  // Preview from the list: Notion and the list are read again, and the confirmed record must still
-  // be the only one for this code, unchanged, before anything is compared.
-  const readFromList = async (): Promise<void> => {
-    if (busy || listing || !chosen || chosenProblem || list?.status !== 'ok' || protectedHit || !matchRecord || confirmedId !== matchRecord.entityId) return;
-    const request = ++generation.current;
-    const batchId = chosen.pageId, code = chosen.code, confirmed = matchRecord;
-    const job = {}; listJob.current = job;
-    setBusy(true); setResult(null); setApplyState({ phase: 'idle' }); setReadBackAt(null); setRemoveIds([]); setRemoved([]); setAppliedRows([]);
-    setNotice('Reading Notion and the Magento list together.');
-    const current = (): boolean => mounted.current && request === generation.current && listJob.current === job;
-    const listRequest = chrome.runtime.sendMessage(listMessage()).then((value: unknown) => value, () => null);
+  const labelsFor = (reply: PpListResponse): Array<{ id: string; label: string }> | null =>
+    reply.catalogue?.entries ?? (labels && labels.host === reply.host ? labels.entries : null);
+  // One read of the list; the reply is kept for the session. Null when it fails or is not a list reply.
+  const fetchList = async (): Promise<PpListResponse | null> => {
     try {
-      const parsed = PpCatalogResponseSchema.safeParse(await chrome.runtime.sendMessage({ type: 'FETCH_PP_PREVIEW_CATALOG', code }));
-      if (!current()) return;
-      if (!parsed.success || parsed.data.code !== code || (parsed.data.definition &&
-        (parsed.data.definition.pageId !== chosen.pageId || parsed.data.definition.code !== code))) {
-        setNotice('Notion record mismatch. Preview again.'); return;
+      const response: unknown = await chrome.runtime.sendMessage(listMessage());
+      if (!mounted.current) return null;
+      if (!isPpListResponse(response)) { setList(null); return null; }
+      keepList(response); return response;
+    } catch { return null; }
+  };
+  // Preview one code: the list read is reused while it is fresh (or read when asked to refresh), the
+  // record is matched by label, and Notion is read. Nothing is guessed and nothing is written.
+  const previewRow = async (row: PpCatalogIndexRow, refresh: boolean): Promise<void> => {
+    const request = ++generation.current;
+    const job = {}; listJob.current = job;
+    const problem = problems[index.rows.indexOf(row)];
+    setBusy(true); setResult(null); setApplyState({ phase: 'idle' }); setReadBackAt(null); setRemoveIds([]); setRemoved([]); setAppliedRows([]);
+    setNotice('Reading Notion and the Magento list.');
+    const current = (): boolean => mounted.current && request === generation.current && listJob.current === job;
+    try {
+      let use: PpListResponse | null = !refresh && ppListFresh(list) ? list : null;
+      if (!use) {
+        setListing(true);
+        use = await fetchList();
+        if (!current()) return;
+        if (!use) { setNotice('The Magento list read failed. Retry.'); return; }
       }
-      const desired = ppWithLocationWarnings(parsed.data);
-      if (!['found', 'partial'].includes(desired.status) || !desired.definition) { setResult({ desired }); setNotice(desired.reason); return; }
-      const fresh = await listRequest;
-      if (!current()) return;
-      if (!isPpListResponse(fresh)) { setNotice('Invalid Magento list reply. Retry.'); return; }
-      keepList(fresh);
-      if (fresh.status !== 'ok') { setConfirmedId(''); setNotice(fresh.reason); return; }
-      const again = ppListMatch(fresh.records ?? [], code), record = again.records[0];
-      if (again.status !== 'one' || !record || record.entityId !== confirmed.entityId || record.label !== confirmed.label) {
-        setConfirmedId(''); setNotice('The Magento list changed for this PP. Confirm the record again.'); return;
-      }
-      const hit = ppListProtected(record);
-      if (hit) { setConfirmedId(''); setNotice(ppListRefusal(hit)); return; }
-      const readAt = fresh.readAt!;
-      const snapshot = ppListSnapshot(record, fresh.catalogue?.entries ?? (labels && labels.host === fresh.host ? labels.entries : null), readAt);
-      const status = snapshot.status === 'ok' ? 'ok' : 'partial';
-      setResult({ desired, current: { source: 'magento-options-list', requestId: crypto.randomUUID(), entityId: record.entityId, status,
-        reason: fresh.reason, cleanup: 'not-created', host: fresh.host, readAt, snapshot } });
-      rememberPreview(batchId, status === 'partial' || desired.status === 'partial'
-        ? 'Previewed with incomplete coverage. Nothing was changed.' : 'Previewed. Nothing was changed.');
+      const out = await ppPreviewFromList(row, problem, use, labelsFor(use), current);
+      if (!out || !current()) return;
+      if (out.kind === 'blocked' || out.kind === 'failed') { setConfirmedId(''); setConfirmedLabel(''); setNotice(out.reason); return; }
+      if (out.kind === 'notion') { setResult({ desired: out.desired }); setNotice(out.reason); return; }
+      // With Apply and Save on, the record the operator confirmed must still be the one found.
+      if (!writesOff && ppConfirmedChanged(confirmedId, confirmedLabel, out.record)) { setConfirmedId(''); setConfirmedLabel(''); setNotice('The Magento list changed for this PP. Confirm the record again.'); return; }
+      setEntityId(out.record.entityId);
+      setResult({ desired: out.desired, current: { source: 'magento-options-list', requestId: crypto.randomUUID(), entityId: out.record.entityId, status: out.status,
+        reason: out.reason, cleanup: 'not-created', host: out.host, readAt: out.readAt, snapshot: out.snapshot } });
+      rememberPreview(row.pageId, out.status === 'partial' || out.desired.status === 'partial'
+        ? 'Incomplete coverage. Nothing was changed.' : 'Nothing was changed.');
       setNotice('Magento list (saved data) and Notion read now. Previewing changes nothing.');
     } catch { if (current()) setNotice('Preview failed. Retry.'); }
-    finally { if (listJob.current === job) { listJob.current = null; if (mounted.current) setBusy(false); } }
+    finally { if (listJob.current === job) { listJob.current = null; if (mounted.current) { setBusy(false); setListing(false); } } }
+  };
+  // Batch "Preview all": the queued codes one after the other, from one list read, with no Single state touched.
+  const previewAll = async (): Promise<void> => {
+    if (runJob.current) return;
+    const queue = index.rows.filter(row => row.pageId && checked.includes(row.pageId) && batchResults[row.pageId]?.status !== 'skipped').slice(0, PP_BATCH_RUN_CAP);
+    if (!queue.length) return;
+    const job = { stopped: false }; runJob.current = job;
+    let done = 0; let endNote = '';
+    const alive = (): boolean => mounted.current && !job.stopped;
+    setBatchSummaries({});
+    setRun({ running: true, done: 0, total: queue.length, current: queue[0]!.code, note: '' });
+    try {
+      let use: PpListResponse | null = ppListFresh(list) ? list : null;
+      for (const row of queue) {
+        if (!alive()) break;
+        setRun({ running: true, done, total: queue.length, current: row.code, note: '' });
+        // A run that outlasts the cached list reads it again, never in parallel with a code.
+        if (!ppListFresh(use)) {
+          use = await fetchList(); if (!alive()) break;
+          // A list that is not ok (signed out, blocked) ends the run once: no per-code reads, no code flagged.
+          if (!use || use.status !== 'ok') { endNote = use ? 'Stopped: ' + use.reason : 'The Magento list read failed.'; break; }
+        }
+        const out = await ppPreviewFromList(row, problems[index.rows.indexOf(row)], use, labelsFor(use!), alive);
+        if (!out || !alive()) break;
+        const id = row.pageId!;
+        if (out.kind === 'ok') {
+          const summary = ppSummarize(out.desired, out.status, out.snapshot);
+          setBatchSummaries(previous => ({ ...previous, [id]: { missing: summary.plan?.add ?? 0, present: summary.plan?.present ?? 0, review: summary.plan?.review ?? 0,
+            extras: summary.unclaimed.length, verdictOk: summary.verdict.ok, verdictText: summary.verdict.text } }));
+          rememberPreview(id, out.status === 'partial' || out.desired.status === 'partial' ? 'Incomplete coverage. Nothing was changed.' : 'Nothing was changed.');
+        } else {
+          setBatchSummaries(previous => { const next = { ...previous }; delete next[id]; return next; });
+          setBatchResults(previous => ppAttentionResult(previous[id], out.reason, Date.now()) ? { ...previous, [id]: ppAttentionResult(previous[id], out.reason, Date.now())! } : previous);
+        }
+        done += 1;
+      }
+    } catch { /* the run ends; the queue keeps what was recorded */ }
+    finally {
+      runJob.current = null;
+      if (mounted.current) setRun({ running: false, done, total: queue.length, current: null, note: endNote || (job.stopped ? 'Stopped.' : 'Finished.') });
+    }
   };
   // Ticks only build the Batch queue; they never change the picked record.
   const setRow = (row: PpCatalogIndexRow, value: boolean): void => {
     if (!row.pageId) return;
     setChecked(previous => value ? [...new Set([...previous, row.pageId!])] : previous.filter(id => id !== row.pageId));
+    setBatchSummaries(previous => { const next = { ...previous }; delete next[row.pageId!]; return next; });
   };
   const rememberBatch = (pageId: string | null | undefined, status: PpBatchStatus, note: string): void => {
     if (!pageId) return;
@@ -576,14 +628,7 @@ export function PpPreview() {
         .map(row => ({ magentoFace: row.magentoFace, technique: row.technique, catalogueId: row.catalogueId })) : []
       : plan ? plan.rows.filter(row => row.action === 'add' && row.catalogueId)
         .map(row => ({ magentoFace: row.magentoFace, technique: row.technique, catalogueId: row.catalogueId })) : [];
-  const review = ppReviewLabel(desired?.definition?.reviewStatus ?? null);
-  const unclaimed = plan ? ppUnclaimedRows(plan.rows, options) : [];
-  const verdict = ppVerdict({
-    magento: form?.status, notion: desired?.status, notionReview: desired?.definition ? review.label : undefined,
-    hasPlan: !!plan, add: plan?.add ?? 0, review: plan?.review ?? 0, extras: unclaimed.length, orderOk: !order || order.ordered,
-    setConsistency: draft ? attributeSetConsistency(draft) : undefined,
-    warnings: draft ? draft.warnings.filter(warning => warning !== LIST_READ_WARNING).length : 0,
-  });
+  const { review, unclaimed, verdict } = ppSummarize(desired, form?.status, draft);
   const matchedRows = plan ? plan.rows.filter(row => row.magentoFace !== NO_MAGENTO_FACE) : [];
   const noFaceRows = plan ? plan.rows.filter(row => row.magentoFace === NO_MAGENTO_FACE) : [];
   const catalogueTone = loading ? 'warn' : index.coverage === 'complete' ? 'ok' : index.coverage === 'error' ? 'bad' : 'idle';
@@ -598,8 +643,7 @@ export function PpPreview() {
     : protectedHit ? 'PP' + protectedHit + ' is protected; no preview is offered.'
     : match?.status === 'duplicate' ? 'This PP has several Magento records. Needs review.'
     : !matchRecord ? 'No Magento record for this PP. Needs review.'
-    : confirmedId !== matchRecord.entityId ? 'Confirm the Magento record in step 2.'
-    : '')
+    : ppConfirmGate(!writesOff, confirmedId === matchRecord.entityId))
     : checking ? 'Wait for the connection check.'
     : !chosen ? 'Pick a PP row in step 1.'
     : chosenProblem ? 'Review the chosen Notion record first.'
@@ -642,7 +686,8 @@ export function PpPreview() {
       <button type="button" role="tab" aria-selected={mode === 'single'} class="db-tab" onClick={() => setMode('single')}>Single <span class="db-pill">{singleStatus}</span></button>
       <button type="button" role="tab" aria-selected={mode === 'batch'} class="db-tab" onClick={() => setMode('batch')}>Batch <span class="db-pill">{batchCounts.label}</span></button>
     </div>
-    {mode === 'batch' ? <PpBatchWork rows={batchRows} results={batchResults} onBrowse={() => setMode('single')}
+    {mode === 'batch' ? <PpBatchWork rows={batchRows} results={batchResults} summaries={batchSummaries} run={run}
+      onPreviewAll={() => void previewAll()} onStop={() => { if (runJob.current) runJob.current.stopped = true; }} onBrowse={() => setMode('single')}
       onOpen={row => {
         if (!row.pageId) return;
         // Keeps the address source and tab; the entity ID, pairing and old result belong to the
@@ -677,6 +722,8 @@ export function PpPreview() {
         <span class={'db-pill db-pill--' + catalogueTone} role="status" aria-live="polite">{ppCatalogueStatus(index, loading)}</span>
       </div>
       {ppCatalogueReason(index, loading) ? <p class={index.coverage === 'error' ? 'db-warn' : 'db-note'} role={index.coverage === 'error' ? 'alert' : 'status'}>{index.reason}</p> : null}
+      <details class="db-disclosure db-pick" open={pickerOpen} onToggle={event => setPickerOpen((event.currentTarget as HTMLDetailsElement).open)}>
+        <summary>{chosen ? 'PP ' + chosen.code + ' · ' + ppTitleWithoutCode(chosen.name, chosen.code) + ' (Change PP)' : 'Choose a PP'}</summary>
       <label class="db-field"><span>Search loaded codes or titles</span><input value={filter} onInput={event => setFilter(event.currentTarget.value)} /></label>
       <p class="db-meta">{chosen ? 'Picked ' + chosen.code : 'None picked'} · {checked.length} ticked for Batch{search.matches > visible.length ? ` · showing the first ${visible.length} of ${search.matches}; narrow the search to see the rest` : ''}{searchHint ? ' · ' + searchHint : ''}</p>
       {index.rows.length && index.coverage !== 'complete' ? <p class="db-note">Not yet checked (catalogue incomplete): a code may still repeat.</p> : null}
@@ -717,6 +764,7 @@ export function PpPreview() {
       </tbody></table></div>
       {index.rows.length === 0 ? <p class="db-empty">No catalogue rows loaded yet. Press Load PP catalogue.</p>
         : visible.length === 0 ? <p class="db-empty">No loaded record matches this search.</p> : null}
+      </details>
     </section>
     {readMode === 'form' ? <>
     <section class="db-card">
@@ -762,27 +810,25 @@ export function PpPreview() {
     </> : <>
     <section class="db-card">
       <h2><span class="db-step">2</span>Match in Magento</h2>
-      <p class="db-note">Reads Magento's own PP list from an open Magento admin tab. Read only: nothing opens, changes or saves.</p>
-      <div class="db-actions">
-        <button type="button" class="db-btn" disabled={busy || listing} onClick={() => void readList()}>{listing ? 'Reading the Magento list…' : list?.status === 'ok' ? 'Read the Magento list again' : 'Read the Magento list'}</button>
-        <span class={'db-pill db-pill--' + listTone} role="status">{listing ? 'Reading' : !list ? 'Not read' : list.status === 'ok' ? `${list.records?.length ?? 0} records · ${list.host} · ${time(list.readAt)}` : 'Magento list ' + list.status}</span>
-      </div>
+      <p class="db-meta" role="status">{!chosen ? 'Pick a PP in step 1; its Magento record is matched by label.'
+        : listing ? 'Reading the Magento list…'
+        : list?.status !== 'ok' ? (list ? 'Magento list ' + list.status + '.' : 'Magento list not read yet.')
+        : protectedHit || !matchRecord ? 'No record matched.'
+        : <>Magento record {matchRecord.entityId} · matched by label ({matchRecord.label || 'no label'}) · read {time(list.readAt)}</>}</p>
       {list && list.status !== 'ok' ? <p class="db-note" role="alert">{list.reason}</p> : null}
       {labels && !labels.entries ? <p class="db-meta">{'Technique labels unavailable: ' + labels.reason + ' Catalogue ids are shown instead.'}</p> : null}
-      {list?.status !== 'ok' ? null
-        : !chosen ? <p class="db-hint">Pick a PP in step 1 to match it.</p>
+      {list?.status !== 'ok' || !chosen ? null
         : protectedHit ? <p class="db-warn" role="alert">{ppListRefusal(protectedHit)}</p>
-        : matchRecord ? <label class="db-pair"><input type="checkbox" checked={confirmedId === matchRecord.entityId} disabled={busy || !!chosenProblem}
-          onChange={event => { const yes = event.currentTarget.checked; generation.current++; setResult(null); setConfirmedId(yes ? matchRecord.entityId : ''); setEntityId(yes ? matchRecord.entityId : ''); }} />
-          <span>PP {chosenCode} → record {matchRecord.entityId} ({matchRecord.label || 'no label'}). This is the right Magento record.</span></label>
+        : matchRecord ? (writesOff ? null : <label class="db-pair"><input type="checkbox" checked={confirmedId === matchRecord.entityId} disabled={busy || !!chosenProblem}
+          onChange={event => { const yes = event.currentTarget.checked; generation.current++; setResult(null); setConfirmedId(yes ? matchRecord.entityId : ''); setConfirmedLabel(yes ? matchRecord.label ?? '' : ''); setEntityId(yes ? matchRecord.entityId : ''); }} />
+          <span>PP {chosenCode} → record {matchRecord.entityId} ({matchRecord.label || 'no label'}). This is the right Magento record.</span></label>)
         : match?.status === 'duplicate' ? <p class="db-warn" role="alert">PP {chosenCode} has {match.records.length} Magento records ({match.records.map(record => record.entityId).join(', ')}). Needs review: no record is chosen for you.</p>
         : <p class="db-warn" role="alert">No Magento record is labelled AS&gt;PP{(chosenCode ?? '').padStart(4, '0')}. Needs review.</p>}
-    </section>
-    <section class="db-card">
-      <h2><span class="db-step">3</span>Preview</h2>
-      <p class="db-meta">{chosen ? <>Previewing {chosen.code} · {ppTitleWithoutCode(chosen.name, chosen.code)}{matchRecord && confirmedId === matchRecord.entityId ? <> with Magento record {matchRecord.entityId}</> : null}.</> : 'No Notion PP picked. Click a row in step 1.'}</p>
-      <div class="db-actions"><button type="button" class="db-btn db-btn--primary" disabled={!!previewBlocked || busy} aria-busy={busy} onClick={() => void readFromList()}>{busy ? 'Reading selected PP…' : 'Preview selected PP'}</button></div>
-      {previewBlocked ? <p class="db-hint">Next: {previewBlocked}</p> : null}
+      <div class="db-actions">
+        <button type="button" class="db-btn db-btn--primary" disabled={!!previewBlocked || busy} aria-busy={busy} onClick={() => void previewRow(chosen!, true)}>{busy ? 'Reading selected PP…' : result ? 'Preview again' : 'Preview selected PP'}</button>
+        <button type="button" class="db-btn" disabled={busy || listing} onClick={() => void readList()}>{listing ? 'Reading the Magento list…' : list?.status === 'ok' ? 'Read the Magento list again' : 'Read the Magento list'}</button>
+      </div>
+      {previewBlocked && chosen ? <p class="db-hint">Next: {previewBlocked}</p> : null}
       <p class="db-note" role="status" aria-live="polite">{notice}</p>
     </section>
     </>}

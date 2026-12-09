@@ -2,7 +2,7 @@ import { h, Fragment } from 'preact';
 import { useState } from 'preact/hooks';
 import { PP_WRITES_ENABLED } from '../../../shared/flags';
 import type { PpCatalogIndexRow } from '../../../shared/ppCatalog';
-import { ppReviewLabel } from './ppPreviewModel';
+import { ppReviewLabel, ppTitleWithoutCode } from './ppPreviewModel';
 
 // With Apply and Save switched off, a code is as far as it can go once it is previewed.
 const writesOff = !PP_WRITES_ENABLED;
@@ -13,6 +13,11 @@ const writesOff = !PP_WRITES_ENABLED;
  */
 export type PpBatchStatus = 'waiting' | 'previewed' | 'applied' | 'saved' | 'attention' | 'skipped';
 export interface PpBatchResult { status: PpBatchStatus; note: string; at: number }
+/** One run of "Preview all" is capped, so a long queue cannot keep the page busy for minutes. */
+export const PP_BATCH_RUN_CAP = 50;
+/** What one previewed code came to: the plan counts and the verdict, never the whole preview. */
+export interface PpBatchSummary { missing: number; present: number; review: number; extras: number; verdictOk: boolean; verdictText: string }
+export interface PpBatchRun { running: boolean; done: number; total: number; current: string | null; note: string }
 
 const PP_BATCH_LABEL: Record<PpBatchStatus, string> = {
   waiting: 'Waiting',
@@ -35,6 +40,11 @@ export function ppPreviewBatchResult(previous: PpBatchResult | undefined, note: 
   return { status: 'previewed', note, at };
 }
 
+/** A run flags a code only over a waiting or already flagged one, never over a previewed, applied or saved one. */
+export function ppAttentionResult(previous: PpBatchResult | undefined, note: string, at: number): PpBatchResult | null {
+  return !previous || previous.status === 'waiting' || previous.status === 'attention' ? { status: 'attention', note, at } : null;
+}
+
 /**
  * A code the operator is finished with: saved or skipped, or previewed while Apply and Save are
  * switched off, so the queue moves on in preview-only mode too.
@@ -53,9 +63,13 @@ export function ppBatchCounts(statuses: Array<PpBatchStatus | undefined>, writes
   return { queued: statuses.length, skipped, done, label: done + ' of ' + statuses.length + ' done' + (skipped ? ' (' + skipped + ' skipped)' : '') };
 }
 
-export function PpBatchWork({ rows, results, onOpen, onSkip, onBrowse }: {
+export function PpBatchWork({ rows, results, summaries, run, onPreviewAll, onStop, onOpen, onSkip, onBrowse }: {
   rows: PpCatalogIndexRow[];
   results: Record<string, PpBatchResult>;
+  summaries: Record<string, PpBatchSummary>;
+  run: PpBatchRun | null;
+  onPreviewAll: () => void;
+  onStop: () => void;
   onOpen: (row: PpCatalogIndexRow) => void;
   onSkip: (row: PpCatalogIndexRow) => void;
   onBrowse: () => void;
@@ -86,7 +100,8 @@ export function PpBatchWork({ rows, results, onOpen, onSkip, onBrowse }: {
   return <>
     <section class="db-card">
       <div class="db-card-head"><h2>Batch work</h2><span class="db-badge">Batch</span></div>
-      <p class="db-note">{writesOff ? 'Open a code to preview it in Single. A code is done once previewed.' : 'Open a code to work on it in Single.'}</p>
+      <p class="db-note">{writesOff ? 'Preview all reads the Magento list once and previews each queued code in turn. A code is done once previewed. Open shows one in Single.' : 'Preview all reads each queued code in turn. Open a code to work on it in Single.'}</p>
+      {rows.length > PP_BATCH_RUN_CAP ? <p class="db-warn">{rows.length} codes are queued; one run previews the first {PP_BATCH_RUN_CAP}.</p> : null}
       <div class="db-pills">
         <span class="db-pill">{rows.length} queued</span>
         <span class="db-pill">{left} left</span>
@@ -94,13 +109,16 @@ export function PpBatchWork({ rows, results, onOpen, onSkip, onBrowse }: {
         {attention ? <span class="db-pill db-pill--warn">{attention} need attention</span> : null}
       </div>
       <div class="db-actions">
+        <button type="button" class="db-btn db-btn--primary" disabled={!rows.length || !!run?.running} onClick={onPreviewAll}>Preview all</button>
+        {run?.running ? <button type="button" class="db-btn" onClick={onStop}>Stop</button> : null}
         <button type="button" class="db-btn" onClick={onBrowse}>Choose codes in Single</button>
       </div>
+      {run ? <p class="db-meta" role="status" aria-live="polite">{run.running ? 'Previewing ' + Math.min(run.done + 1, run.total) + ' of ' + run.total + (run.current ? ' · ' + run.current : '') : run.note + ' ' + run.done + ' of ' + run.total + ' checked.'}</p> : null}
     </section>
     <section class="db-card">
       <h2><span class="db-step">1</span>Current code</h2>
       {current ? <>
-        <p><strong>{current.code ?? 'Unknown code'} · {current.name ?? 'Unknown title'}</strong></p>
+        <p><strong>{current.code ?? 'Unknown code'} · {current.name ? ppTitleWithoutCode(current.name, current.code) : 'Unknown title'}</strong></p>
         <div class="db-pills">
           <span class="db-pill">PP {current.code ?? 'unknown'}</span>
           <span class={'db-pill' + (ppReviewLabel(current.reviewStatus ?? null).label === 'Needs review' ? ' db-pill--warn' : '')}>{ppReviewLabel(current.reviewStatus ?? null).label}</span>
@@ -119,7 +137,7 @@ export function PpBatchWork({ rows, results, onOpen, onSkip, onBrowse }: {
       <h2>Queue</h2>
       <p class="db-note">Select a row to make it current.</p>
       <div class="db-table-wrap"><table class="db-table db-table--select">
-        <thead><tr><th scope="col">Order</th><th scope="col">Code</th><th scope="col">Title</th><th scope="col">Review</th><th scope="col">Status</th></tr></thead>
+        <thead><tr><th scope="col">Order</th><th scope="col">Code</th><th scope="col">Title</th><th scope="col">Notion review</th><th scope="col">Status</th><th scope="col">Missing</th><th scope="col">Present</th><th scope="col">Needs review</th><th scope="col">Extras</th><th scope="col">Verdict</th><th scope="col"></th></tr></thead>
         <tbody>
           {rows.map((row, index) => {
             const result = resultOf(row);
@@ -128,10 +146,14 @@ export function PpBatchWork({ rows, results, onOpen, onSkip, onBrowse }: {
               onClick={() => pick(index)}>
               <td>{index + 1}</td>
               <td class="db-mono">{row.code ?? 'Unknown'}</td>
-              <td>{row.name ?? 'Unknown'}</td>
+              <td>{row.name ? ppTitleWithoutCode(row.name, row.code) : 'Unknown'}</td>
               <td>{ppReviewLabel(row.reviewStatus ?? null).label}</td>
               <td><span class={'db-pill' + tone(status)}>{PP_BATCH_LABEL[status]}</span>
                 {result?.note ? <span class="db-meta"> {result.note}</span> : null}</td>
+              {(() => { const sum = row.pageId ? summaries[row.pageId] : undefined; return sum ? <>
+                <td>{sum.missing}</td><td>{sum.present}</td><td>{sum.review}</td><td>{sum.extras}</td>
+                <td><span class={'db-pill' + (sum.verdictOk ? ' db-pill--ok' : ' db-pill--warn')}>{sum.verdictText}</span></td></> : <><td></td><td></td><td></td><td></td><td></td></>; })()}
+              <td><button type="button" class="db-btn" onClick={event => { event.stopPropagation(); onOpen(row); }}>Open</button></td>
             </tr>;
           })}
         </tbody>

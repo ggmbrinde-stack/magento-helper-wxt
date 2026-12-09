@@ -5,9 +5,9 @@ import { act } from 'preact/test-utils';
 // @ts-expect-error - untyped transitive dependency
 import { JSDOM } from 'jsdom';
 import { PpPreview, ppTitleWithoutCode, ppVerdict, type PpVerdictInput } from '../src/dashboard/sections/ui/PpPreview';
-import { PpBatchWork, ppBatchCounts, ppPreviewBatchResult, type PpBatchResult } from '../src/dashboard/sections/ui/PpBatchWork';
+import { PpBatchWork, ppBatchCounts, ppPreviewBatchResult, ppAttentionResult, type PpBatchResult } from '../src/dashboard/sections/ui/PpBatchWork';
 import { PP_IGNORED_LOCATION_TABLE_WARNING } from '../src/dashboard/sections/ui/ppPreviewModel';
-import { ppReviewLabel, catalogProblems, loadPpIndex, ppCatalogueStatus, ppCatalogueReason, PP_NEUTRAL_NOTICE, PP_NOT_LOADED } from '../src/dashboard/sections/ui/ppPreviewModel';
+import { ppReviewLabel, ppConfirmGate, ppConfirmedChanged, ppListFresh, catalogProblems, loadPpIndex, ppCatalogueStatus, ppCatalogueReason, PP_NEUTRAL_NOTICE, PP_NOT_LOADED } from '../src/dashboard/sections/ui/ppPreviewModel';
 import { handleAuditMessage } from '../src/entrypoints/background/routers/audit';
 import type { PpCatalogIndexRow, PpCatalogResponse } from '../src/shared/ppCatalog';
 import type { PpFreshFormResponse } from '../src/core/messages';
@@ -641,7 +641,7 @@ test('a successful preview marks the code it ran for as Previewed, and the queue
     act(() => tabNamed(f.root, 'Batch').click());
     assert.match(f.root.textContent!, /Batch 1 of 2 done/);
     assert.deepEqual(queueStatus(f.root), [[' 0049 ', 'Previewed'], ['50', 'Waiting']]);
-    assert.match(f.root.textContent!, /Previewed with incomplete coverage\. Nothing was changed\./);
+    assert.match(f.root.textContent!, /Incomplete coverage\. Nothing was changed\./);
     // Preview only: a previewed code is done, so the current code moves on to the next one.
     assert.match(f.root.textContent!, /1 of 2 done/);
     assert.match(f.root.textContent!, /1 left/);
@@ -672,7 +672,7 @@ test('the picked queue row is kept by page id when codes are ticked or unticked'
   const [a, b, c] = [row(11, '11'), row(12, '12'), row(13, '13')];
   const opened: string[] = [];
   const view = (rows: PpCatalogIndexRow[], results: Record<string, PpBatchResult> = {}) => act(() => render(h(PpBatchWork, {
-    rows, results, onOpen: r => opened.push(r.code!), onSkip: () => {}, onBrowse: () => {} }), root));
+    rows, results, summaries: {}, run: null, onPreviewAll: () => {}, onStop: () => {}, onOpen: r => opened.push(r.code!), onSkip: () => {}, onBrowse: () => {} }), root));
   const current = () => root.querySelector('section:nth-of-type(2) p strong')!.textContent;
   const selected = () => root.querySelector('tr.db-row--selected')!.children[1]!.textContent;
   const pickRow = (code: string) => act(() => Array.from(root.querySelectorAll<HTMLElement>('tbody tr'))
@@ -698,7 +698,7 @@ test('the picked queue row is kept by page id when codes are ticked or unticked'
     assert.match(current()!, /^11 /);
     pickRow('11');
     // A picked row stays current even when it is done; Next code moves past the finished ones.
-    view([a, b, c], { [a.pageId!]: { status: 'previewed', note: 'Previewed. Nothing was changed.', at: 1 } });
+    view([a, b, c], { [a.pageId!]: { status: 'previewed', note: 'Nothing was changed.', at: 1 } });
     assert.match(current()!, /^11 /, 'the picked row is still 11 by id');
     act(() => Array.from(root.querySelectorAll('button')).find(x => x.textContent === 'Next code')!.click());
     assert.match(current()!, /^12 /);
@@ -783,9 +783,9 @@ test('the folded How box keeps the key safety lines', async () => {
   } finally { f.close(); }
 });
 
-// The list read (default): one Magento record per code, confirmed once; no tab pairing, no helper.
+// The list read (default): a click on a PP reads the list, matches the record by label and previews; no tab pairing, no helper.
 const listReply = (items: Record<string, unknown>[], extra: Record<string, unknown> = {}) =>
-  respond(listRead([{ status: 200, contentType: 'application/json', redirected: false, json: { items, totalRecords: items.length } }], extra), 1_900_000_000_000);
+  respond(listRead([{ status: 200, contentType: 'application/json', redirected: false, json: { items, totalRecords: items.length } }], extra), Date.now());
 const listItems = () => [listItem(49, 'AS>PP0049_Mug'), listItem(50, 'AS>PP0050_Pen'), listItem(365, 'AS>PP0365_Bag'), listItem(605, 'AS>PP0365_Bag copy'),
   listItem(429, 'AS>PP0429_Old')];
 async function listFixture() {
@@ -800,47 +800,38 @@ const readList = async (f: ReturnType<typeof fixture>, reply: unknown, occurrenc
 };
 const confirmBox = (f: ReturnType<typeof fixture>) => f.root.querySelector<HTMLInputElement>('label.db-pair input[type="checkbox"]');
 
-test('list read: PP 49 maps to record 49, confirmed once, previewed without a tab check or helper', async () => {
+test('list read: a click on PP 49 reads the list, matches record 49 and previews at once, with no confirm tick; the next code reuses the list', async () => {
   const f = await listFixture();
   try {
     assert.match(f.root.textContent!, /Match in Magento/);
     assert.doesNotMatch(f.root.textContent!, /Exact Magento custom-option entity ID/);
     f.pickRow(0);
-    assert.match(f.root.textContent!, /Next: Read the Magento list in step 2/);
-    await readList(f, listReply(listItems(), { catalogue: { state: 'ok', entityId: '49', options: [{ value: '12', label: 'Laser' }] } }));
     assert.deepEqual(f.pending.find(p => p.message.type === 'READ_PP_LIST')!.message, { type: 'READ_PP_LIST', catalogue: true });
-    assert.match(f.root.textContent!, /PP 49 → record 49 \(AS>PP0049_Mug\)/);
-    assert.match(f.root.textContent!, /1 technique labels read from record 49/);
-    assert.equal(f.previewDisabled(), true);
-    assert.match(f.root.textContent!, /Next: Confirm the Magento record in step 2/);
-    f.pair();
-    assert.equal(confirmBox(f)!.checked, true);
-    assert.equal(f.previewDisabled(), false);
-    f.click('Preview selected PP');
-    const reads = f.pending.filter(p => p.message.type === 'READ_PP_LIST');
-    assert.equal(reads.length, 2); assert.deepEqual(reads[1]!.message, { type: 'READ_PP_LIST', catalogue: true, labelsFor: 'bestofgifts.pt' }, 'labels are read once per host');
+    await f.resolve('READ_PP_LIST', listReply(listItems(), { catalogue: { state: 'ok', entityId: '49', options: [{ value: '12', label: 'Laser' }] } }));
     await f.resolve('FETCH_PP_PREVIEW_CATALOG', desired(row(1, ' 0049 ')));
-    await f.resolve('READ_PP_LIST', listReply(listItems()), 1);
+    assert.match(f.root.textContent!, /Magento record 49 · matched by label \(AS>PP0049_Mug\)/);
+    assert.match(f.root.textContent!, /Magento list \(saved data\) and Notion read now\. Previewing changes nothing\./);
     assert.match(f.root.textContent!, /Magento record \d+ ·/);
-    assert.match(f.root.textContent!, /Magento record 49/);
-    assert.match(f.root.textContent!, /Magento Options Grid list \(saved data\)/);
-    assert.match(f.root.textContent!, /Previewing changes nothing/);
+    assert.match(f.root.textContent!, /Read once this session for bestofgifts\.pt/);
+    assert.equal(confirmBox(f), null); assert.equal(f.previewDisabled(), false);
     assert.equal(f.messages.some(m => ['CHECK_PP_CONNECTION', 'READ_PP_FRESH_FORM'].includes(m.type)), false);
     f.noWrites();
-    // Picking another code drops the confirmation and the preview; the list stays for the session.
+    // The next code finds its record in the fresh list: no second read, and no tick in between.
     f.pickRow(1);
-    assert.doesNotMatch(f.root.textContent!, /Magento record \d+ ·/);
-    assert.match(f.root.textContent!, /PP 50 → record 50/);
-    assert.equal(confirmBox(f)!.checked, false);
-    assert.equal(f.previewDisabled(), true);
+    await f.resolve('FETCH_PP_PREVIEW_CATALOG', desired(row(2, '50')), 1);
+    assert.equal(f.pending.filter(p => p.message.type === 'READ_PP_LIST').length, 1, 'the fresh list is reused');
+    assert.match(f.root.textContent!, /Magento record 50 · matched by label/);
+    // "Preview again" asks Magento once more.
+    f.click('Preview again');
+    assert.equal(f.pending.filter(p => p.message.type === 'READ_PP_LIST').length, 2);
   } finally { f.close(); }
 });
 
-test('list read: duplicate records, a missing record and protected codes stop before any preview', async () => {
+test('list read: duplicate records, a missing record and protected codes stop with their reason and never reach Notion', async () => {
   const f = await listFixture();
   try {
     f.pickRow(2);
-    await readList(f, listReply(listItems()));
+    await f.resolve('READ_PP_LIST', listReply(listItems()));
     assert.match(f.root.textContent!, /PP 365 has 2 Magento records \(365, 605\)\. Needs review/);
     assert.equal(confirmBox(f), null); assert.equal(f.previewDisabled(), true);
     f.pickRow(3);
@@ -850,6 +841,7 @@ test('list read: duplicate records, a missing record and protected codes stop be
     assert.match(f.root.textContent!, /No Magento record is labelled AS>PP0077\. Needs review/);
     assert.equal(confirmBox(f), null); assert.equal(f.previewDisabled(), true);
     assert.equal(f.messages.some(m => m.type === 'FETCH_PP_PREVIEW_CATALOG'), false);
+    assert.equal(f.pending.filter(p => p.message.type === 'READ_PP_LIST').length, 1);
   } finally { f.close(); }
 });
 
@@ -857,30 +849,40 @@ test('list read: a sign-in reply never reads as an empty list', async () => {
   const f = await listFixture();
   try {
     f.pickRow(0);
-    await readList(f, respond(listRead([{ status: 200, contentType: 'text/html', redirected: false, parseError: true }]), 1));
+    await f.resolve('READ_PP_LIST', respond(listRead([{ status: 200, contentType: 'text/html', redirected: false, parseError: true }]), 1));
     assert.match(f.root.textContent!, /Sign in to Magento/);
     assert.doesNotMatch(f.root.textContent!, /0 records/);
     assert.equal(confirmBox(f), null); assert.equal(f.previewDisabled(), true);
+    assert.equal(f.messages.some(m => m.type === 'FETCH_PP_PREVIEW_CATALOG'), false);
     await readList(f, { source: 'magento-options-list', status: 'ok', reason: 'forged', host: 'bestofgifts.pt', readAt: 1, totalRecords: 1, records: [] }, 1);
     assert.match(f.root.textContent!, /Invalid Magento list reply/);
     assert.equal(f.previewDisabled(), true);
   } finally { f.close(); }
 });
 
-test('list read: a record that changed between confirmation and preview is not compared', async () => {
-  const f = await listFixture();
-  try {
-    f.pickRow(0);
-    await readList(f, listReply(listItems()));
-    f.pair();
-    f.click('Preview selected PP');
-    await f.resolve('FETCH_PP_PREVIEW_CATALOG', desired(row(1, ' 0049 ')));
-    await f.resolve('READ_PP_LIST', listReply([listItem(49, 'AS>PP0049_Mug renamed'), listItem(50, 'AS>PP0050_Pen')]), 1);
-    assert.match(f.root.textContent!, /The Magento list changed for this PP\. Confirm the record again/);
-    assert.doesNotMatch(f.root.textContent!, /Magento record \d+ ·/);
-    assert.equal(confirmBox(f)!.checked, false);
-    f.noWrites();
-  } finally { f.close(); }
+test('the confirm tick gates Preview only on the Apply/Save path, and a list read stays fresh for a few minutes', () => {
+  assert.equal(ppConfirmGate(false, false), '', 'preview-only: no tick');
+  assert.equal(ppConfirmGate(true, false), 'Confirm the Magento record in step 2.');
+  assert.equal(ppConfirmGate(true, true), '');
+  assert.equal(ppListFresh({ status: 'ok', readAt: 1_000 }, 1_000 + 60_000), true);
+  assert.equal(ppListFresh({ status: 'ok', readAt: 1_000 }, 1_000 + 4 * 60_000), false);
+  assert.equal(ppListFresh({ status: 'signed-out', readAt: 1_000 }, 1_000), false);
+  assert.equal(ppListFresh(null), false);
+});
+
+test('with Apply on, a record that changed between confirmation and preview is not accepted (id or label)', () => {
+  assert.equal(ppConfirmedChanged('', '', { entityId: '49', label: 'AS>PP0049_Mug' }), false, 'nothing confirmed');
+  assert.equal(ppConfirmedChanged('49', 'AS>PP0049_Mug', { entityId: '49', label: 'AS>PP0049_Mug' }), false);
+  assert.equal(ppConfirmedChanged('49', 'AS>PP0049_Mug', { entityId: '50', label: 'AS>PP0049_Mug' }), true, 'another record');
+  assert.equal(ppConfirmedChanged('49', 'AS>PP0049_Mug', { entityId: '49', label: 'AS>PP0049_Cup' }), true, 'same id, new label');
+  assert.equal(ppConfirmedChanged('49', 'AS>PP0049_Mug', { entityId: '49' }), true, 'label gone');
+  assert.equal(ppConfirmGate(true, false) !== '', true, 'and the tick is still needed');
+});
+
+test('a run flags a code only over a waiting or flagged one', () => {
+  assert.equal(ppAttentionResult(undefined, 'x', 1)?.status, 'attention');
+  assert.equal(ppAttentionResult({ status: 'waiting', note: '', at: 0 }, 'x', 1)?.status, 'attention');
+  for (const status of ['previewed', 'applied', 'saved', 'skipped'] as const) assert.equal(ppAttentionResult({ status, note: '', at: 0 }, 'x', 1), null, status);
 });
 
 test('list read: the old form read stays reachable behind its toggle', async () => {
@@ -897,15 +899,15 @@ test('list read: technique labels from one host are never used for another', asy
   const f = await listFixture();
   try {
     f.pickRow(0);
-    await readList(f, listReply(listItems(), { catalogue: { state: 'ok', entityId: '49', options: [{ value: '12', label: 'Laser' }] } }));
-    assert.match(f.root.textContent!, /Read once this session for bestofgifts\.pt/);
-    f.pair();
-    f.click('Preview selected PP');
-    assert.deepEqual(f.pending.filter(p => p.message.type === 'READ_PP_LIST')[1]!.message, { type: 'READ_PP_LIST', catalogue: true, labelsFor: 'bestofgifts.pt' });
+    await f.resolve('READ_PP_LIST', listReply(listItems(), { catalog: undefined, catalogue: { state: 'ok', entityId: '49', options: [{ value: '12', label: 'Laser' }] } }));
     await f.resolve('FETCH_PP_PREVIEW_CATALOG', desired(row(1, ' 0049 ')));
+    assert.match(f.root.textContent!, /Read once this session for bestofgifts\.pt/);
+    f.click('Preview again');
+    assert.deepEqual(f.pending.filter(p => p.message.type === 'READ_PP_LIST')[1]!.message, { type: 'READ_PP_LIST', catalogue: true, labelsFor: 'bestofgifts.pt' });
     // The second read came from the QA host and brought no labels: the production labels stay out.
     await f.resolve('READ_PP_LIST', respond(listRead([{ status: 200, contentType: 'application/json', redirected: false, json: { items: listItems(), totalRecords: 5 } }]),
-      1_900_000_000_000, 'bestofgifts-pt-qa.toogas.net'), 1);
+      Date.now(), 'bestofgifts-pt-qa.toogas.net'), 1);
+    await f.resolve('FETCH_PP_PREVIEW_CATALOG', desired(row(1, ' 0049 ')), 1);
     assert.match(f.root.textContent!, /Magento record \d+ ·/);
     assert.match(f.root.textContent!, /No labels: the technique labels were not read/);
     assert.doesNotMatch(f.root.textContent!, /Frente\s*12\s*Laser/);
@@ -948,7 +950,7 @@ test('a leading "code —" is dropped from the Notion title only when it is the 
 async function batchListFixture(ticks: number[]) {
   const f = fixture(undefined, 'list');
   f.click('Load PP catalogue');
-  await f.resolve('FETCH_PP_CATALOG_INDEX_PAGE', page([row(1, ' 0049 '), row(2, '50'), row(3, '365'), row(4, '429'), row(5, '77')]));
+  await f.resolve('FETCH_PP_CATALOG_INDEX_PAGE', page([{ ...row(1, ' 0049 '), name: '0049 — Mug' }, row(2, '50'), row(3, '365'), row(4, '429'), row(5, '77')]));
   for (const n of ticks) f.checkRow(n);
   const tab = (text: string) => Array.from(f.root.querySelectorAll<HTMLElement>('[role="tab"]')).find(node => node.textContent!.startsWith(text))!;
   const toBatch = () => act(() => tab('Batch').click());
@@ -964,22 +966,19 @@ test('batch with the list read: three ticked codes previewed in turn end at "3 o
     const rows = [row(1, ' 0049 '), row(2, '50'), row(5, '77')];
     toBatch();
     assert.match(f.root.textContent!, /3 queued/); assert.match(f.root.textContent!, /0 of 3 done/);
+    assert.match(f.root.textContent!, /Mug/); assert.doesNotMatch(f.root.textContent!, /0049 — Mug/, 'the same-code prefix is dropped');
     for (let i = 0; i < 3; i++) {
       f.click('Open this code in Single');
-      // The list is read once, for the first code; the others find their record in it and still ask for the confirmation.
-      if (i === 0) await readList(f, listReply(items)); else {
-        assert.equal(f.pending.filter(p => p.message.type === 'READ_PP_LIST').length, i + 1, 'no extra list read before the preview');
-        assert.match(f.root.textContent!, /→ record/); assert.equal(confirmBox(f)!.checked, false); assert.equal(f.previewDisabled(), true);
-      }
-      f.pair(); assert.equal(f.previewDisabled(), false);
-      f.click('Preview selected PP');
+      // The list is read once, for the first code; the others find their record in it.
+      if (i === 0) await f.resolve('READ_PP_LIST', listReply(items));
+      assert.equal(f.pending.filter(p => p.message.type === 'READ_PP_LIST').length, 1, 'one list read for the whole batch');
       await f.resolve('FETCH_PP_PREVIEW_CATALOG', desired(rows[i]), i);
-      await f.resolve('READ_PP_LIST', listReply(items), i + 1);
       assert.match(f.root.textContent!, /Magento record \d+ ·/);
       toBatch();
       assert.match(f.root.textContent!, new RegExp(i + 1 + ' of 3 done'));
     }
     assert.deepEqual(queue(), [[' 0049 ', 'Previewed'], ['50', 'Previewed'], ['77', 'Previewed']]);
+    assert.doesNotMatch(f.root.textContent!, /Previewed\s*Previewed/);
     f.noWrites();
   } finally { f.close(); }
 });
@@ -989,14 +988,14 @@ test('batch with the list read: several records, a protected code and a missing 
   try {
     toBatch();
     f.click('Open this code in Single');
-    await readList(f, listReply(listItems()));
+    await f.resolve('READ_PP_LIST', listReply(listItems()));
     toBatch(); select(1); f.click('Open this code in Single');
     toBatch(); select(2); f.click('Open this code in Single');
     toBatch();
     assert.deepEqual(queue().map(entry => entry[1]), ['Needs attention', 'Needs attention', 'Needs attention']);
-    assert.match(f.root.textContent!, /PP 365 has 2 Magento records\. Needs review/);
+    assert.match(f.root.textContent!, /PP 365 has 2 Magento records/);
     assert.match(f.root.textContent!, /Refused: PP429 is protected/);
-    assert.match(f.root.textContent!, /No Magento record for this PP\. Needs review/);
+    assert.match(f.root.textContent!, /No Magento record for this PP/);
     assert.match(f.root.textContent!, /0 of 3 done/); assert.match(f.root.textContent!, /3 need attention/);
     f.noWrites();
   } finally { f.close(); }
@@ -1006,20 +1005,19 @@ test('batch with the list read: an attention code whose block is cleared and the
   const { f, toBatch, queue } = await batchListFixture([2]);
   try {
     toBatch(); f.click('Open this code in Single');
-    await readList(f, listReply(listItems()));
+    await f.resolve('READ_PP_LIST', listReply(listItems()));
     toBatch();
-    assert.deepEqual(queue(), [['365', 'Needs attention']]); assert.match(f.root.textContent!, /0 of 1 done/);
+    assert.deepEqual(queue().map(entry => entry[1]), ['Needs attention']); assert.match(f.root.textContent!, /0 of 1 done/);
     // The duplicate record is gone from the list: one record is left for 365.
-    const fixed = listItems().filter(item => (item as { id?: unknown }).id !== 605 && !JSON.stringify(item).includes('PP0365_Bag copy'));
+    const fixed = listItems().filter(item => !JSON.stringify(item).includes('PP0365_Bag copy'));
     f.click('Open this code in Single');
     f.click('Read the Magento list again'); await f.resolve('READ_PP_LIST', listReply(fixed), 1);
-    f.pair();
     f.click('Preview selected PP');
-    await f.resolve('FETCH_PP_PREVIEW_CATALOG', desired(row(3, '365')), 0);
     await f.resolve('READ_PP_LIST', listReply(fixed), 2);
+    await f.resolve('FETCH_PP_PREVIEW_CATALOG', desired(row(3, '365')), 0);
     assert.match(f.root.textContent!, /Magento record 365/);
     toBatch();
-    assert.deepEqual(queue(), [['365', 'Previewed']]); assert.match(f.root.textContent!, /1 of 1 done/);
+    assert.deepEqual(queue().map(entry => entry[1]), ['Previewed']); assert.match(f.root.textContent!, /1 of 1 done/);
     f.noWrites();
   } finally { f.close(); }
 });
@@ -1028,11 +1026,70 @@ test('batch with the list read: skipping an attention code counts it as skipped'
   const { f, toBatch, queue } = await batchListFixture([2, 4]);
   try {
     toBatch(); f.click('Open this code in Single');
-    await readList(f, listReply(listItems()));
+    await f.resolve('READ_PP_LIST', listReply(listItems()));
     toBatch();
     assert.equal(queue()[0]![1], 'Needs attention');
     f.click('Skip this code');
-    assert.deepEqual(queue(), [['365', 'Skipped'], ['77', 'Waiting']]);
+    assert.deepEqual(queue().map(entry => entry[1]), ['Skipped', 'Waiting']);
     assert.match(f.root.textContent!, /1 of 2 done \(1 skipped\)/);
+  } finally { f.close(); }
+});
+
+test('batch Preview all: one list read, each code in turn, 868 stops with its reason, and a results table', async () => {
+  const { f, toBatch, queue } = await batchListFixture([0, 1, 2]);
+  try {
+    toBatch();
+    f.click('Preview all');
+    assert.equal(f.pending.filter(p => p.message.type === 'READ_PP_LIST').length, 1);
+    await f.resolve('READ_PP_LIST', listReply(listItems()));
+    // Sequential: the second code is not asked for before the first one is answered.
+    assert.equal(f.pending.filter(p => p.message.type === 'FETCH_PP_PREVIEW_CATALOG').length, 1);
+    assert.match(f.root.textContent!, /Previewing 1 of 3/);
+    await f.resolve('FETCH_PP_PREVIEW_CATALOG', desired(row(1, ' 0049 ')), 0);
+    assert.equal(f.pending.filter(p => p.message.type === 'FETCH_PP_PREVIEW_CATALOG').length, 2);
+    await f.resolve('FETCH_PP_PREVIEW_CATALOG', desired(row(2, '50')), 1);
+    assert.equal(f.pending.filter(p => p.message.type === 'READ_PP_LIST').length, 1, 'one list read for the run');
+    assert.deepEqual(queue().map(entry => entry[1]), ['Previewed', 'Previewed', 'Needs attention']);
+    assert.match(f.root.textContent!, /Finished\. 3 of 3 checked/);
+    assert.match(f.root.textContent!, /PP 365 has 2 Magento records/);
+    assert.match(f.root.textContent!, /2 of 3 done/);
+    const headers = Array.from(f.root.querySelectorAll('thead th')).map(th => th.textContent);
+    for (const name of ['Missing', 'Present', 'Needs review', 'Extras', 'Verdict']) assert.ok(headers.includes(name), name);
+    const first = f.root.querySelectorAll('tbody tr')[0]!;
+    assert.equal(first.children[5]!.textContent, '0'); assert.match(first.children[9]!.textContent!, /no comparison/);
+    assert.ok(Array.from(first.querySelectorAll('button')).some(b => b.textContent === 'Open'));
+    // Open shows the code in Single, which previews it from the same fresh list.
+    act(() => Array.from(first.querySelectorAll('button')).find(b => b.textContent === 'Open')!.click());
+    assert.match(f.root.textContent!, /Pick a Notion PP/);
+    f.noWrites();
+  } finally { f.close(); }
+});
+
+test('batch Preview all: a signed-out list ends the run once, flags nothing, and summaries are cleared at each run', async () => {
+  const { f, toBatch, queue } = await batchListFixture([0, 1, 2]);
+  try {
+    toBatch();
+    f.click('Preview all');
+    await f.resolve('READ_PP_LIST', respond(listRead([{ status: 200, contentType: 'text/html', redirected: false, parseError: true }]), 1));
+    assert.equal(f.pending.filter(p => p.message.type === 'READ_PP_LIST').length, 1, 'no read per code');
+    assert.equal(f.pending.some(p => p.message.type === 'FETCH_PP_PREVIEW_CATALOG'), false);
+    assert.match(f.root.textContent!, /Stopped: .*Sign in to Magento/);
+    assert.deepEqual(queue().map(entry => entry[1]), ['Waiting', 'Waiting', 'Waiting']);
+  } finally { f.close(); }
+});
+
+test('batch Preview all: Stop halts the run before the next code', async () => {
+  const { f, toBatch, queue } = await batchListFixture([0, 1]);
+  try {
+    toBatch();
+    f.click('Preview all');
+    await f.resolve('READ_PP_LIST', listReply(listItems()));
+    f.click('Stop');
+    await f.resolve('FETCH_PP_PREVIEW_CATALOG', desired(row(1, ' 0049 ')), 0);
+    assert.equal(f.pending.filter(p => p.message.type === 'FETCH_PP_PREVIEW_CATALOG').length, 1, 'no second code after Stop');
+    assert.match(f.root.textContent!, /Stopped\./);
+    assert.deepEqual(queue().map(entry => entry[1]), ['Waiting', 'Waiting']);
+    assert.equal(Array.from(f.root.querySelectorAll('button')).some(b => b.textContent === 'Stop'), false);
+    f.noWrites();
   } finally { f.close(); }
 });
