@@ -115,27 +115,28 @@ test('migration list: ready filter, reasons, Magento match, codes only for copya
   assert.deepEqual([row('558')[0]!.state, row('558')[0]!.magento.status, row('558')[0]!.suggested], ['ready', 'one', '1002'], 'skips the record code 1000 and the set code 1001');
   assert.ok(row('558')[0]!.diff, 'compared with its record');
   assert.deepEqual([row('29')[0]!.state, row('29')[0]!.magento.status, row('29')[0]!.suggested], ['ready', 'none', null]);
-  assert.equal(ppNoCodeReason(row('29')[0]!, true), 'Needs exactly one Magento record.');
+  assert.equal(ppNoCodeReason(row('29')[0]!, true), 'No code (needs 1 record)');
   assert.deepEqual([row('30')[0]!.state, row('30')[0]!.pending], ['open', ['Confirmar A4']]);
-  assert.deepEqual([row('31')[0]!.state, row('31')[0]!.reason], ['check', 'Pendências técnicas could not be read']);
-  assert.ok(row('32').every(item => item.state === 'check' && item.reason === 'two v2 pages share this code'));
+  assert.deepEqual([row('31')[0]!.state, row('31')[0]!.reason], ['check', 'Pendências unreadable']);
+  assert.ok(row('32').every(item => item.state === 'check' && item.reason === 'Code on two pages'));
   assert.equal(row('34')[0]!.state, 'check');
   assert.deepEqual([row('429')[0]!.state, row('429')[0]!.magento.status, row('429')[0]!.suggested], ['ready', 'protected', null]);
   assert.deepEqual(list.notReady, [
-    { reason: 'open Pendências técnicas', count: 1 }, { reason: 'Pendências técnicas could not be read', count: 1 },
-    { reason: 'two v2 pages share this code', count: 2 }, { reason: 'the page read failed', count: 1 }]);
+    { reason: 'Open points', count: 1 }, { reason: 'Pendências unreadable', count: 1 },
+    { reason: 'Code on two pages', count: 2 }, { reason: 'Read failed', count: 1 }]);
+  assert.deepEqual(row('34')[0]!.pending, ['The Notion page read failed. Retry explicitly.'], 'the full error stays available');
   const guarded = ppMigrationList({ index: [page(1, '558'), page(2, '30')], details: new Map([[id(1), detail(1)], [id(2), detail(2)]]),
     magento: { records: [{ ...record('558', '700'), fields: { option_title: 'Cópia do PP601', attribute_set_id: '500' } }, record('30', '702'), record('30', '703')], setCodes: [] }, snapshot });
   assert.deepEqual(guarded.rows.map(item => [item.code, item.magento.status, item.suggested]), [['30', 'duplicate', null], ['558', 'protected', null]],
     'the copy match: a record whose title names PP601 is protected, two records are a duplicate');
   const capped = ppMigrationList({ index: [page(1, '558'), page(2, '29')], details: new Map([[id(1), detail(1)]]), magento, snapshot, unread: new Set([id(2)]) });
-  assert.equal(capped.rows[0]!.reason, `over the ${PP_MIGRATION_PAGE_CAP}-page limit, not read`);
+  assert.equal(capped.rows[0]!.reason, 'Over page limit');
   const unclear = ppMigrationList({ index: [page(1, '558')], details: new Map([[id(1), detail(1, { pendencias: ['Sem pendências técnicas: aguarda foto'] })]]), magento, snapshot });
   assert.deepEqual([unclear.rows[0]!.state, unclear.rows[0]!.reason, unclear.rows[0]!.pending, unclear.rows[0]!.suggested],
-    ['check', 'Pendências técnicas line not recognised', ['Sem pendências técnicas: aguarda foto'], null], 'checked by hand with the line shown, no code');
+    ['check', 'Unclear Pendências line', ['Sem pendências técnicas: aguarda foto'], null], 'checked by hand with the line shown, no code');
   const offline = ppMigrationList({ index, details, magento: null, snapshot });
   assert.ok(offline.rows.every(item => item.suggested === null && item.magento.status === 'unread' && !item.diff));
-  assert.equal(ppNoCodeReason(offline.rows.find(item => item.code === '558')!, false), 'Read Magento to suggest a code.');
+  assert.equal(ppNoCodeReason(offline.rows.find(item => item.code === '558')!, false), 'No code (Magento not read)');
   const broken = ppMigrationList({ index: [page(1, '558')], details: new Map([[id(1), detail(1, { newLines: ['New (proposta)'] })]]), magento, snapshot });
   assert.deepEqual([broken.rows[0]!.state, broken.rows[0]!.newProblem, broken.rows[0]!.diff], ['ready', 'The New column has no "Face / local" table.', null], 'a table it cannot parse is said, not guessed');
 });
@@ -172,15 +173,18 @@ test('migration card: empty until clicked, then the counts, read times, ready ro
     : assert.fail('unexpected ' + message.type));
   assert.equal(ui.sent.length, 0, 'nothing is read before the click');
   assert.match(ui.text(), /Read-only/);
-  ui.button('Read the migration list').click();
-  await ui.until(() => /Validado 2/.test(ui.text()));
+  ui.button('Read list').click();
+  await ui.until(() => /2 Validado/.test(ui.text()));
   assert.deepEqual(ui.sent, ['FETCH_PP_CATALOG_INDEX_PAGE', 'READ_PP_LIST', 'FETCH_PP_MIGRATION_DETAIL', 'FETCH_PP_MIGRATION_DETAIL'], 'only reads, one Validado page at a time');
-  assert.match(ui.text(), /Validado 2 · ready 1 · not ready 1 \(open Pendências técnicas: 1\)/);
+  assert.match(ui.text(), /2 Validado · 1 ready · 1 not ready/);
+  assert.match(ui.root.querySelector('details')!.textContent, /Open points: 1/, 'the reasons are folded under the counts');
+  assert.equal(ui.root.querySelectorAll('.db-warn').length, 0, 'nothing is wrong, so no warning');
   assert.match(ui.text(), /Notion read at .* · Magento read at .*\(bestofgifts\.pt\)/);
   const rows = [...ui.root.querySelectorAll('tbody tr')].map((row: any) => row.textContent as string);
   assert.equal(rows.length, 2);
-  assert.match(rows[0]!, /PP30.*Not ready.*Confirmar A4.*No Magento record carries PP30/);
-  assert.match(rows[1]!, /PP558.*Ready.*One record \(700\)\.1001\+4 added · -2 removed · 0 same/, 'code 1000 is held by an attribute set');
+  assert.match(rows[0]!, /PP30.*Open points1 open point.*Confirmar A4.*Not in Magento/);
+  assert.match(rows[1]!, /PP558.*Ready.*Record 7001001\+4 -2 =0/, 'code 1000 is held by an attribute set');
+  assert.ok(ui.root.querySelectorAll('tbody tr')[0].querySelector('details li'), 'the open point is folded in its row');
   assert.ok(ui.button('Read again'));
 });
 
@@ -192,18 +196,18 @@ test('migration card: at most 200 page reads per run, the lowest codes first; ca
       nextCursor: (message as { cursor?: string }).cursor ? String(Number((message as { cursor?: string }).cursor) + 1) : '1' }
     : message.type === 'READ_PP_LIST' ? { ...magentoList([]), catalogue: { ...magentoList([]).catalogue, setCodesCapped: true } }
     : detail(Number(message.pageId!.slice(-12))));
-  ui.button('Read the migration list').click();
-  await ui.until(() => /Validado 202/.test(ui.text()));
+  ui.button('Read list').click();
+  await ui.until(() => /202 Validado/.test(ui.text()));
   assert.equal(ui.sent.filter(type => type === 'FETCH_PP_MIGRATION_DETAIL').length, PP_MIGRATION_PAGE_CAP);
-  assert.match(ui.text(), /2 Validado page\(s\) are over the limit of 200 page reads per run and were not read/);
-  assert.match(ui.text(), /over the 200-page limit, not read: 2/);
-  assert.match(ui.text(), /PP203.*Check by hand.*over the 200-page limit/, 'the highest codes are the ones left out');
-  assert.match(ui.text(), /only the first 5000 names were read/);
+  assert.match(ui.text(), /2 page\(s\) not read \(limit 200 per run\)\./);
+  assert.match(ui.text(), /Over page limit: 2/);
+  assert.match(ui.text(), /PP203.*Check by hand.*Over page limit/, 'the highest codes are the ones left out');
+  assert.match(ui.text(), /Only 5000 attribute sets read; Copy re-checks the set name\./);
 });
 
 test('migration card: Notion not connected, Magento asleep and no Validado page each say so', async t => {
   const auth = await card(t, () => ({ status: 'auth', rows: [], hasMore: false, nextCursor: null, checkedAt: '2026-12-09T10:00:00.000Z', reason: 'Configure the existing Notion integration in Settings.' }));
-  auth.button('Read the migration list').click();
+  auth.button('Read list').click();
   await auth.until(() => /Configure the existing Notion integration/.test(auth.text()));
   assert.deepEqual(auth.sent, ['FETCH_PP_CATALOG_INDEX_PAGE'], 'stops before Magento and the pages');
   render(null, auth.root);
@@ -211,13 +215,13 @@ test('migration card: Notion not connected, Magento asleep and no Validado page 
   const asleep = await card(t, message => message.type === 'FETCH_PP_CATALOG_INDEX_PAGE' ? indexPage([page(1, '558')])
     : message.type === 'READ_PP_LIST' ? { source: 'magento-options-list', status: 'no-admin-tab', reason: 'Your Magento tab is asleep or still loading. Click it (refresh if needed), then retry.' }
     : detail(1));
-  asleep.button('Read the migration list').click();
-  await asleep.until(() => /Validado 1/.test(asleep.text()));
-  assert.match(asleep.text(), /Magento not read, so no codes are suggested and nothing is compared: Your Magento tab is asleep/);
-  assert.match(asleep.text(), /Read Magento to suggest a code\./);
+  asleep.button('Read list').click();
+  await asleep.until(() => /1 Validado/.test(asleep.text()));
+  assert.match(asleep.text(), /Magento not read: Your Magento tab is asleep/);
+  assert.match(asleep.text(), /No code \(Magento not read\)/);
   render(null, asleep.root);
 
   const empty = await card(t, () => indexPage([page(1, '558', 'A rever')]));
-  empty.button('Read the migration list').click();
-  await empty.until(() => /No v2 page is Validado yet/.test(empty.text()));
+  empty.button('Read list').click();
+  await empty.until(() => /No Validado pages\./.test(empty.text()));
 });

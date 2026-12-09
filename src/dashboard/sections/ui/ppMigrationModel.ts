@@ -151,7 +151,7 @@ export interface PpMigrationList {
   notReady: Array<{ reason: string; count: number }>;
 }
 
-const PROTECTED_REASON = 'protected code';
+const PROTECTED_REASON = 'Protected';
 
 /** The whole list, pure. Rows stay in old-code order. */
 export function ppMigrationList(input: PpMigrationInput): PpMigrationList {
@@ -166,15 +166,15 @@ export function ppMigrationList(input: PpMigrationInput): PpMigrationList {
     const detail = row.pageId ? input.details.get(row.pageId) : undefined;
     const base = { pageId: row.pageId ?? '', code: code || (row.code ?? ''), name: row.name ?? '', shortOptions: row.options ?? null,
       pending: [] as string[], suggested: null, newProblem: null as string | null, diff: null as PpMigrationDiff | null };
-    let magento: PpMigrationRow['magento'] = { status: 'unread', text: 'Magento was not read.' };
+    let magento: PpMigrationRow['magento'] = { status: 'unread', text: 'Not read' };
     if (input.magento && code) {
       // The same match and protection check the copy uses, so the list and the copy agree.
       const match = ppListMatch(input.magento.records, code);
       const hit = match.status === 'one' ? ppListProtected(match.records[0]!) : null;
-      magento = PROTECTED_PP_CODE_LIST.includes(code) || hit ? { status: 'protected', text: `PP${hit ?? code} is protected and is never migrated.` }
-        : match.status === 'one' ? { status: 'one', text: `One record (${match.records[0]!.entityId}).`, record: match.records[0]! }
-        : match.status === 'duplicate' ? { status: 'duplicate', text: `${match.records.length} records carry PP${code}.` }
-        : { status: 'none', text: `No Magento record carries PP${code}.` };
+      magento = PROTECTED_PP_CODE_LIST.includes(code) || hit ? { status: 'protected', text: hit && hit !== code ? `Protected (PP${hit})` : 'Protected' }
+        : match.status === 'one' ? { status: 'one', text: `Record ${match.records[0]!.entityId}`, record: match.records[0]! }
+        : match.status === 'duplicate' ? { status: 'duplicate', text: `${match.records.length} records` }
+        : { status: 'none', text: 'Not in Magento' };
     }
     const definition = detail?.status === 'found' && detail.newLines ? ppMigrationDefinition(row, detail.newLines) : null;
     const table = detail?.status === 'found' ? ppMigrationNewTable(definition) : { rows: [], problem: null };
@@ -182,14 +182,15 @@ export function ppMigrationList(input: PpMigrationInput): PpMigrationList {
     const diff = definition && !table.problem && magento.status === 'one' ? ppMigrationDiff(definition, input.snapshot(magento.record!)) : null;
     const done = (state: PpMigrationState, reason: string, pending: string[] = []): PpMigrationRow =>
       ({ ...base, state, reason, pending, magento, newProblem, diff });
-    if (!code) return done('check', 'the v2 page has no usable Código PP');
-    if ((codeCount.get(code) ?? 0) > 1) return done('check', 'two v2 pages share this code');
-    if (!detail) return done('check', input.unread?.has(row.pageId ?? '') ? `over the ${PP_MIGRATION_PAGE_CAP}-page limit, not read` : 'the page was not read');
-    if (detail.status !== 'found') return done('check', 'the page read failed: ' + detail.reason);
+    if (!code) return done('check', 'No usable code');
+    if ((codeCount.get(code) ?? 0) > 1) return done('check', 'Code on two pages');
+    if (!detail) return done('check', input.unread?.has(row.pageId ?? '') ? 'Over page limit' : 'Page not read');
+    // The full error stays available as a detail line.
+    if (detail.status !== 'found') return done('check', 'Read failed', [detail.reason]);
     const pending = ppPendencias(detail.pendencias);
-    if (pending.state === 'open') return done('open', 'open Pendências técnicas', pending.open);
-    if (pending.state === 'unclear') return done('check', 'Pendências técnicas line not recognised', pending.open);
-    if (pending.state === 'unknown') return done('check', detail.pendencias === null ? 'Pendências técnicas could not be read' : 'Pendências técnicas is empty');
+    if (pending.state === 'open') return done('open', 'Open points', pending.open);
+    if (pending.state === 'unclear') return done('check', 'Unclear Pendências line', pending.open);
+    if (pending.state === 'unknown') return done('check', detail.pendencias === null ? 'Pendências unreadable' : 'Pendências empty');
     return done('ready', '');
   });
   // Codes go only to ready rows that Part 2 could copy: exactly one Magento record, not protected.
@@ -202,8 +203,7 @@ export function ppMigrationList(input: PpMigrationInput): PpMigrationList {
   for (const row of copyable) row.suggested = codes.get(row.code) ?? null;
   const reasons = new Map<string, number>();
   for (const row of rows) if (row.state !== 'ready') {
-    const key = row.reason.startsWith('the page read failed') ? 'the page read failed' : row.reason;
-    reasons.set(key, (reasons.get(key) ?? 0) + 1);
+    reasons.set(row.reason, (reasons.get(row.reason) ?? 0) + 1);
   }
   rows.sort((a, b) => Number(a.code) - Number(b.code) || a.pageId.localeCompare(b.pageId));
   return { rows, validado: validado.length, ready: rows.filter(row => row.state === 'ready').length,
@@ -213,8 +213,8 @@ export function ppMigrationList(input: PpMigrationInput): PpMigrationList {
 /** Why a ready row gets no suggested code. */
 export function ppNoCodeReason(row: PpMigrationRow, magentoRead: boolean): string {
   if (row.state !== 'ready') return '';
-  if (!magentoRead) return 'Read Magento to suggest a code.';
+  if (!magentoRead) return 'No code (Magento not read)';
   if (row.magento.status === 'protected') return PROTECTED_REASON;
-  if (row.magento.status !== 'one') return 'Needs exactly one Magento record.';
-  return row.suggested ? '' : `No free code up to ${PP_MIGRATION_CODE_MAX}.`;
+  if (row.magento.status !== 'one') return 'No code (needs 1 record)';
+  return row.suggested ? '' : `No free code up to ${PP_MIGRATION_CODE_MAX}`;
 }

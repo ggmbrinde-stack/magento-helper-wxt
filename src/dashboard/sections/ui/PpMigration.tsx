@@ -35,13 +35,13 @@ export function PpMigration() {
   const read = async (): Promise<void> => {
     stop.current = false;
     setLoaded(null);
-    show({ kind: 'loading', text: 'Reading the v2 list from Notion...' });
+    show({ kind: 'loading', text: 'Reading Notion...' });
     const index = await loadPpIndex(cursor => chrome.runtime.sendMessage({ type: 'FETCH_PP_CATALOG_INDEX_PAGE', ...(cursor ? { cursor } : {}) }),
-      rows => show({ kind: 'loading', text: `Reading the v2 list from Notion... ${rows.length} pages` }), stopped);
+      rows => show({ kind: 'loading', text: `Reading Notion... ${rows.length} pages` }), stopped);
     if (stopped()) return show({ kind: 'idle' });
     if (index.coverage !== 'complete') return show({ kind: 'error', text: index.reason });
 
-    show({ kind: 'loading', text: 'Reading the Magento PP list...' });
+    show({ kind: 'loading', text: 'Reading Magento...' });
     let list: PpListResponse | null = null;
     try { const raw: unknown = await chrome.runtime.sendMessage({ type: 'READ_PP_LIST', catalogue: true }); list = isPpListResponse(raw) ? raw : null; } catch { list = null; }
     if (stopped()) return show({ kind: 'idle' });
@@ -55,7 +55,7 @@ export function PpMigration() {
     const details = new Map<string, PpMigrationDetail>();
     for (const [at, row] of pages.entries()) {
       if (stopped()) return show({ kind: 'idle' });
-      show({ kind: 'loading', text: `Reading the New column of each Validado page... ${at + 1} of ${pages.length}` });
+      show({ kind: 'loading', text: `Reading pages ${at + 1} of ${pages.length}...` });
       let detail: PpMigrationDetail | null = null;
       try {
         const parsed = PpMigrationDetailSchema.safeParse(await chrome.runtime.sendMessage({ type: 'FETCH_PP_MIGRATION_DETAIL', pageId: row.pageId }));
@@ -76,7 +76,7 @@ export function PpMigration() {
     setLoaded({ list: result, notionAt: index.checkedAt, unread: unread.size,
       magento: magentoOk ? { readAt: magentoOk.readAt ?? readAt, host: magentoOk.host, setCodes: !!magentoOk.catalogue?.setCodes,
         setsCapped: magentoOk.catalogue?.setCodesCapped === true } : null,
-      magentoReason: magentoOk ? '' : list?.reason ?? 'The Magento PP list could not be read. Open a Magento admin tab, then read again.' });
+      magentoReason: magentoOk ? '' : list?.reason ?? 'Open a Magento admin tab, then read again.' });
     show({ kind: 'done' });
   };
 
@@ -84,10 +84,9 @@ export function PpMigration() {
   return (
     <section class="db-card">
       <div class="db-card-head"><h2>Migration list</h2><span class="db-badge">Read-only</span></div>
-      <p class="db-note">Validado pages of PP Catalog v2 with no open Pendências técnicas are ready. Each ready page with exactly one Magento record gets a suggested new code
-        (the lowest free code from {PP_MIGRATION_CODE_START}), and its New table is compared with that record. Nothing is written to Magento or Notion.</p>
+      <p class="db-note">{`Ready PPs, their new codes (from ${PP_MIGRATION_CODE_START}) and changes.`}</p>
       <div class="db-actions">
-        <button class="db-btn db-btn--primary" type="button" disabled={busy} onClick={() => { void read(); }}>{loaded ? 'Read again' : 'Read the migration list'}</button>
+        <button class="db-btn db-btn--primary" type="button" disabled={busy} onClick={() => { void read(); }}>{loaded ? 'Read again' : 'Read list'}</button>
         {busy ? <button class="db-btn" type="button" onClick={() => { stop.current = true; }}>Stop</button> : null}
       </div>
       {phase.kind === 'loading' ? <p class="db-note" role="status">{phase.text}</p> : null}
@@ -99,20 +98,22 @@ export function PpMigration() {
 
 function MigrationResult({ loaded }: { loaded: Loaded }) {
   const { list, magento } = loaded;
-  if (!list.validado) return <p class="db-empty">No v2 page is Validado yet.</p>;
-  const notReady = list.validado - list.ready;
+  if (!list.validado) return <p class="db-empty">No Validado pages.</p>;
   return (
     <>
-      <p class="db-meta">{`Validado ${list.validado} · ready ${list.ready} · not ready ${notReady}`}
-        {list.notReady.length ? ` (${list.notReady.map(item => `${item.reason}: ${item.count}`).join('; ')})` : ''}</p>
-      <p class="db-meta">{`Notion read at ${time(loaded.notionAt)}`}{magento ? ` · Magento read at ${time(magento.readAt)}${magento.host ? ` (${magento.host})` : ''}` : ''}</p>
-      {magento ? null : <p class="db-warn">{`Magento not read, so no codes are suggested and nothing is compared: ${loaded.magentoReason}`}</p>}
-      {loaded.unread ? <p class="db-warn">{`${loaded.unread} Validado page(s) are over the limit of ${PP_MIGRATION_PAGE_CAP} page reads per run and were not read; they show as Check by hand.`}</p> : null}
-      {magento?.setsCapped ? <p class="db-warn">Magento lists more than 5000 attribute sets; only the first 5000 names were read, so a code held only by a later set is not excluded. Copy checks the set name again before it creates anything.</p> : null}
-      {magento && !magento.setCodes ? <p class="db-warn">Attribute set names were not read, so a code held only by an attribute set is not excluded. Copy checks the set name again before it creates anything.</p> : null}
+      <details class="db-disclosure">
+        <summary>{`${list.validado} Validado · ${list.ready} ready · ${list.validado - list.ready} not ready`}</summary>
+        {list.notReady.length ? <ul class="db-hint">{list.notReady.map(item => <li key={item.reason}>{`${item.reason}: ${item.count}`}</li>)}</ul> : null}
+        <p class="db-hint">{`Notion read at ${time(loaded.notionAt)}`}{magento ? ` · Magento read at ${time(magento.readAt)}${magento.host ? ` (${magento.host})` : ''}` : ''}</p>
+        <p class="db-hint">Nothing is written to Magento or Notion. Codes go to ready PPs with one Magento record.</p>
+      </details>
+      {magento ? null : <p class="db-warn">{`Magento not read: ${loaded.magentoReason}`}</p>}
+      {loaded.unread ? <p class="db-warn">{`${loaded.unread} page(s) not read (limit ${PP_MIGRATION_PAGE_CAP} per run).`}</p> : null}
+      {magento?.setsCapped ? <p class="db-warn">Only 5000 attribute sets read; Copy re-checks the set name.</p> : null}
+      {magento && !magento.setCodes ? <p class="db-warn">Attribute sets not read; Copy re-checks the set name.</p> : null}
       <div class="db-table-wrap">
         <table class="db-table">
-          <thead><tr><th>Old PP</th><th>Notion</th><th>Magento</th><th>New code</th><th>Differences</th></tr></thead>
+          <thead><tr><th>Old PP</th><th>Notion</th><th>Magento</th><th>New code</th><th>Changes</th></tr></thead>
           <tbody>{list.rows.map(row => <MigrationRow key={row.pageId} row={row} magentoRead={!!magento} />)}</tbody>
         </table>
       </div>
@@ -122,15 +123,22 @@ function MigrationResult({ loaded }: { loaded: Loaded }) {
 
 function MigrationRow({ row, magentoRead }: { row: PpMigrationRow; magentoRead: boolean }) {
   const title = ppTitleWithoutCode(row.name, row.code);
+  const label = row.state === 'open' ? `${row.pending.length} open point${row.pending.length === 1 ? '' : 's'}` : row.pending.length ? 'Show' : 'Options';
+  const more = row.pending.length || row.shortOptions?.length;
   return (
     <tr>
       <td><strong>{`PP${row.code}`}</strong>{title ? <div class="db-hint">{title}</div> : null}</td>
       <td>
         {row.state === 'ready' ? <span class="db-pill db-pill--ok">Ready</span>
-          : row.state === 'open' ? <span class="db-pill db-pill--bad">Not ready</span> : <span class="db-pill db-pill--warn">Check by hand</span>}
-        {row.reason ? <div class="db-hint">{row.reason}</div> : null}
-        {row.pending.length ? <ul class="db-hint">{row.pending.map(point => <li key={point}>{point}</li>)}</ul> : null}
-        {row.shortOptions?.length ? <div class="db-hint">{row.shortOptions.join(' · ')}</div> : null}
+          : row.state === 'open' ? <span class="db-pill db-pill--bad">Open points</span> : <span class="db-pill db-pill--warn">Check by hand</span>}
+        {row.state === 'check' ? <div class="db-hint">{row.reason}</div> : null}
+        {more ? (
+          <details class="db-disclosure">
+            <summary>{label}</summary>
+            {row.pending.length ? <ul class="db-hint">{row.pending.map(point => <li key={point}>{point}</li>)}</ul> : null}
+            {row.shortOptions?.length ? <div class="db-hint">{row.shortOptions.join(' · ')}</div> : null}
+          </details>
+        ) : null}
       </td>
       <td>{row.magento.text}</td>
       <td>{row.suggested ? <strong class="db-mono">{row.suggested}</strong> : <span class="db-hint">{ppNoCodeReason(row, magentoRead) || '-'}</span>}</td>
@@ -140,13 +148,13 @@ function MigrationRow({ row, magentoRead }: { row: PpMigrationRow; magentoRead: 
 }
 
 function MigrationDiff({ row }: { row: PpMigrationRow }) {
-  if (row.newProblem) return <span class="db-warn">{`New table: ${row.newProblem}`}</span>;
+  if (row.newProblem) return <details class="db-disclosure"><summary class="db-warn">Table issue</summary><div class="db-hint">{row.newProblem}</div></details>;
   const diff = row.diff;
-  if (!diff) return <span class="db-hint">{row.magento.status === 'one' ? 'Not compared.' : '-'}</span>;
-  if (!diff.added && !diff.removed && !diff.review) return <span>{`Same (${diff.same} option${diff.same === 1 ? '' : 's'})`}</span>;
+  if (!diff) return <span class="db-hint">{row.magento.status === 'one' ? 'Not compared' : '-'}</span>;
+  if (!diff.added && !diff.removed && !diff.review) return <span>{`Same (${diff.same})`}</span>;
   return (
     <details class="db-disclosure">
-      <summary>{`+${diff.added} added · -${diff.removed} removed · ${diff.same} same${diff.review ? ` · ${diff.review} to review` : ''}`}</summary>
+      <summary title="added · removed · same · to review">{`+${diff.added} -${diff.removed} =${diff.same}${diff.review ? ` ?${diff.review}` : ''}`}</summary>
       {diff.faces.map(face => (
         <div key={face.face + '|' + face.magentoFace} class="db-hint">
           <strong>{face.face === face.magentoFace ? face.face : `${face.face} (Magento: ${face.magentoFace})`}</strong>
