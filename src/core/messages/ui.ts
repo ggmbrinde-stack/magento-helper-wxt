@@ -377,3 +377,42 @@ export interface PpSortCapture {
   truncated: boolean;
   rows: Array<{ face: string; name: string; catalogueId: string; sort: string }>;
 }
+
+/** What the user confirmed on the summary screen. The background re-plans and stops when it differs. */
+export interface PpCopyPlan {
+  sourceCode: string;
+  targetCode: string;
+  sourceRecordId: string;
+  sourceLabel: string;
+  sourceTitle: string;
+  baseSetId: string;
+  /** The new attribute set name, `AS>PP0945_<title>`. */
+  setName: string;
+  /** The new record title, `PP_<title>`. The copied translations (customer labels) are kept as they are. */
+  optionTitle: string;
+  /** The new PP title, without `PP_`. */
+  title: string;
+}
+/** Copy one PP to a new code. Sent only by the user's own Copy press, after the summary screen. */
+export interface CopyPpRequest {
+  type: 'COPY_PP';
+  requestId: string;
+  plan: PpCopyPlan;
+  confirm: boolean;
+}
+export interface PpCopyStep {
+  step: 'check' | 'set' | 'duplicate' | 'save' | 'read-back';
+  state: 'done' | 'failed' | 'not-run';
+  detail: string;
+}
+export interface PpCopyCheck { field: string; expected: string; actual: string; pass: boolean }
+export interface CopyPpResponse {
+  source: 'magento-pp-copy';
+  requestId: string;
+  status: 'off' | 'refused' | 'failed' | 'done';
+  reason: string;
+  steps: PpCopyStep[];
+  /** What exists in Magento after this run, so a stopped copy says what to finish by hand. */
+  created: { setId?: string; recordId?: string };
+  readBack?: PpCopyCheck[];
+}

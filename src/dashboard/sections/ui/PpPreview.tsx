@@ -10,6 +10,7 @@ import type { PpOrderDiagnostics } from '../../../page/features/pp-scan/apply';
 import { attributeSetConsistency, catalogProblems, loadPpIndex, ppApplyPlannedOrder, ppCatalogueReason, ppCatalogueStatus, ppCell, PP_NEUTRAL_NOTICE, PP_NOT_LOADED, ppDropRemovedRows, ppExtraCopies, ppFaceRows, ppMergeReadBack, ppLanguage, ppNotionLists, ppOptionRows, ppOrderCheck, ppPartialMatches, ppSearchMode, ppSearchRows, PP_SEARCH_CAP, ppRemovedVerification, ppReviewLabel, ppSaveRows, ppSavedVerification, ppSnapshotSummary, ppUpdatePlan, ppWithLocationWarnings, PP_STORE_LANGUAGES, type PpIndexLoad, ppVerdict, ppTitleWithoutCode, ppUnclaimedRows, NO_MAGENTO_FACE, LIST_READ_WARNING, ppListFresh, ppConfirmGate, ppConfirmedChanged, ppSummarize, type PpVerdictInput } from './ppPreviewModel';
 import { PpBatchWork, ppBatchCounts, ppPreviewBatchResult, PP_BATCH_RUN_CAP, ppAttentionResult, type PpBatchResult, type PpBatchStatus, type PpBatchSummary, type PpBatchRun } from './PpBatchWork';
 import { ppPlanFaces } from './ppReconcileModel';
+import { PpCopy } from './PpCopy';
 
 // Apply, Save, Remove and Order are switched off in this build; Preview keeps working.
 const writesOff = !PP_WRITES_ENABLED;
@@ -404,6 +405,12 @@ export function PpPreview() {
     finally { if (listJob.current === job) { listJob.current = null; if (mounted.current) { setBusy(false); setListing(false); } } }
   };
   // Batch "Preview all": the queued codes one after the other, from one list read, with no Single state touched.
+  // The Copy section's "Preview PP N": the existing preview against Notion, once the catalogue has the code.
+  const previewCode = (code: string): string => {
+    const row = index.rows.find(item => ppBusinessCode(item.code ?? '') === code);
+    if (!row) return `Load the PP catalogue, then preview PP${code}. Notion may not have it yet.`;
+    void previewRow(row, true); return '';
+  };
   const previewAll = async (): Promise<void> => {
     if (runJob.current) return;
     const queue = index.rows.filter(row => row.pageId && checked.includes(row.pageId) && batchResults[row.pageId]?.status !== 'skipped').slice(0, PP_BATCH_RUN_CAP);
@@ -1082,6 +1089,7 @@ export function PpPreview() {
         <p class="db-note">{plan.catalogueSize} catalogue entries read. {plan.locations} location row(s) in Notion.</p>
       </details> : null}
       {draft ? <details><summary>Show raw Magento snapshot</summary><pre class="db-pp-data">{show(draft)}</pre></details> : null}
+      <PpCopy onPreview={previewCode} />
     </section>
   </div>;
 }

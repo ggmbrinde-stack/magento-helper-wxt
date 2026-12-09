@@ -13,6 +13,12 @@ export const WRITES_ENABLED = false;
 // PP429/PP601 guards stay in place for when this is turned back on.
 export const PP_WRITES_ENABLED = false;
 
+// Copy PP to a new code (2026-12-09): creates an attribute set, duplicates one record and relinks,
+// renames and saves the copy, after one confirmed summary screen. Off until a live run on the
+// throwaway code 999 passes. When false, the background refuses COPY_PP before any tab call and PP
+// Preview shows the plan with a disabled Copy button. Separate from PP_WRITES_ENABLED.
+export const PP_COPY_ENABLED = false;
+
 // Notion writes (board direction, 2026-10-19): Listing Errors rows may be
 // created only, never updated/deleted/appended. The background handler is the
 // only writer, and every push also requires an explicit `confirm: true` from

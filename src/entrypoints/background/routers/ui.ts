@@ -14,6 +14,7 @@ import { selectAssociatedSkus } from '../../../page/features/assoc-bulk/page';
 import { isPpPreviewSender, isPpDraftScanResponse, ppPreviewTab, PP_PREVIEW_TAB_URLS } from '../ppPreview';
 import { readFreshForm, cancelFreshForm, freshFormState, checkPpConnection, applyPpPlan, savePpForm } from '../ppFreshForm';
 import { readPpList } from '../ppList';
+import { copyPp } from '../ppCopy';
 import {
   activatePpOptionsTab,
   ppEntityIdFromUrl,
@@ -52,6 +53,13 @@ export const handleUiMessage: LaneRouter = (message, ctx) => {
   if (message?.type === 'READ_PP_LIST') {
     if (!isPpPreviewSender(ctx)) ctx.sendResponse({ source: 'magento-options-list', status: 'unavailable', reason: 'Open PP Preview in the extension dashboard.' });
     else void readPpList(message.catalogue === true, typeof message.labelsFor === 'string' ? message.labelsFor : undefined).then(ctx.sendResponse);
+    return true;
+  }
+
+  if (message?.type === 'COPY_PP') {
+    const requestId = typeof message.requestId === 'string' ? message.requestId.slice(0, 80) : '';
+    if (!isPpPreviewSender(ctx)) ctx.sendResponse({ source: 'magento-pp-copy', requestId, status: 'refused', reason: 'Open PP Preview in the extension dashboard.', steps: [], created: {} });
+    else void copyPp(requestId, message.plan, message.confirm).then(ctx.sendResponse);
     return true;
   }
 

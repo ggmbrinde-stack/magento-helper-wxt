@@ -72,6 +72,13 @@ Current version: **0.2.1** (`package.json`, which also drives the manifest and t
   It is switched off (`PP_WRITES_ENABLED = false` in `src/shared/flags.ts`, preview only) from
   release 0.2.2 until the real
   PP429/PP601 Magento entity ids are added and a live test on a throwaway product passes.
+  **Second approved exception** (user decision 2026-12-09): "Copy PP to a new code"
+  (`background/ppCopy.ts`, `ppCopyPlan.ts`, `page/features/pp-scan/copy.ts`) creates one attribute
+  set Based On the source set, follows the row's own Duplicate link, sets only `option_title` and
+  `attribute_set_id` on the copy and presses the native Save (reusing `pressPpSave`, plus the
+  read-only `readPpSaveOutcome`/`readPpReadiness`), then reads back. Our confirm screen replaces
+  Magento's Duplicate confirm modal. One PP at a time, only after the user's confirmation, refuses PP429 and PP601, never undoes.
+  Off (`PP_COPY_ENABLED = false`) until a live test on throwaway codes passes.
 - **Category tree:** keep the real `Default Category` root checked and enabled.
 - **Diagnostics** (`scripts/diag-*`, `probe-*`, `check-*live*`) must not save or change Magento data.
 - **Notion writes:** Notion calls run only in background code. Listing Errors is create-only, deduped
