@@ -22,7 +22,7 @@ export interface PpListPageRead {
   /** `blocked`: a request threw before Magento answered (no reply at all), unlike a sign-in page. */
   state: 'no-key' | 'read' | 'blocked' | 'error';
   pages: PpListPage[];
-  catalogue?: { state: 'ok' | 'no-source' | 'http' | 'blocked' | 'parse' | 'identity' | 'missing'; entityId?: string; options?: unknown };
+  catalogue?: { state: 'ok' | 'no-source' | 'http' | 'blocked' | 'parse' | 'identity' | 'missing'; entityId?: string; options?: unknown; sets?: string[]; setsCapped?: boolean };
 }
 
 /**
@@ -134,6 +134,32 @@ export async function readPpListInPage(args: { pageSize: number; maxPages: numbe
               };
               const options = find(root.children, 0);
               if (options) { out.catalogue.state = 'ok'; out.catalogue.options = options; }
+              // The record's attribute set field lists every attribute set; their names show which codes are taken.
+              const setField = (node: unknown, depth: number): unknown => {
+                if (!isObject(node) || depth > 12) return undefined;
+                const field = node.attribute_set_id;
+                if (isObject(field) && isObject(field.config) && Array.isArray(field.config.options)) return field.config.options;
+                for (const key of Object.keys(node)) {
+                  const found = setField(node[key], depth + 1);
+                  if (found) return found;
+                }
+                return undefined;
+              };
+              const names: string[] = [];
+              let capped = false;
+              const walk = (list: unknown): void => {
+                if (!Array.isArray(list)) return;
+                for (const item of list) {
+                  if (!isObject(item)) continue;
+                  if (names.length >= 5000) { capped = true; return; }
+                  if (Array.isArray(item.value)) walk(item.value);
+                  else if (typeof item.label === 'string') names.push(item.label.slice(0, 300));
+                  walk(item.optgroup);
+                }
+              };
+              walk(setField(root.children, 0));
+              if (names.length) out.catalogue.sets = names;
+              if (capped) out.catalogue.setsCapped = true;
               break;
             }
           }
@@ -239,9 +265,10 @@ export function ppListResponse(read: unknown, readAt: number, tabHost: string): 
   const catalogue = isRecord(read) && isRecord(read.catalogue) ? read.catalogue : undefined;
   if (catalogue) {
     const entries = catalogue.state === 'ok' ? ppListCatalogue(catalogue.options) : null;
+    const setCodes = Array.isArray(catalogue.sets) ? [...new Set(catalogue.sets.map(ppListCode).filter((code): code is string => !!code))] : undefined;
     const entityId = typeof catalogue.entityId === 'string' && /^[1-9]\d{0,15}$/.test(catalogue.entityId) ? catalogue.entityId : undefined;
     response.catalogue = entries
-      ? { status: 'ok', reason: `${entries.length} technique labels read from record ${entityId}.`, entityId, entries }
+      ? { status: 'ok', reason: `${entries.length} technique labels read from record ${entityId}.`, entityId, entries, ...(setCodes ? { setCodes } : {}), ...(setCodes && catalogue.setsCapped === true ? { setCodesCapped: true } : {}) }
       : { status: 'unavailable', ...(entityId ? { entityId } : {}), reason: catalogue.state === 'no-source' ? 'No PP record offered an edit page for the technique labels.'
         : catalogue.state === 'blocked' ? 'The edit page request for the technique labels was blocked before Magento answered.'
         : catalogue.state === 'http' ? 'The edit page for the technique labels did not load. Sign in to Magento, then retry.'
@@ -264,7 +291,9 @@ export function isPpListResponse(value: unknown): value is PpListResponse {
       isRecord(record.fields) && (record.options === null || typeof record.options === 'string')) &&
     (catalogue === undefined || (isRecord(catalogue) && ['ok', 'unavailable'].includes(String(catalogue.status)) && typeof catalogue.reason === 'string' &&
       (catalogue.entries === undefined || (Array.isArray(catalogue.entries) && catalogue.entries.every(entry => isRecord(entry) &&
-        typeof entry.id === 'string' && /^\d{1,16}$/.test(entry.id) && typeof entry.label === 'string' && entry.label.length > 0 && entry.label.length <= 200)))));
+        typeof entry.id === 'string' && /^\d{1,16}$/.test(entry.id) && typeof entry.label === 'string' && entry.label.length > 0 && entry.label.length <= 200))) &&
+      (catalogue.setCodes === undefined || (Array.isArray(catalogue.setCodes) && catalogue.setCodes.every(code => typeof code === 'string' && /^[1-9]\d{0,3}$/.test(code)))) &&
+      (catalogue.setCodesCapped === undefined || catalogue.setCodesCapped === true)));
 }
 
 /** Exactly one record per code, or the code stops at "needs review". */

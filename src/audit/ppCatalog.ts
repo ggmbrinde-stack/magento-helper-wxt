@@ -3,7 +3,7 @@ import {
 } from '../shared/notion/client';
 import {
   PP_CATALOG_DATABASE, type PpCatalogDefinition, type PpCatalogResponse,
-  type PpCatalogIndexPage,
+  type PpCatalogIndexPage, type PpMigrationDetail,
 } from '../shared/ppCatalog';
 
 const record = (value: unknown): Record<string, unknown> =>
@@ -47,7 +47,7 @@ export async function loadPpCatalogIndexPage(cursor?: unknown): Promise<PpCatalo
       const reviewName = record(review[review.type === 'status' ? 'status' : 'select']).name;
       return { pageId: typeof row.id === 'string' && /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(row.id) ? row.id : null,
         code: text(record(props['Código PP']).rich_text), name: text(record(props.PP).title),
-        reviewStatus: typeof reviewName === 'string' ? reviewName : null };
+        reviewStatus: typeof reviewName === 'string' ? reviewName : null, options: labels(props['Opções de personalização']) };
     }), hasMore: page.hasMore, nextCursor: page.nextCursor, checkedAt: new Date().toISOString(),
     reason: 'Summary page read. Uniqueness and completeness depend on the remaining pages.' };
   } catch (error) {
@@ -189,5 +189,102 @@ export async function loadPpCatalog(code: unknown): Promise<PpCatalogResponse> {
       if (error.status === 400 || error.code === 'invalid_response') return result('unavailable', 'The catalogue API or schema is incompatible with the existing client.', definition);
     }
     return result('network', 'The Notion lookup could not complete. Retry explicitly; no Magento data was changed.', definition);
+  }
+}
+
+const PAGE_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const BLOCK_ID = /^[0-9a-f-]{36}$/i;
+/** Requests for one page: the page, its column lists, the New column, its table and its toggle. */
+const MIGRATION_REQUESTS = 12;
+
+/**
+ * Migration list: the New column of one v2 page, read only. Converted pages put "New (proposta)"
+ * and "Old (original)" side by side in a top-level column list; older copies of both sit inside
+ * the "Histórico de apresentação" toggle, which is never opened. Only the New column's lines, its
+ * table rows and the first "Pendências técnicas" toggle are read.
+ */
+export async function loadPpMigrationDetail(pageId: unknown): Promise<PpMigrationDetail> {
+  const id = typeof pageId === 'string' && PAGE_ID.test(pageId) ? pageId : '';
+  const result = (status: PpMigrationDetail['status'], reason: string, found?: Pick<PpMigrationDetail, 'newLines' | 'pendencias' | 'partial'>): PpMigrationDetail =>
+    ({ status, pageId: id, checkedAt: new Date().toISOString(), reason, newLines: null, pendencias: null, partial: false, ...found });
+  if (!id) return result('invalid', 'The Notion page id is invalid.');
+  try {
+    const { notionToken } = await loadSettings();
+    if (!notionToken) return result('auth', 'Configure the existing Notion integration in Settings.');
+    let requests = 0, partial = false;
+    const children = async (blockId: string): Promise<{ blocks: Record<string, unknown>[]; complete: boolean }> => {
+      const blocks: Record<string, unknown>[] = [];
+      let cursor: string | undefined;
+      do {
+        if (requests >= MIGRATION_REQUESTS) return { blocks, complete: false };
+        const page = await listBlockChildrenPage(notionToken, blockId, cursor);
+        requests++;
+        blocks.push(...page.results.map(record));
+        if (!page.hasMore) return { blocks, complete: true };
+        if (!page.nextCursor || page.nextCursor === cursor) return { blocks, complete: false };
+        cursor = page.nextCursor;
+      } while (true);
+    };
+    const lineOf = (block: Record<string, unknown>): string | null => text(record(block[String(block.type)]).rich_text);
+    const opens = (block: Record<string, unknown>): block is Record<string, unknown> & { id: string } =>
+      block.has_children === true && typeof block.id === 'string' && BLOCK_ID.test(block.id);
+
+    const top = await children(id);
+    if (!top.complete) partial = true;
+    let column: Record<string, unknown>[] | null = null;
+    find: for (const list of top.blocks) {
+      if (list.type !== 'column_list' || !opens(list)) continue;
+      const columns = await children(list.id);
+      if (!columns.complete) partial = true;
+      for (const item of columns.blocks) {
+        if (item.type !== 'column' || !opens(item)) continue;
+        const inside = await children(item.id);
+        const heading = inside.blocks.find(block => /^heading_[123]$/.test(String(block.type)));
+        if (heading && /^new\b/i.test((lineOf(heading) ?? '').trim())) {
+          if (!inside.complete) partial = true;
+          column = inside.blocks;
+          break find;
+        }
+      }
+    }
+    if (!column) return result('found', partial ? 'The New column was not found in the part of the page that was read.' : 'The page has no New column.', { newLines: null, pendencias: null, partial });
+
+    const newLines: string[] = [];
+    let pendencias: string[] | null = null, pendingSeen = false;
+    for (const block of column) {
+      const type = String(block.type);
+      if (type === 'table') {
+        if (!opens(block)) { partial = true; continue; }
+        const rows = await children(block.id);
+        if (!rows.complete) partial = true;
+        for (const row of rows.blocks) {
+          const cells = row.type === 'table_row' && Array.isArray(record(row.table_row).cells)
+            ? (record(row.table_row).cells as unknown[]).map(cellText) : null;
+          if (!cells || cells.some(cell => cell === null)) { partial = true; continue; }
+          newLines.push(cells.join(' | '));
+        }
+        continue;
+      }
+      const line = lineOf(block);
+      if (type === 'toggle' && !pendingSeen && /^pend[eê]ncias t[eé]cnicas/i.test((line ?? '').trim())) {
+        pendingSeen = true;
+        if (!opens(block)) { pendencias = []; continue; }
+        const items = await children(block.id);
+        const lines = items.blocks.map(item => opens(item) ? null : lineOf(item));
+        // A nested item or an unreadable one would hide a point, so the toggle then counts as unread.
+        pendencias = items.complete && lines.every(item => typeof item === 'string')
+          ? (lines as string[]).map(item => item.trim()).filter(Boolean) : null;
+        continue;
+      }
+      if (line) newLines.push(line);
+    }
+    return result('found', 'New column read.', { newLines, pendencias, partial });
+  } catch (error) {
+    if (error instanceof NotionApiError) {
+      if (error.status === 401) return result('auth', 'Notion authentication failed. Check Settings.');
+      if (error.status === 403 || error.status === 404) return result('access', 'The integration cannot access this PP Catalog V2 page.');
+      if (error.status === 400 || error.code === 'invalid_response') return result('unavailable', 'The Notion page response is incompatible.');
+    }
+    return result('network', 'The Notion page read failed. Retry explicitly.');
   }
 }

@@ -11,6 +11,7 @@ import { attributeSetConsistency, catalogProblems, loadPpIndex, ppApplyPlannedOr
 import { PpBatchWork, ppBatchCounts, ppPreviewBatchResult, PP_BATCH_RUN_CAP, ppAttentionResult, type PpBatchResult, type PpBatchStatus, type PpBatchSummary, type PpBatchRun } from './PpBatchWork';
 import { ppPlanFaces } from './ppReconcileModel';
 import { PpCopyBatch } from './PpCopyBatch';
+import { PpMigration } from './PpMigration';
 
 // Apply, Save, Remove and Order are switched off in this build; Preview keeps working.
 const writesOff = !PP_WRITES_ENABLED;
@@ -1041,6 +1042,7 @@ export function PpPreview() {
       </> : null}
       <p class="db-note">Catalogue ids are raw Magento values; labels are display only.</p>
     </details></section> : null}
+    <PpMigration />
     <PpCopyBatch onPreview={previewCode} ticked={index.rows.filter(row => row.pageId && checked.includes(row.pageId)).map(row => ppBusinessCode(row.code ?? '')).filter((code): code is string => !!code)} />
     <section class="db-card">
       <div class="db-card-head"><h2>Diagnostics and details</h2><span class="db-badge">Read-only</span></div>

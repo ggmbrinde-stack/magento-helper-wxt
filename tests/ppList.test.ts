@@ -10,6 +10,7 @@ import { handleUiMessage } from '../src/entrypoints/background/routers/ui';
 import { ppFaceRows, ppOptionRows } from '../src/dashboard/sections/ui/ppPreviewModel';
 
 import './ppCopy.test';
+import './ppMigration.test';
 import { ADMIN, FAKE_KEY, LIVE_ADMIN_DOM, listItem, listRead, optionsJson, respond } from './ppListFixture';
 
 const okPage = (items: unknown[], total = items.length): PpListPage => ({ status: 200, contentType: 'application/json', redirected: false, json: { items, totalRecords: total } });
@@ -180,6 +181,43 @@ test('page read: GET only, own list address, explicit page size, keys never leav
   assert.doesNotMatch(JSON.stringify(result), new RegExp(FAKE_KEY));
   const response = respond(result, 1);
   assert.equal(response.status, 'ok'); assert.equal(response.catalogue?.entries?.[0]?.label, 'Laser');
+});
+
+test('page read: the attribute set names in the same edit page give the codes they hold (migration list)', async t => {
+  const sets = [{ value: '4', label: 'Default' }, { label: 'PP', value: [{ value: '500', label: 'AS>PP0042_Mug' }, { value: '501', label: 'AS>PP0996_Orphan copy' }] },
+    { value: '502', label: 'AS>PP0042_Mug again' }];
+  const edit = '<!doctype html><body>' + init({ '*': { 'Magento_Ui/js/core/app': { components: { toogas_attributesetcustomoptions_attributesetcustomoptions_form: { children: {
+    attributesetcustomoptions_form_data_source: { config: { data: { attributesetcustomoptions_id: '42' }, submit_url: 'x' } },
+    general: { children: { attribute_set_id: { config: { options: sets } } } },
+    options: { children: { sub_options_items: { children: { record: { children: { name_option: { config: { options: [{ value: '12', label: 'Laser' }] } } } } } } } } } } } } } }) + '</body>';
+  page(t, listingPage(`${ADMIN}/mui/index/render/key/${FAKE_KEY}/`), url => url.pathname.includes('/mui/index/render/')
+    ? { status: 200, body: JSON.stringify({ items: [listItem(42, 'AS>PP0042_Mug')], totalRecords: 1 }) }
+    : { status: 200, type: 'text/html; charset=UTF-8', body: edit });
+  const result = await readPpListInPage({ pageSize: PP_LIST_PAGE_SIZE, maxPages: 5, catalogue: true });
+  assert.deepEqual(result.catalogue?.sets, ['Default', 'AS>PP0042_Mug', 'AS>PP0996_Orphan copy', 'AS>PP0042_Mug again']);
+  const response = respond(result, 1);
+  assert.deepEqual(response.catalogue?.setCodes, ['42', '996']);
+  assert.ok(isPpListResponse(response));
+  assert.equal(isPpListResponse({ ...response, catalogue: { ...response.catalogue, setCodes: ['0042'] } }), false, 'codes are plain numbers');
+  // Without the field the catalogue carries no `sets` at all: the first page read test pins that shape.
+  assert.equal(response.catalogue?.setCodesCapped, undefined);
+});
+
+test('page read: more than 5000 attribute set names are cut at 5000 and the reply says so', async t => {
+  const sets = Array.from({ length: 5003 }, (_, at) => ({ value: String(at + 1), label: `AS>PP${String(at + 1).padStart(4, '0')}_Set` }));
+  const edit = '<!doctype html><body>' + init({ '*': { 'Magento_Ui/js/core/app': { components: { toogas_attributesetcustomoptions_attributesetcustomoptions_form: { children: {
+    attributesetcustomoptions_form_data_source: { config: { data: { attributesetcustomoptions_id: '42' }, submit_url: 'x' } },
+    general: { children: { attribute_set_id: { config: { options: sets } } } },
+    options: { children: { sub_options_items: { children: { record: { children: { name_option: { config: { options: [{ value: '12', label: 'Laser' }] } } } } } } } } } } } } } }) + '</body>';
+  page(t, listingPage(`${ADMIN}/mui/index/render/key/${FAKE_KEY}/`), url => url.pathname.includes('/mui/index/render/')
+    ? { status: 200, body: JSON.stringify({ items: [listItem(42, 'AS>PP0042_Mug')], totalRecords: 1 }) }
+    : { status: 200, type: 'text/html; charset=UTF-8', body: edit });
+  const result = await readPpListInPage({ pageSize: PP_LIST_PAGE_SIZE, maxPages: 5, catalogue: true });
+  assert.equal(result.catalogue?.sets?.length, 5000);
+  assert.equal(result.catalogue?.setsCapped, true);
+  const response = respond(result, 1);
+  assert.equal(response.catalogue?.setCodesCapped, true);
+  assert.ok(isPpListResponse(response));
 });
 
 test('page read: pages until totalRecords, then stops', async t => {

@@ -458,3 +458,10 @@ export interface FetchPpCatalogIndexPageRequest {
   cursor?: string;
 }
 export type { PpCatalogIndexPage } from '../../shared/ppCatalog';
+
+/** Migration list: the New column and Pendências técnicas of one v2 page. Read only, PP Preview only. */
+export interface FetchPpMigrationDetailRequest {
+  type: 'FETCH_PP_MIGRATION_DETAIL';
+  pageId: string;
+}
+export type { PpMigrationDetail } from '../../shared/ppCatalog';

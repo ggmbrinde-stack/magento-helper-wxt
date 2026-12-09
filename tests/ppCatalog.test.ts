@@ -2,6 +2,7 @@ import test, { type TestContext } from 'node:test';
 import assert from 'node:assert/strict';
 import { loadPpCatalog, loadPpCatalogIndexPage } from '../src/audit/ppCatalog';
 import { PP_CATALOG_DATABASE, PP_CATALOG_DATA_SOURCE } from '../src/shared/ppCatalog';
+import './ppMigrationRead.test';
 
 const id = 'cbbb6705-ae1f-8227-90c6-01b6be542afc';
 const tableId = '11111111-1111-1111-1111-111111111111';
@@ -114,7 +115,7 @@ test('index reads only summary properties, preserves exact codes and missing fie
   assert.equal(result.status, 'page'); assert.equal(result.hasMore, true); assert.equal(result.nextCursor, 'next');
   assert.equal(result.rows[0]!.code, ' 0049 '); assert.equal(result.rows[0]!.reviewStatus, 'A rever');
   assert.equal(result.rows[1]!.code, null); assert.equal(result.rows[1]!.name, null);
-  assert.deepEqual(Object.keys(result.rows[0]!).sort(), ['code', 'name', 'pageId', 'reviewStatus']);
+  assert.deepEqual(Object.keys(result.rows[0]!).sort(), ['code', 'name', 'options', 'pageId', 'reviewStatus']); // options: the migration list's short names
   assert.equal(calls.length, 2); assert.ok(calls.every(call => !call.url.includes('/blocks/')));
   assert.deepEqual(calls[1]!.body, { page_size: 100, start_cursor: 'requested-cursor' });
 });

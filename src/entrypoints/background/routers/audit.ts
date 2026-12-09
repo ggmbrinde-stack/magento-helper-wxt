@@ -1,5 +1,5 @@
 import { ppCatalogEntity } from '../../../shared/ppCatalog';
-import { loadPpCatalog, loadPpCatalogIndexPage } from '../../../audit';
+import { loadPpCatalog, loadPpCatalogIndexPage, loadPpMigrationDetail } from '../../../audit';
 import { isPpPreviewSender } from '../ppPreview';
 /**
  * Lane B router — audit.
@@ -93,6 +93,14 @@ export const handleAuditMessage: LaneRouter = (message, ctx) => {
     if (!isPpPreviewSender(ctx)) sendResponse({ status: 'unavailable', rows: [], hasMore: false,
       nextCursor: null, checkedAt: new Date().toISOString(), reason: 'Open PP Preview in the extension dashboard.' });
     else void loadPpCatalogIndexPage(message.cursor).then(sendResponse);
+    return true;
+  }
+
+  if (message?.type === 'FETCH_PP_MIGRATION_DETAIL') {
+    const pageId = typeof message.pageId === 'string' ? message.pageId : '';
+    if (!isPpPreviewSender(ctx)) sendResponse({ status: 'unavailable', pageId, checkedAt: new Date().toISOString(),
+      reason: 'Open PP Preview in the extension dashboard.', newLines: null, pendencias: null, partial: false });
+    else void loadPpMigrationDetail(message.pageId).then(sendResponse);
     return true;
   }
 

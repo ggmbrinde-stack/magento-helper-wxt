@@ -33,6 +33,8 @@ export const PpCatalogIndexRowSchema = z.object({
   code: z.string().nullable(),
   name: z.string().nullable(),
   reviewStatus: z.string().nullable(),
+  /** "Opções de personalização" (short names); null when unreadable, absent from older replies. */
+  options: z.array(z.string()).nullable().optional(),
 });
 export type PpCatalogIndexRow = z.infer<typeof PpCatalogIndexRowSchema>;
 export const PpCatalogIndexPageSchema = z.object({
@@ -42,6 +44,23 @@ export const PpCatalogIndexPageSchema = z.object({
   checkedAt: z.string(), reason: z.string(),
 });
 export type PpCatalogIndexPage = z.infer<typeof PpCatalogIndexPageSchema>;
+
+/**
+ * The New column of one v2 page, for the migration list. Read only. `newLines` are the column's
+ * lines in body-line form (table rows as "a | b | c"), null when the page has no New column;
+ * `pendencias` are the lines under its "Pendências técnicas" toggle, null when the toggle was not
+ * found or could not be read completely. `partial` marks anything else left unread.
+ */
+export const PpMigrationDetailSchema = z.object({
+  status: z.enum(['found', 'auth', 'access', 'network', 'unavailable', 'invalid']),
+  pageId: z.string(),
+  checkedAt: z.string(),
+  reason: z.string(),
+  newLines: z.array(z.string()).nullable(),
+  pendencias: z.array(z.string()).nullable(),
+  partial: z.boolean(),
+});
+export type PpMigrationDetail = z.infer<typeof PpMigrationDetailSchema>;
 
 /** A supported edit record, never a storefront or create/duplicate route. */
 export function ppCatalogEntity(url: string): string | null {

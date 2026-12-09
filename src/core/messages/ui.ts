@@ -267,7 +267,11 @@ export interface PpListResponse {
   /** List rows without a usable entity id, left out of `records`. */
   skipped?: number;
   /** The `name_option` value→label catalogue from one PP edit page's embedded form JSON. */
-  catalogue?: { status: 'ok' | 'unavailable'; reason: string; entityId?: string; entries?: Array<{ id: string; label: string }> };
+  catalogue?: { status: 'ok' | 'unavailable'; reason: string; entityId?: string; entries?: Array<{ id: string; label: string }>;
+    /** PP codes named by any attribute set (`AS>PP0042_...`), from the same edit page; absent when not read. */
+    setCodes?: string[];
+    /** True when the attribute set names stopped at the read limit (5000), so later names were not read. */
+    setCodesCapped?: true };
 }
 
 export interface PpFreshFormResponse {
