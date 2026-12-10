@@ -2,11 +2,13 @@ import type { PpFreshFormResponse, PpFreshFormState, PpFreshReadiness, PpReadine
 import { activatePpOptionsTab, scanCurrentPpDraft, ppRoutePathFromUrl, ppEntityIdFromUrl } from '../../page/features/pp-scan/page';
 import { applyPpPlanRows, placePpItemRows, ppSaveSortBlock, ppSaveVerification, type PpOrderDiagnostics, type PpPlacementReport } from '../../page/features/pp-scan/apply';
 import { removePpItemRows } from '../../page/features/pp-scan/remove';
+import { readPpCopyFields } from '../../page/features/pp-scan/copy';
 import { readPpReadiness } from '../../page/features/pp-scan/readiness';
 import { readLoadedPpGrid, type PpLoadedGridRead } from '../../page/features/pp-scan/grid';
 import { isPpDraftScanResponse, ppTabSelectionToken } from './ppPreview';
 import { pressPpSave, readPpItemPairs, readPpSaveOutcome, ppItemPair, ppSortCapture, type PpSaveOutcome, type PpSavePress } from '../../page/features/pp-scan/save';
-import { ppBusinessCode, protectedPpInSnapshot, protectedPpRefusal, protectedPpRequest } from '../../page/features/pp-scan/protected';
+import { ppBusinessCode, protectedPpInSnapshot, protectedPpRefusal, protectedPpRequest, PROTECTED_PP_ENTITY_IDS } from '../../page/features/pp-scan/protected';
+import { ppListRefusal } from './ppList';
 import { PP_WRITES_ENABLED } from '../../shared/flags';
 import { PP_ADMIN_HOSTS as HOSTS } from '../../shared/ppHosts';
 
@@ -21,6 +23,8 @@ interface ReadJob {
   id: string; entityId: string; owner: number | undefined; cancelled: boolean; referenceSource: PpReferenceSource;
   selection?: PpSourceSelection;
   tabId?: number; close?: Promise<boolean>; done: Promise<PpFreshFormResponse>;
+  /** Set once this job brought its helper to the front, so the dashboard comes back afterwards. */
+  fronted?: boolean;
   plan?: PpApplyPlanRow[];
   mode?: 'add' | 'remove' | 'order' | 'rebuild';
   /** Paired Notion business code, handed to the page functions so they repeat the PP429/PP601 refusal. */
@@ -490,6 +494,43 @@ function validApplyReport(value: unknown): value is { results: PpApplyPlanResult
 
 const waitMs = (milliseconds: number): Promise<void> => new Promise(resolve => setTimeout(resolve, milliseconds));
 
+/** Up to this long for the form title and Attribute Set; a helper builds them late (live r4: about 15 s after readiness). */
+const FIELDS_WAIT = 120_000;
+export const PP_FORM_NOT_LOADED = 'Refused: the form did not finish loading (its title and Attribute Set never appeared). Nothing was clicked.';
+
+/**
+ * The helper tab and its window go to the front, as in Copy PP, because Chrome throttles a hidden tab's scripts.
+ * Then general.option_title and general.attribute_set_id must exist, so the fail-closed page guard can read them.
+ * Null when the form is ready, else the refusal. Read-only.
+ */
+async function frontAndFields(tabId: number, entityId: string, job?: ReadJob): Promise<string | null> {
+  try {
+    const tab = await chrome.tabs.update(tabId, { active: true });
+    if (typeof tab?.windowId === 'number') await chrome.windows.update(tab.windowId, { focused: true });
+  } catch { /* the wait below still decides */ }
+  const deadline = Date.now() + FIELDS_WAIT;
+  while (!job?.cancelled) {
+    try {
+      const [injection] = await bounded(chrome.scripting.executeScript({
+        target: { tabId, frameIds: [0] }, world: 'MAIN', func: readPpCopyFields, args: [entityId],
+      }), 5000, job);
+      if ((injection?.result as { ok?: unknown } | undefined)?.ok === true) return null;
+    } catch { /* not built yet */ }
+    if (Date.now() >= deadline) break;
+    await waitMs(500);
+  }
+  return job?.cancelled ? 'Cancelled before the form was changed. Nothing was saved.' : PP_FORM_NOT_LOADED;
+}
+
+/** The dashboard comes back to the front once the helper's work is done. */
+async function backToOwner(owner: number | undefined): Promise<void> {
+  if (typeof owner !== 'number' || owner < 0) return;
+  try {
+    const back = await chrome.tabs.update(owner, { active: true });
+    if (typeof back?.windowId === 'number') await chrome.windows.update(back.windowId, { focused: true });
+  } catch { /* the dashboard may be closed */ }
+}
+
 async function closeHelperTab(job: ReadJob): Promise<void> {
   if (job.tabId === undefined) return;
   const tabId = job.tabId;
@@ -579,6 +620,15 @@ async function runApply(job: ReadJob): Promise<ApplyPpPlanResponse> {
       await closeHelperTab(job);
       readiness.elapsedMs = Date.now() - started;
       return { ...fail('unavailable', 'The helper form was not ready in time. Nothing was changed.'), readiness };
+    }
+    // The page guard refuses a form whose title and Attribute Set are not built yet, so wait for them in front.
+    job.fronted = true;
+    const notLoaded = await frontAndFields(job.tabId, job.entityId, job);
+    if (job.cancelled) { await closeHelperTab(job); return fail('cancelled', 'Apply cancelled. Nothing was saved.'); }
+    if (notLoaded) {
+      await closeHelperTab(job);
+      readiness.elapsedMs = Date.now() - started;
+      return { ...fail('unavailable', notLoaded), readiness };
     }
     // A fill waits for the native Add Item button, the face dropdown, the technique dropdown and
     // the table order on every row, so seven additions can legitimately pass 90 seconds. Order
@@ -799,6 +849,7 @@ export async function applyPpPlan(id: unknown, entityId: unknown, owner: number 
   active = job;
   const response = await applied;
   if (response.keptOpen && response.tabId !== undefined) await setApplyTab(response.tabId, entityId);
+  if (job.fronted) await backToOwner(owner);
   return response;
 }
 
@@ -912,6 +963,16 @@ async function readBackInNewTab(url: string, entityId: string): Promise<{ snapsh
 export async function savePpForm(requestId: unknown, entityId: unknown, tabId: unknown, rows: unknown,
   owner?: number, arrangement?: unknown, gate: { ppCode?: unknown; confirm?: unknown } = {},
   writesEnabled: boolean = PP_WRITES_ENABLED): Promise<SavePpFormResponse> {
+  // Each Save keeps its own mark, so a Save refused while an Apply runs never touches the Apply's focus.
+  const moved = { fronted: false };
+  const response = await saveFilledForm(requestId, entityId, tabId, rows, owner, arrangement, gate, writesEnabled, moved);
+  if (moved.fronted) await backToOwner(owner);
+  return response;
+}
+
+async function saveFilledForm(requestId: unknown, entityId: unknown, tabId: unknown, rows: unknown,
+  owner: number | undefined, arrangement: unknown, gate: { ppCode?: unknown; confirm?: unknown },
+  writesEnabled: boolean, moved: { fronted: boolean }): Promise<SavePpFormResponse> {
   const base: SavePpFormResponse = { source: 'pp-save', requestId: typeof requestId === 'string' ? requestId : '',
     entityId: typeof entityId === 'string' ? entityId : '', status: 'invalid', reason: '', keptOpen: false };
   const refused = (status: SavePpFormResponse['status'], reason: string): SavePpFormResponse => ({ ...base, status, reason });
@@ -964,7 +1025,9 @@ export async function savePpForm(requestId: unknown, entityId: unknown, tabId: u
     // operator asked for that selection to be made before saving. View only.
     // The tab is also brought to the front first: a hidden tab can defer Magento's own
     // handlers, which is why the press used to need the operator to open it by hand.
-    try { await chrome.tabs.update(helper, { active: true }); } catch { /* the press still runs */ }
+    moved.fronted = true;
+    const notLoaded = await frontAndFields(helper, entityId);
+    if (notLoaded) return { ...refused('unavailable', notLoaded), keptOpen: true, tabId: helper };
     await waitMs(300);
     try {
       await chrome.scripting.executeScript({
@@ -1204,6 +1267,8 @@ export function readFreshForm(id: unknown, entityId: unknown, owner: number | un
     (selection !== undefined && !validSelection(selection)) || (referenceSource === 'current-draft' && !selection)) {
     return Promise.resolve(reply('', '', 'invalid', 'Invalid preview identity. Enter the exact positive Magento entity ID.'));
   }
+  // PP429/PP601: a protected record is never opened in a helper tab, whatever the pairing says.
+  if (PROTECTED_PP_ENTITY_IDS.includes(entityId)) return Promise.resolve(reply(id, entityId, 'invalid', ppListRefusal(entityId)));
   if (stoppedBeforeStart.has(id) && stoppedBeforeStart.get(id) === owner) {
     stoppedBeforeStart.delete(id);
     return Promise.resolve(reply(id, entityId, 'cancelled', 'Preview cancelled before opening a helper tab.'));
@@ -1212,7 +1277,12 @@ export function readFreshForm(id: unknown, entityId: unknown, owner: number | un
     cleanup: 'failed', leftoverTabId: leftover.tabId, cleanupRequestId: leftover.id });
   if (active) return Promise.resolve(reply(id, entityId, 'busy', 'Another helper read is still running or closing. Stop it or wait before retrying.'));
   const job: ReadJob = { id, entityId, owner, cancelled: false, referenceSource, selection, done: undefined! };
-  active = job; job.done = run(job).then(response => referenceSource === 'current-draft' ? { ...response, source: 'current-open-page-draft' as const } : response); return job.done;
+  // A form whose own title or translations name PP429/PP601 gives no snapshot, so nothing can be planned on it.
+  active = job; job.done = run(job).then(response => {
+    const named = response.snapshot ? protectedPpInSnapshot(response.snapshot) : null;
+    const checked: PpFreshFormResponse = named ? { ...response, status: 'invalid', reason: ppListRefusal(named), snapshot: undefined, readAt: undefined } : response;
+    return referenceSource === 'current-draft' ? { ...checked, source: 'current-open-page-draft' as const } : checked;
+  }); return job.done;
 }
 
 export async function cancelFreshForm(id: unknown, owner: number | undefined): Promise<PpFreshFormResponse> {

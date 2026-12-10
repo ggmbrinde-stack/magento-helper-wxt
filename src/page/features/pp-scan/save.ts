@@ -46,6 +46,8 @@ export function pressPpSave(ppCode: unknown = ''): PpSavePress {
   // src/page/features/pp-scan/protected.ts, because an injected function cannot import. This block
   // must stay identical in apply.ts, remove.ts and save.ts, and its two lists must equal
   // PROTECTED_PP_CODE_LIST and PROTECTED_PP_ENTITY_IDS: the drift test in tests/ppApply.test.ts checks both.
+  // The form title and Attribute Set come from Magento's own form components, else from their rendered
+  // controls. A form not built yet cannot be checked, so it is refused, never passed (2026-12-10).
   const protectedPp = ((): string => {
     const codes: string[] = ['429', '601'];
     const entities: string[] = ['429', '601'];
@@ -59,13 +61,48 @@ export function pressPpSave(ppCode: unknown = ''): PpSavePress {
       }
       return '';
     };
-    const title = named(document.querySelector<HTMLInputElement>('input[name="general[option_title]"]')?.value);
-    if (title) return 'the Magento form title names PP' + title;
+    type GuardField = { dataScope?: unknown; value?: () => unknown; options?: unknown };
+    let found: GuardField[] = [];
+    try {
+      const load = (globalThis as unknown as { require?: unknown }).require;
+      const registry = typeof load === 'function' ? (load as (name: string) => unknown)('uiRegistry') as { filter?: (query: string) => GuardField[] } | undefined : undefined;
+      if (registry && typeof registry.filter === 'function') found = registry.filter('index = option_title').concat(registry.filter('index = attribute_set_id'));
+    } catch { found = []; }
+    const field = (index: string): GuardField | undefined => found.find(item => typeof item.value === 'function' &&
+      new RegExp('(?:^|\\.)general\\.' + index + '$').test(String(item.dataScope ?? '')));
+    const titles: string[] = [];
+    const titleField = field('option_title');
+    if (titleField) titles.push(String(titleField.value!() ?? ''));
+    for (const input of Array.from(document.querySelectorAll<HTMLInputElement>('input[name="general[option_title]"]'))) titles.push(input.value);
+    if (!titles.length) return 'the Magento form title could not be read';
+    for (const text of titles) {
+      const title = named(text);
+      if (title) return 'the Magento form title names PP' + title;
+    }
+    const sets: string[] = [];
+    const setField = field('attribute_set_id');
+    if (setField) {
+      const labels: Record<string, string> = {};
+      const walk = (list: unknown): void => {
+        if (!Array.isArray(list)) return;
+        for (const item of list) if (item && typeof item === 'object') {
+          const option = item as { value?: unknown; label?: unknown; optgroup?: unknown };
+          if (Array.isArray(option.value)) walk(option.value);
+          else if (option.value !== undefined) labels[String(option.value)] = String(option.label ?? '');
+          walk(option.optgroup);
+        }
+      };
+      walk(typeof setField.options === 'function' ? (setField.options as () => unknown)() : setField.options);
+      const now = setField.value!();
+      for (const id of (Array.isArray(now) ? now : [now]).map(item => String(item ?? '')).filter(Boolean)) sets.push(labels[id] ?? '');
+    }
     for (const select of Array.from(document.querySelectorAll<HTMLSelectElement>('select[name^="general[attribute_set_id]"]'))) {
-      for (const option of Array.from(select.selectedOptions ?? [])) {
-        const set = named(option.textContent);
-        if (set) return 'the Magento Attribute Set names PP' + set;
-      }
+      for (const option of Array.from(select.selectedOptions ?? [])) sets.push(option.textContent ?? '');
+    }
+    if (!sets.some(label => label.trim() !== '')) return 'the Magento Attribute Set could not be read';
+    for (const label of sets) {
+      const set = named(label);
+      if (set) return 'the Magento Attribute Set names PP' + set;
     }
     return '';
   })();

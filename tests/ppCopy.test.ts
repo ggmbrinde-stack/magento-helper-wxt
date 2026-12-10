@@ -448,7 +448,23 @@ test('page step: the copy form stops before Save when it cannot be filled safely
     await onPage(st, edit, '<!doctype html><body></body>', registry([sets, title]));
     assert.deepEqual(fillPpCopyForm(args), { ok: true, reason: '', filled: ['attribute set', 'title'] });
     assert.deepEqual(sets.value(), ['1110']); assert.equal(title.value(), 'PP_Caneca nova');
-  });  // The 2026-12-10 checks: only the untouched copy, and only a set offered under the planned name.
+  });
+  // The id may end the path, as readPpCopyFields allows: a Duplicate landing the wait passed is filled too.
+  for (const [name, url, ok] of [
+    ['filled with the id at the end of the path', edit.replace(/\/968\/.*$/, '/968'), true],
+    ['filled with the id at the end and a slash', edit.replace(/\/968\/.*$/, '/968/'), true],
+    ['a longer id at the end is refused', edit.replace(/\/968\/.*$/, '/9680'), false],
+  ] as const) {
+    await t.test(name, async st => {
+      const sets = field('attribute_set_id', ['658'], { options: [{ value: '658' }, { label: 'PP', value: [{ value: '1110' }] }] }), title = field('option_title', 'PP_Caneca - Copy');
+      await onPage(st, url, '<!doctype html><body></body>', registry([sets, title]));
+      const result = fillPpCopyForm(args);
+      assert.equal(result.ok, ok, result.reason);
+      if (ok) assert.deepEqual(sets.value(), ['1110']);
+      else { assert.match(result.reason, /not on record 968\. Nothing was saved/); assert.deepEqual(sets.value(), ['658']); assert.equal(title.value(), 'PP_Caneca - Copy'); }
+    });
+  }
+  // The 2026-12-10 checks: only the untouched copy, and only a set offered under the planned name.
   const guarded = { ...args, setName: 'AS>PP0945_Caneca nova (PP661)', expect: { setId: '658', title: 'PP_Caneca - Copy' } };
   const offered = [{ value: '658', label: 'AS>PP0661_Caneca' }, { value: '1110', label: 'AS>PP0945_Caneca nova (PP661)' }];
   for (const [name, set, named, labels, why] of [
@@ -1602,6 +1618,17 @@ test('page step: the copy form fields are ready only when both components and th
     await onPage(st, edit, `<!doctype html><body>${controls}</body>`, registry(both));
     assert.deepEqual(readPpCopyFields('968'), { ok: true, reason: '' });
   });
+  // The record id may also end the path, as readiness and isPpHelperEditUrl allow; a longer id never matches.
+  for (const [name, url, ok] of [
+    ['id at the end of the path', edit.replace(/\/968\/.*$/, '/968'), true],
+    ['id at the end, with a slash', edit.replace(/\/968\/.*$/, '/968/'), true],
+    ['a longer id at the end', edit.replace(/\/968\/.*$/, '/9680'), false],
+  ] as const) {
+    await t.test(name, async st => {
+      await onPage(st, url, `<!doctype html><body>${controls}</body>`, registry(both));
+      assert.equal(readPpCopyFields('968').ok, ok);
+    });
+  }
 });
 
 // Front tab: the form is built in 2 s; hidden: 15 s. A helper hidden after Duplicate comes back to the front before the waits.

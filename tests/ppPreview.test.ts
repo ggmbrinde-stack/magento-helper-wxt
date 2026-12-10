@@ -8,7 +8,7 @@ import { JSDOM } from 'jsdom';
 import type { PpPreviewTab, ScanPpDraftResponse, RouterContext } from '../src/core/messages';
 import { PP_CATALOG_DATABASE, type PpCatalogResponse } from '../src/shared/ppCatalog';
 import { PpPreview } from '../src/dashboard/sections/ui/PpPreview';
-import { attributeSetConsistency, ppCell, ppExtraCopies, ppFaceRows, ppHandledRows, ppSaveRows, ppLanguage, ppMatchesSearch, ppLocationRows, ppNotionLists, ppApplyPlannedOrder, ppDropRemovedRows, ppMergeReadBack, ppOptionRows, ppOrderCheck, ppPartialMatches, ppPreviewRows, ppSearchMode, ppSearchRows, PP_SEARCH_CAP, ppSnapshotSummary, ppStoreValues, ppUpdatePlan, readPreviewResponses, ppLocationTableCount, ppLocationTables, ppWithLocationWarnings, PP_IGNORED_LOCATION_TABLE_WARNING, PP_OLD_ONLY_LOCATION_TABLE_WARNING } from '../src/dashboard/sections/ui/ppPreviewModel';
+import { ppFormProtected, attributeSetConsistency, ppCell, ppExtraCopies, ppFaceRows, ppHandledRows, ppSaveRows, ppLanguage, ppMatchesSearch, ppLocationRows, ppNotionLists, ppApplyPlannedOrder, ppDropRemovedRows, ppMergeReadBack, ppOptionRows, ppOrderCheck, ppPartialMatches, ppPreviewRows, ppSearchMode, ppSearchRows, PP_SEARCH_CAP, ppSnapshotSummary, ppStoreValues, ppUpdatePlan, readPreviewResponses, ppLocationTableCount, ppLocationTables, ppWithLocationWarnings, PP_IGNORED_LOCATION_TABLE_WARNING, PP_OLD_ONLY_LOCATION_TABLE_WARNING } from '../src/dashboard/sections/ui/ppPreviewModel';
 import { isPpPreviewSender, ppPreviewTab } from '../src/entrypoints/background/ppPreview';
 import { handleUiMessage } from '../src/entrypoints/background/routers/ui';
 import { handleAuditMessage } from '../src/entrypoints/background/routers/audit';
@@ -693,4 +693,33 @@ test('a body with only an Old location table gives no rows and says so', () => {
   // A word that only starts like Old is not an Old heading.
   notion.definition = { ...desired().definition!, body: ['Older notes', ...oldRows] };
   assert.equal(ppLocationTables(notion.definition).used, true);
+});
+
+test('form path lock: a protected Notion code or entity id, never a near miss', () => {
+  assert.equal(ppFormProtected('429', '429'), '429');
+  assert.equal(ppFormProtected('PP 0429', '966'), '429');
+  assert.equal(ppFormProtected('558', '429'), '429');
+  assert.equal(ppFormProtected('558', '601'), '601');
+  assert.equal(ppFormProtected('601', ''), '601');
+  assert.equal(ppFormProtected('558', '558'), null);
+  assert.equal(ppFormProtected('4290', '6010'), null);
+  assert.equal(ppFormProtected(undefined, '1429'), null);
+});
+
+test('the Notion detail read refuses PP429/PP601 before any settings or Notion call', async () => {
+  let touched = 0;
+  const restore = setChrome({ runtime: { getURL: () => 'chrome-extension://fixture/dashboard.html' },
+    storage: { local: { get: async () => { touched++; return {}; } } } });
+  const oldFetch = globalThis.fetch;
+  globalThis.fetch = (async () => { touched++; throw new Error('no Notion call'); }) as typeof fetch;
+  try {
+    for (const [code, business] of [['429', '429'], ['PP 0601', '601'], [' 0429 ', '429']] as const) {
+      const response = await dispatch(handleAuditMessage, { type: 'FETCH_PP_PREVIEW_CATALOG', code });
+      assert.equal(response.status, 'invalid');
+      assert.equal(response.code, code);
+      assert.match(response.reason, new RegExp(`^Refused: PP${business} is protected\\. .* No preview is offered for it\\.$`));
+      assert.equal(response.definition, undefined);
+    }
+    assert.equal(touched, 0);
+  } finally { restore(); globalThis.fetch = oldFetch; }
 });

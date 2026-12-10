@@ -14,6 +14,8 @@ export function removePpItemRows(plan: PpRemovePlanRow[], ppCode: unknown = ''):
   // src/page/features/pp-scan/protected.ts, because an injected function cannot import. This block
   // must stay identical in apply.ts, remove.ts and save.ts, and its two lists must equal
   // PROTECTED_PP_CODE_LIST and PROTECTED_PP_ENTITY_IDS: the drift test in tests/ppApply.test.ts checks both.
+  // The form title and Attribute Set come from Magento's own form components, else from their rendered
+  // controls. A form not built yet cannot be checked, so it is refused, never passed (2026-12-10).
   const protectedPp = ((): string => {
     const codes: string[] = ['429', '601'];
     const entities: string[] = ['429', '601'];
@@ -27,13 +29,48 @@ export function removePpItemRows(plan: PpRemovePlanRow[], ppCode: unknown = ''):
       }
       return '';
     };
-    const title = named(document.querySelector<HTMLInputElement>('input[name="general[option_title]"]')?.value);
-    if (title) return 'the Magento form title names PP' + title;
+    type GuardField = { dataScope?: unknown; value?: () => unknown; options?: unknown };
+    let found: GuardField[] = [];
+    try {
+      const load = (globalThis as unknown as { require?: unknown }).require;
+      const registry = typeof load === 'function' ? (load as (name: string) => unknown)('uiRegistry') as { filter?: (query: string) => GuardField[] } | undefined : undefined;
+      if (registry && typeof registry.filter === 'function') found = registry.filter('index = option_title').concat(registry.filter('index = attribute_set_id'));
+    } catch { found = []; }
+    const field = (index: string): GuardField | undefined => found.find(item => typeof item.value === 'function' &&
+      new RegExp('(?:^|\\.)general\\.' + index + '$').test(String(item.dataScope ?? '')));
+    const titles: string[] = [];
+    const titleField = field('option_title');
+    if (titleField) titles.push(String(titleField.value!() ?? ''));
+    for (const input of Array.from(document.querySelectorAll<HTMLInputElement>('input[name="general[option_title]"]'))) titles.push(input.value);
+    if (!titles.length) return 'the Magento form title could not be read';
+    for (const text of titles) {
+      const title = named(text);
+      if (title) return 'the Magento form title names PP' + title;
+    }
+    const sets: string[] = [];
+    const setField = field('attribute_set_id');
+    if (setField) {
+      const labels: Record<string, string> = {};
+      const walk = (list: unknown): void => {
+        if (!Array.isArray(list)) return;
+        for (const item of list) if (item && typeof item === 'object') {
+          const option = item as { value?: unknown; label?: unknown; optgroup?: unknown };
+          if (Array.isArray(option.value)) walk(option.value);
+          else if (option.value !== undefined) labels[String(option.value)] = String(option.label ?? '');
+          walk(option.optgroup);
+        }
+      };
+      walk(typeof setField.options === 'function' ? (setField.options as () => unknown)() : setField.options);
+      const now = setField.value!();
+      for (const id of (Array.isArray(now) ? now : [now]).map(item => String(item ?? '')).filter(Boolean)) sets.push(labels[id] ?? '');
+    }
     for (const select of Array.from(document.querySelectorAll<HTMLSelectElement>('select[name^="general[attribute_set_id]"]'))) {
-      for (const option of Array.from(select.selectedOptions ?? [])) {
-        const set = named(option.textContent);
-        if (set) return 'the Magento Attribute Set names PP' + set;
-      }
+      for (const option of Array.from(select.selectedOptions ?? [])) sets.push(option.textContent ?? '');
+    }
+    if (!sets.some(label => label.trim() !== '')) return 'the Magento Attribute Set could not be read';
+    for (const label of sets) {
+      const set = named(label);
+      if (set) return 'the Magento Attribute Set names PP' + set;
     }
     return '';
   })();
@@ -289,16 +326,23 @@ export function removePpItemRows(plan: PpRemovePlanRow[], ppCode: unknown = ''):
     }
     return false;
   };
-  const gone = async (row: Element): Promise<boolean> => {
+  // Magento's dynamic rows re-render and renumber the Items after a delete, so the table and the
+  // rows are found again each time and a row is known by its face and catalogue id, never its index.
+  const matching = (face: string, id: string): HTMLTableRowElement[] => {
+    host = table() ?? host;
+    return itemRows().filter(candidate => faceOf(candidate) === face && idOf(candidate) === id && !hiddenRow(candidate));
+  };
+  // Gone means one copy fewer of that face and id is left, so a re-render alone never counts.
+  const gone = async (face: string, id: string, before: number): Promise<boolean> => {
     for (let wait = 0; wait < 8; wait += 1) {
-      if (!host || !host.contains(row)) return true;
-      if (hiddenRow(row)) return true;
+      if (matching(face, id).length < before) return true;
       await sleep(100);
     }
     return false;
   };
   // Deleting a row leaves index gaps, and the posted array follows those indices.
   const renumber = (): void => {
+    host = table() ?? host;
     const rows = itemRows();
     // A row that Magento only hid keeps its old index. Renumbering the visible rows alone would
     // give them the same names, so nothing is renamed while a hidden row is still in the table.
@@ -364,14 +408,26 @@ export function removePpItemRows(plan: PpRemovePlanRow[], ppCode: unknown = ''):
         }
         // A row Magento only hid is still in the table, so it is never chosen or pressed twice.
         // That leaves the next copy of the same technique free for the next plan row.
-        const row = itemRows().find(candidate => faceOf(candidate) === face && idOf(candidate) === id &&
-          !hiddenRow(candidate));
-        if (!row) { result.outcome = 'skipped'; result.reason = 'That row is not in this form.'; continue; }
-        // The delete cell is the last one Knockout renders, so the control can appear after
-        // the brief wait that follows the tab click.
-        let control = deleteControl(row);
-        for (let wait = 0; !control && wait < 8; wait += 1) { await sleep(100); control = deleteControl(row); }
-        const model = control ? null : removeFromModel(row);
+        // A re-render may rebind an element to a neighbour, so a row is used only while it still shows this face and id.
+        const shows = (row: Element): boolean => row.isConnected && faceOf(row) === face && idOf(row) === id && !hiddenRow(row);
+        let copies: HTMLTableRowElement[] = [], found: HTMLTableRowElement | undefined, control: HTMLElement | null = null, changed = false;
+        // The wait for the control can span a re-render, so the row is found again, at most three times.
+        for (let attempt = 0; attempt < 3; attempt += 1) {
+          copies = matching(face, id); found = copies[0]; changed = false;
+          if (!found) break;
+          // The delete cell is the last one Knockout renders, so the control can appear after
+          // the brief wait that follows the tab click.
+          control = deleteControl(found);
+          for (let wait = 0; !control && wait < 8; wait += 1) { await sleep(100); control = deleteControl(found); }
+          if (shows(found)) break;
+          changed = true;
+        }
+        if (!found) { result.outcome = 'skipped'; result.reason = 'That row is not in this form.'; continue; }
+        if (changed) { result.reason = 'The row kept changing in the form, so nothing was removed. Check it in the helper tab.'; continue; }
+        const row = found;
+        const still = (): boolean => shows(row);
+        // Checked again with no wait in between: the posted list never loses a neighbour's record.
+        const model = control || !still() ? null : removeFromModel(row);
         if (!control && !model) {
           result.reason = 'No delete control and the row is not in a list this page posts.' + controlReport(row);
           continue;
@@ -389,13 +445,16 @@ export function removePpItemRows(plan: PpRemovePlanRow[], ppCode: unknown = ''):
           // last cell means something else is never clicked by accident.
           const lastCell = row.lastElementChild as HTMLElement | null;
           if (lastCell && lastCell.contains(control) && targets.indexOf(lastCell) === -1) targets.push(lastCell);
+          let removed = false;
           for (const target of targets) {
+            // A second copy moved into this element after a late removal must not be pressed too.
+            if (!still() || matching(face, id).length !== copies.length) break;
             press(target);
             await sleep(250);
             if (acceptDialog()) await sleep(250);
-            if (await gone(row)) break;
+            if ((removed = await gone(face, id, copies.length))) break;
           }
-          if (await gone(row)) {
+          if (removed || await gone(face, id, copies.length)) {
             result.outcome = 'removed'; result.reason = 'Removed from the form, not saved.';
           } else {
             result.reason = 'Magento did not remove the row. Delete it yourself in the helper tab before saving.' +

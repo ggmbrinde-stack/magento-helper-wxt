@@ -2,6 +2,7 @@ import type { PpPreviewTab, ScanPpDraftResponse, ReadPpPreviewDraftResponse } fr
 import type { PpCatalogDefinition } from '../../../shared/ppCatalog';
 import { ppCatalogEntity, PpCatalogResponseSchema, type PpCatalogResponse } from '../../../shared/ppCatalog';
 import { PpCatalogIndexPageSchema, type PpCatalogIndexRow } from '../../../shared/ppCatalog';
+import { ppBusinessCode, PROTECTED_PP_CODE_LIST, PROTECTED_PP_ENTITY_IDS } from '../../../page/features/pp-scan/protected';
 
 export function isPpPreviewTab(value: unknown): value is PpPreviewTab {
   if (!value || typeof value !== 'object') return false;
@@ -948,4 +949,14 @@ export function ppSummarize(desired: PpCatalogResponse | undefined, formStatus: 
     warnings: draft ? draft.warnings.filter(warning => warning !== LIST_READ_WARNING).length : 0,
   });
   return { plan, order, unclaimed, review, verdict };
+}
+
+/**
+ * The old form path's PP429/PP601 lock, before any helper tab or Notion detail read: the picked Notion
+ * code, or the typed Magento entity id (entity 429 is PP429, 601 is PP601). The protected code, or null.
+ */
+export function ppFormProtected(notionCode: unknown, entityId: string): string | null {
+  const code = ppBusinessCode(notionCode);
+  if (code && PROTECTED_PP_CODE_LIST.includes(code)) return code;
+  return PROTECTED_PP_ENTITY_IDS.includes(entityId.trim()) ? entityId.trim() : null;
 }

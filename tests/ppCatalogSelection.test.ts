@@ -1116,3 +1116,35 @@ test('batch Preview all: Stop halts the run before the next code', async () => {
     f.noWrites();
   } finally { f.close(); }
 });
+
+// Live step 3 (2026-12-10): on the form path these pairings ran a preview. Now: refused, no helper, no Notion read.
+for (const [notion, entity] of [['429', '429'], ['558', '429'], ['558', '601']] as const) {
+  test(`form path: Notion ${notion} with entity ${entity} is refused before any helper tab or Notion read`, async () => {
+    const f = fixture();
+    try {
+      f.click('Load PP catalogue'); await f.resolve('FETCH_PP_CATALOG_INDEX_PAGE', page([row(1, '429'), row(2, '558')]));
+      f.pickRow(notion === '429' ? 0 : 1);
+      f.change('Exact Magento custom-option entity ID', entity); await f.connect(); f.pair();
+      const code = notion === '429' ? '429' : entity;
+      assert.match(f.root.textContent!, new RegExp(`Refused: PP${code} is protected\\. .*No preview is offered for it\\.`));
+      assert.match(f.root.textContent!, new RegExp(`Next: PP${code} is protected; no preview is offered\\.`));
+      assert.equal(f.previewDisabled(), true);
+      f.button('Preview selected PP').click(); await f.flush();
+      assert.equal(f.messages.some(message => ['READ_PP_FRESH_FORM', 'FETCH_PP_PREVIEW_CATALOG'].includes(message.type)), false);
+      f.noWrites();
+    } finally { f.close(); }
+  });
+}
+
+test('form path: a fresh form whose title names PP601 is refused and nothing can be planned on it', async () => {
+  const f = fixture();
+  try {
+    await f.prepare(); f.click('Preview selected PP'); await f.resolve('FETCH_PP_PREVIEW_CATALOG', desired());
+    const request = f.pending.find(p => p.message.type === 'READ_PP_FRESH_FORM')!.message;
+    const response = fresh(request.requestId); response.snapshot!.general.option_title = 'AS>PP0601 Canetas';
+    await f.resolve('READ_PP_FRESH_FORM', response);
+    assert.match(f.root.textContent!, /Refused: PP601 is protected\. PP601 is protected and must not be changed\. No preview is offered for it\./);
+    assert.doesNotMatch(f.root.textContent!, /Fresh native title|Desired: Notion|Show raw Magento snapshot/);
+    await f.resolve('CANCEL_PP_FRESH_FORM', cancelled(request.requestId)); f.noWrites();
+  } finally { f.close(); }
+});

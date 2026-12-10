@@ -20,8 +20,10 @@ const row = (index: number, parent: string, option: string, name: string, sort =
   `<option value="0">All Store Views</option><option value="1">PT</option></select></td>` +
   `<td>${index === 0 ? parent : ''}</td><td>${index === 0 ? option : ''}</td></tr>`;
 
+// The page guard refuses a form whose title or Attribute Set it cannot read, so test pages carry both.
+const FORM = '<input name="general[option_title]" value="PP 430 Aventais"><select name="general[attribute_set_id][]" multiple><option value="9" selected>AS&gt;PP0430_Aventais</option></select>';
 function withPage(run: (dom: any) => Promise<void>, late = false, existingSort = '3'): Promise<void> {
-  const dom = new JSDOM(`<!doctype html><ul class="admin__page-nav-items"><li><a id="tab_options" href="#options">Options</a></li></ul>` +
+  const dom = new JSDOM(`<!doctype html>${FORM}<ul class="admin__page-nav-items"><li><a id="tab_options" href="#options">Options</a></li></ul>` +
     `<table id="items"><thead><tr><th>Parent</th></tr></thead><tbody id="body">${row(0, 'k1', '1', '1', existingSort)}` +
     `<tr><td><button type="button" id="add">Add Item</button></td></tr></tbody></table>`,
     { url: 'https://bestofgifts.pt/admin/toogas_attributesetcustomoptions/attributesetcustomoptions/edit/attributesetcustomoptions_id/42/' });
@@ -80,7 +82,7 @@ const doubledRow = (index: number, parent: string, option: string, name = ''): s
   `<select name="options[sub_options_items][sub_options_items][${index}][store_view]"><option value="1">PT</option></select></td></tr>`;
 
 async function withDoubledPage(run: (dom: any) => Promise<void>, addedName?: (index: number) => string): Promise<void> {
-  const dom = new JSDOM(`<!doctype html><ul class="admin__page-nav-items"><li><a href="#options">Options</a></li></ul>` +
+  const dom = new JSDOM(`<!doctype html>${FORM}<ul class="admin__page-nav-items"><li><a href="#options">Options</a></li></ul>` +
     `<table id="items"><tbody id="body">${doubledRow(0, 'k2', '1', '1')}` +
     `<tr><td><button type="button" id="add">Add Item</button></td></tr></tbody></table>`);
   const document = dom.window.document;
@@ -451,7 +453,7 @@ test('the filled form is left showing the Options tab, so opening it needs no cl
 });
 
 test('a panel that shares the Options tab id is never clicked instead of the nav link', async () => {
-  const dom = new JSDOM('<!doctype html><ul class="admin__page-nav-items"><li><a id="tab_general" href="#general">General</a></li>' +
+  const dom = new JSDOM('<!doctype html>' + FORM + '<ul class="admin__page-nav-items"><li><a id="tab_general" href="#general">General</a></li>' +
     '<li><a href="#options">Options</a></li></ul>' +
     '<div id="toogas_attributesetcustomoptions_attributesetcustomoptions_tabs_options">panel</div>');
   const document = dom.window.document;
@@ -502,7 +504,7 @@ test('the saved order follows a record list exposed through a getter', async () 
 });
 
 test('a row with no delete control is removed from the list the form posts', async () => {
-  const dom = new JSDOM('<!doctype html><table><tbody id="body">' +
+  const dom = new JSDOM('<!doctype html>' + FORM + '<table><tbody id="body">' +
     '<tr><td><select name="groups[0][options][sub_options_items][0][parent]">' +
     '<option value="k1" selected>Face 1</option></select>' +
     '<select name="groups[0][options][sub_options_items][0][name_option]">' +
@@ -538,7 +540,7 @@ test('a row with no delete control is removed from the list the form posts', asy
 });
 
 test('an icon-only delete control is found inside the row', async () => {
-  const dom = new JSDOM('<!doctype html><table><tbody id="body">' +
+  const dom = new JSDOM('<!doctype html>' + FORM + '<table><tbody id="body">' +
     '<tr><td><select name="groups[0][options][sub_options_items][0][parent]">' +
     '<option value="k1" selected>Face 1</option></select>' +
     '<select name="groups[0][options][sub_options_items][0][name_option]">' +
@@ -563,7 +565,7 @@ test('an icon-only delete control is found inside the row', async () => {
 });
 
 test('a chosen row is removed with its own delete control, never Delete all', async () => {
-  const dom = new JSDOM('<!doctype html><table><tbody id="body">' +
+  const dom = new JSDOM('<!doctype html>' + FORM + '<table><tbody id="body">' +
     '<tr><td><select name="groups[0][options][sub_options_items][0][parent]">' +
     '<option value="k1" selected>Face 1</option></select>' +
     '<select name="groups[0][options][sub_options_items][0][name_option]">' +
@@ -598,7 +600,7 @@ test('a chosen row is removed with its own delete control, never Delete all', as
 });
 
 test('a delete icon that only listens for a mouse press is still pressed', async () => {
-  const dom = new JSDOM('<!doctype html><table><tbody id="body">' +
+  const dom = new JSDOM('<!doctype html>' + FORM + '<table><tbody id="body">' +
     '<tr><td><select name="groups[0][options][sub_options_items][0][parent]">' +
     '<option value="k1" selected>Face 1</option></select>' +
     '<select name="groups[0][options][sub_options_items][0][name_option]">' +
@@ -622,7 +624,7 @@ test('a delete icon that only listens for a mouse press is still pressed', async
 });
 
 test('the delete button is pressed, not the label inside it, and a hidden row counts as gone', async () => {
-  const dom = new JSDOM('<!doctype html><table><tbody id="body">' +
+  const dom = new JSDOM('<!doctype html>' + FORM + '<table><tbody id="body">' +
     '<tr><td><select name="options[sub_options_items][sub_options_items][0][parent]">' +
     '<option value="key_pjupep" selected>Face 1</option></select>' +
     '<select name="options[sub_options_items][sub_options_items][0][name_option]">' +
@@ -661,7 +663,7 @@ test('the order lane rewrites the record list the page posts and leaves the tabl
     `<option value="key_pjupep" selected>Face 1</option></select>` +
     `<select name="options[sub_options_items][sub_options_items][${index}][name_option]">` +
     `<option value="${id}" selected>${label}</option></select></td></tr>`;
-  const dom = new JSDOM('<!doctype html><table><tbody id="body">' +
+  const dom = new JSDOM('<!doctype html>' + FORM + '<table><tbody id="body">' +
     row(0, '11', 'Laser Metal') + row(1, '1', 'Tampografia') + '</tbody></table>');
   const document = dom.window.document;
   const records = [{ id: '11' }, { id: '1' }];
@@ -697,7 +699,7 @@ test('the order lane rewrites the record list the page posts and leaves the tabl
 });
 
 test('a row button labelled Delete all is still the control that is pressed', async () => {
-  const dom = new JSDOM('<!doctype html><table><tbody id="body">' +
+  const dom = new JSDOM('<!doctype html>' + FORM + '<table><tbody id="body">' +
     '<tr><td><select name="options[sub_options_items][sub_options_items][0][parent]">' +
     '<option value="key_pjupep" selected>Face 1</option></select>' +
     '<select name="options[sub_options_items][sub_options_items][0][name_option]">' +
@@ -733,7 +735,7 @@ test('the order lane reports what it saw', async () => {
     '<option selected>Face 1</option></select>' +
     '<select name="options[sub_options_items][sub_options_items][' + index + '][name_option]">' +
     '<option value="' + id + '" selected>' + id + '</option></select></td>';
-  const dom = new JSDOM('<!doctype html><table><tbody><tr>' + cell(0, '11') + '</tr><tr>' + cell(1, '1') + '</tr></tbody></table>');
+  const dom = new JSDOM('<!doctype html>' + FORM + '<table><tbody><tr>' + cell(0, '11') + '</tr><tr>' + cell(1, '1') + '</tr></tbody></table>');
   const document = dom.window.document;
   const previous = Object.getOwnPropertyDescriptor(globalThis, 'document');
   Object.defineProperty(globalThis, 'document', { value: document, configurable: true });
@@ -781,7 +783,7 @@ test('the plan arrangement puts a technique Notion lists first at the top of its
     `<option value="key_pjupep" selected>Face 1</option></select>` +
     `<select name="options[sub_options_items][sub_options_items][${index}][name_option]">` +
     `<option value="${id}" selected>${id}</option></select></td></tr>`;
-  const dom = new JSDOM('<!doctype html><table><tbody>' + row(0, '99') + row(1, '11') + row(2, '1') + '</tbody></table>');
+  const dom = new JSDOM('<!doctype html>' + FORM + '<table><tbody>' + row(0, '99') + row(1, '11') + row(2, '1') + '</tbody></table>');
   const document = dom.window.document;
   const records = [{ id: '99' }, { id: '11' }, { id: '1' }];
   const list: unknown[] = records.slice();
@@ -828,7 +830,7 @@ async function withSortPage(run: (dom: any) => Promise<void>, options: {
     `<input name="options[sub_options_items][sub_options_items][${index}][name]" value="${ids[index]}">` +
     `<input name="options[sub_options_items][sub_options_items][${index}][sort]" value="${sort}">` +
     `</td></tr>`).join('');
-  const dom = new JSDOM(`<!doctype html><table><tbody>${rows}</tbody></table>`);
+  const dom = new JSDOM(`<!doctype html>${FORM}<table><tbody>${rows}</tbody></table>`);
   const document = dom.window.document;
   const records = options.sorts.map(sort => ({ sort }));
   const inputs = Array.from(document.querySelectorAll('input[name*="[sort]"]')) as any[];
@@ -894,7 +896,7 @@ test('two options on one face get distinct Sort values in Notion order (PP 42)',
 test('a partial plan continues after the Sort numbers already on its face', async () => {
   // The save lane receives only the rows the apply handled, so an added row must not restart the
   // face at Sort 1 and collide with the row that was already there.
-  const dom = new JSDOM('<!doctype html><table><tbody>' +
+  const dom = new JSDOM('<!doctype html>' + FORM + '<table><tbody>' +
     '<tr><td><select name="options[sub_options_items][sub_options_items][0][parent]">' +
     '<option value="k1" selected>Face 1</option></select>' +
     '<select name="options[sub_options_items][sub_options_items][0][name_option]">' +
@@ -1156,6 +1158,10 @@ const driftCases: Array<{ name: string; ppCode: string; entityId: string; title?
   { name: 'plain PP 430', ppCode: '430', entityId: '42', title: 'PP 430', attributeSets: ['AS>PP0430_X'] },
   { name: 'near misses', ppCode: 'PP4290', entityId: '4290', title: 'PP 1429 APP601 Aventais 429', attributeSets: ['AS>PP6010_X'] },
   { name: 'missing code', ppCode: '', entityId: '42' },
+  { name: 'form not rendered', ppCode: '430', entityId: '42' },
+  { name: 'title not rendered', ppCode: '430', entityId: '42', attributeSets: ['AS>PP0430_X'] },
+  { name: 'set not rendered', ppCode: '430', entityId: '42', title: 'PP 430 Aventais' },
+  { name: 'blank set', ppCode: '430', entityId: '42', title: 'PP 430 Aventais', attributeSets: [' '] },
 ];
 const detachGuard = (fn: unknown): ((...args: any[]) => any) => new Function(`return (${String(fn)})`)();
 
@@ -1189,3 +1195,278 @@ for (const entry of driftCases) {
     }
   });
 }
+
+// 2026-12-10: the guard used to pass a form whose title and set were not rendered yet. Now it refuses.
+for (const [name, html, why] of [
+  ['nothing rendered', '', /the Magento form title could not be read/],
+  ['no Attribute Set rendered', '<input name="general[option_title]" value="PP 430 Aventais">', /the Magento Attribute Set could not be read/],
+] as const) {
+  test(`<pp-guard>: ${name} is refused in apply, remove and save before any click`, async () => {
+    const dom = new JSDOM(`<!doctype html><body>${html}<button id="save" type="button">Save</button></body>`, { url:
+      'https://bestofgifts.pt/admin/toogas_attributesetcustomoptions/attributesetcustomoptions/edit/attributesetcustomoptions_id/42/key/K/' });
+    const previous = Object.getOwnPropertyDescriptor(globalThis, 'document');
+    Object.defineProperty(globalThis, 'document', { value: dom.window.document, configurable: true });
+    let clicks = 0; dom.window.document.addEventListener('click', () => { clicks += 1; }, true);
+    try {
+      const pressed = detachGuard(pressPpSave)('430');
+      assert.equal(pressed.clicked, false); assert.match(pressed.reason, why);
+      for (const fn of [applyPpPlanRows, removePpItemRows]) {
+        const report = await detachGuard(fn)(plan('11'), '430');
+        assert.match(report.reason, /^Refused: /); assert.match(report.reason, why);
+      }
+      assert.equal(clicks, 0);
+    } finally {
+      dom.window.close();
+      if (previous) Object.defineProperty(globalThis, 'document', previous);
+      else Reflect.deleteProperty(globalThis, 'document');
+    }
+  });
+}
+
+test('<pp-guard>: the title and Attribute Set are read from Magento\'s form components when they are not rendered', () => {
+  const run = (title: unknown, setIds: unknown, labels: Array<{ value: string; label: string }>) => {
+    const dom = new JSDOM('<!doctype html><body><button id="save" type="button">Save</button></body>', { url:
+      'https://bestofgifts.pt/admin/toogas_attributesetcustomoptions/attributesetcustomoptions/edit/attributesetcustomoptions_id/42/key/K/' });
+    const globals = globalThis as any, previous = Object.getOwnPropertyDescriptor(globalThis, 'document'), oldRequire = globals.require;
+    Object.defineProperty(globalThis, 'document', { value: dom.window.document, configurable: true });
+    const fields = [{ index: 'option_title', dataScope: 'data.general.option_title', value: () => title },
+      { index: 'attribute_set_id', dataScope: 'data.general.attribute_set_id', value: () => setIds, options: () => [{ label: 'PP', value: labels }] }];
+    globals.require = (name: string) => name === 'uiRegistry' ? { filter: (query: string) => fields.filter(item => query === 'index = ' + item.index) } : undefined;
+    try { return detachGuard(pressPpSave)('430'); }
+    finally {
+      globals.require = oldRequire; dom.window.close();
+      if (previous) Object.defineProperty(globalThis, 'document', previous); else Reflect.deleteProperty(globalThis, 'document');
+    }
+  };
+  const sets = [{ value: '7', label: 'AS>PP0430_Aventais' }, { value: '8', label: 'AS>PP0429_Aventais' }];
+  assert.match(run('PP 430 Aventais', ['8'], sets).reason, /Refused: the Magento Attribute Set names PP429/);
+  assert.match(run('AS>PP0601 Canetas', ['7'], sets).reason, /Refused: the Magento form title names PP601/);
+  assert.match(run('PP 430 Aventais', [], sets).reason, /Refused: the Magento Attribute Set could not be read/);
+  // Readable and not protected: the guard lets it through (the Save button is pressed).
+  assert.equal(run('PP 430 Aventais', ['7'], sets).clicked, true);
+});
+
+// Live step 4 (2026-12-10, record 977): after the first delete Magento re-rendered and renumbered the
+// Items, and the other 4 rows were skipped. These forms do the same after every delete.
+function dynamicRowsForm(records: Array<[string, string]>, mode: 'rebuild' | 'reuse') {
+  const dom = new JSDOM('<!doctype html><body>' + FORM + '<div id="items"></div></body>');
+  const document: any = dom.window.document;
+  const cells = (face: string, id: string, index: number) =>
+    `<td><select name="options[sub_options_items][sub_options_items][${index}][parent]"><option selected>${face}</option></select>` +
+    `<select name="options[sub_options_items][sub_options_items][${index}][name_option]"><option value="${id}" selected>T${id}</option></select></td>` +
+    '<td><button type="button" class="action-delete">Delete</button></td>';
+  const render = () => {
+    const body = document.querySelector('#items tbody');
+    if (mode === 'reuse' && body) {
+      // The same row elements are rebound to the records that move up; the last one goes.
+      const rows: any[] = Array.from(body.querySelectorAll('tr'));
+      rows.slice(records.length).forEach(row => row.remove());
+      records.forEach(([face, id], index) => { rows[index]!.innerHTML = cells(face, id, index); });
+      return;
+    }
+    document.querySelector('#items')!.innerHTML = '<table><tbody>' +
+      records.map(([face, id], index) => `<tr>${cells(face, id, index)}</tr>`).join('') + '</tbody></table>';
+  };
+  render();
+  document.addEventListener('click', (event: any) => {
+    const button = (event.target as Element).closest?.('button.action-delete');
+    if (!button) return;
+    const rows = Array.from(document.querySelectorAll('#items tr'));
+    records.splice(rows.indexOf(button.closest('tr')!), 1);
+    render();
+  });
+  return { dom, document, records };
+}
+
+async function onDocument(document: any, run: () => Promise<void>): Promise<void> {
+  const previous = Object.getOwnPropertyDescriptor(globalThis, 'document');
+  Object.defineProperty(globalThis, 'document', { value: document, configurable: true });
+  try { await run(); } finally {
+    if (previous) Object.defineProperty(globalThis, 'document', previous); else Reflect.deleteProperty(globalThis, 'document');
+  }
+}
+
+const removeRow = (magentoFace: string, catalogueId: string) => ({ face: magentoFace, magentoFace, technique: 'T' + catalogueId, catalogueId });
+const pocketRows = (): Array<[string, string]> => [['Bolso Esquerdo', '90'], ['Bolso Esquerdo', '91'], ['Bolso Esquerdo', '111'],
+  ['Bolso Direito', '88'], ['Bolso Direito', '89'], ['Bolso Direito', '111']];
+
+for (const mode of ['rebuild', 'reuse'] as const) {
+  test(`remove: 5 of 6 rows across 2 faces on a form that renumbers after each delete (${mode})`, async () => {
+    const f = dynamicRowsForm(pocketRows(), mode);
+    await onDocument(f.document, async () => {
+      const report = await removePpItemRows([removeRow('Bolso Esquerdo', '91'), removeRow('Bolso Esquerdo', '111'),
+        removeRow('Bolso Direito', '88'), removeRow('Bolso Direito', '89'), removeRow('Bolso Direito', '111')], '990');
+      assert.deepEqual(report.results.map(result => result.outcome), ['removed', 'removed', 'removed', 'removed', 'removed'], report.reason);
+      assert.match(report.reason, /^5 removed, 0 failed, 0 skipped\./);
+      assert.deepEqual(f.records, [['Bolso Esquerdo', '90']]);
+      assert.deepEqual(Array.from(f.document.querySelectorAll('#items select')).map((node: any) => node.name),
+        ['options[sub_options_items][sub_options_items][0][parent]', 'options[sub_options_items][sub_options_items][0][name_option]']);
+    });
+    f.dom.window.close();
+  });
+
+  test(`remove: a row that no longer matches is skipped and no neighbour is deleted (${mode})`, async () => {
+    const f = dynamicRowsForm(pocketRows(), mode);
+    await onDocument(f.document, async () => {
+      // The second 91 is gone after the first; Dir 90 was never there.
+      const report = await removePpItemRows([removeRow('Bolso Esquerdo', '91'), removeRow('Bolso Esquerdo', '91'),
+        removeRow('Bolso Direito', '90')], '990');
+      assert.deepEqual(report.results.map(result => result.outcome), ['removed', 'skipped', 'skipped']);
+      assert.equal(report.results[1]!.reason, 'That row is not in this form.');
+      assert.deepEqual(f.records, [['Bolso Esquerdo', '90'], ['Bolso Esquerdo', '111'], ['Bolso Direito', '88'],
+        ['Bolso Direito', '89'], ['Bolso Direito', '111']]);
+    });
+    f.dom.window.close();
+  });
+}
+
+test('remove: two copies of one technique are removed one at a time, the third is kept', async () => {
+  const f = dynamicRowsForm([['Face 1', '11'], ['Face 1', '11'], ['Face 1', '11'], ['Face 1', '1']], 'rebuild');
+  await onDocument(f.document, async () => {
+    const report = await removePpItemRows([removeRow('Face 1', '11'), removeRow('Face 1', '11')], '430');
+    assert.deepEqual(report.results.map(result => result.outcome), ['removed', 'removed']);
+    assert.deepEqual(f.records, [['Face 1', '11'], ['Face 1', '1']]);
+  });
+  f.dom.window.close();
+});
+
+// Counts the lane's 100 ms waits and runs `at` once, when the given one is scheduled.
+function onWait(count: number, at: () => void): () => void {
+  const original = globalThis.setTimeout; let seen = 0;
+  globalThis.setTimeout = ((fn: (...args: any[]) => void, ms?: number, ...rest: any[]) => {
+    if (ms === 100 && ++seen === count) at();
+    return original(fn, ms, ...rest);
+  }) as typeof setTimeout;
+  return () => { globalThis.setTimeout = original; };
+}
+
+test('remove (list path): a row re-bound to a neighbour during the wait is found again; the neighbour stays', async () => {
+  const dom = new JSDOM('<!doctype html><body>' + FORM + '<table><tbody></tbody></table></body>');
+  const document: any = dom.window.document;
+  const wanted = { name_option: '11' }, neighbour = { name_option: '1' }, posted = [wanted, neighbour];
+  const show = (tr: any, record: { name_option: string }, index: number) => {
+    tr.innerHTML = `<td><select name="options[sub_options_items][sub_options_items][${index}][parent]"><option selected>Face 1</option></select>` +
+      `<select name="options[sub_options_items][sub_options_items][${index}][name_option]"><option value="${record.name_option}" selected>T</option></select></td>`;
+    tr.__ko__7 = { get: (_target: Element, name: string) => name === 'ko_bindingContext'
+      ? { $data: record, $parent: { $data: { elems: posted } } } : undefined };
+  };
+  const body = document.querySelector('tbody');
+  const rows = [document.createElement('tr'), document.createElement('tr')];
+  rows.forEach((tr: any) => body.appendChild(tr));
+  show(rows[0], wanted, 0); show(rows[1], neighbour, 1);
+  // Halfway through the wait for a delete control, the page swaps which record each row shows.
+  const restore = onWait(4, () => { show(rows[0], neighbour, 0); show(rows[1], wanted, 1); });
+  try {
+    await onDocument(document, async () => {
+      const report = await removePpItemRows([removeRow('Face 1', '11')], '430');
+      assert.equal(report.results[0]!.outcome, 'removed', report.results[0]!.reason);
+    });
+  } finally { restore(); dom.window.close(); }
+  assert.deepEqual(posted, [neighbour], 'the wanted record went, the neighbour stayed');
+});
+
+test('remove (control path): a late removal never lets the next press hit the second copy', async () => {
+  const records: Array<[string, string]> = [['Face 1', '11'], ['Face 1', '11'], ['Face 1', '1']];
+  const dom = new JSDOM('<!doctype html><body>' + FORM + '<table><tbody></tbody></table></body>');
+  const document: any = dom.window.document;
+  const body = document.querySelector('tbody');
+  const render = () => {
+    const rows: any[] = Array.from(body.querySelectorAll('tr'));
+    rows.slice(records.length).forEach(row => row.remove());
+    // A reused row keeps its cells and delete control; only the shown values change.
+    records.forEach(([face, id], index) => {
+      const selects = `<select name="options[sub_options_items][sub_options_items][${index}][parent]"><option selected>${face}</option></select>` +
+        `<select name="options[sub_options_items][sub_options_items][${index}][name_option]"><option value="${id}" selected>T</option></select>`;
+      const tr = rows[index];
+      if (tr) { tr.firstElementChild.innerHTML = selects; return; }
+      body.insertAdjacentHTML('beforeend', `<tr><td>${selects}</td><td class="cell"><button type="button" class="action-delete">Delete</button></td></tr>`);
+    });
+  };
+  render();
+  let presses = 0, restore = () => {};
+  // The first press is slow: its removal lands just after the lane's last check. A later press deletes at once.
+  document.addEventListener('click', (event: any) => {
+    const tr = event.target.closest?.('tr');
+    if (!tr || !event.target.closest('td.cell')) return;
+    presses += 1;
+    const at = Array.from(body.querySelectorAll('tr')).indexOf(tr);
+    if (presses === 1) restore = onWait(8, () => { records.splice(at, 1); render(); });
+    else { records.splice(at, 1); render(); }
+  });
+  try {
+    await onDocument(document, async () => {
+      const report = await removePpItemRows([removeRow('Face 1', '11')], '430');
+      assert.equal(report.results[0]!.outcome, 'removed', report.results[0]!.reason);
+    });
+  } finally { restore(); dom.window.close(); }
+  assert.equal(presses, 1, 'the reused row was not pressed again');
+  assert.deepEqual(records, [['Face 1', '11'], ['Face 1', '1']]);
+});
+
+// Live Save 2 on 977 (2026-12-10): Add wrote Esq 112, Dir 90 and Dir 112; Esq 90 was kept with a blank
+// Sort. The face names came back per store view as JSON, the check fell back to the whole list and
+// read Dir 90 as the kept Esq 90: "90 was stored with Sort (blank), which does not follow Sort 0".
+const pocketReadBack = (sorts: { esq90: string; esq112: string; dir90: string; dir112: string }, json = true) => ({
+  locations: { state: 'available', rows: [
+    { values: { key_id: 'key_2a6kn6', name: json ? '{"0":"Bolso Esquerdo","1":"Bolso Esquerdo","2":"Left pocket"}' : 'Bolso Esquerdo' } },
+    { values: { key_id: 'key_0xywed', name: '{"0":"Bolso Direito","1":"Bolso Direito","2":"Right pocket"}' },
+      translations: { name: { parsed: { 0: 'Bolso Direito', 1: 'Bolso Direito', 2: 'Right pocket' } } } },
+  ] },
+  items: { state: 'available', rows: [
+    { values: { parent: 'key_2a6kn6', name_option: '90', sort: sorts.esq90 } },
+    { values: { parent: 'key_2a6kn6', name_option: '112', sort: sorts.esq112 } },
+    { values: { parent: 'key_0xywed', name_option: '90', sort: sorts.dir90 } },
+    { values: { parent: 'key_0xywed', name_option: '112', sort: sorts.dir112 } },
+  ] },
+});
+const addedPockets = [{ magentoFace: 'Bolso Esquerdo', catalogueId: '112' }, { magentoFace: 'Bolso Direito', catalogueId: '90' },
+  { magentoFace: 'Bolso Direito', catalogueId: '112' }];
+
+test('read-back: a kept row with a blank Sort the tool never wrote does not make a good save unknown', () => {
+  const live = { esq90: '', esq112: '1', dir90: '1', dir112: '2' };
+  assert.deepEqual(ppSaveVerification({ snapshot: pocketReadBack(live) }, addedPockets), { status: 'saved', detail: '' });
+  assert.deepEqual(ppSaveVerification({ snapshot: pocketReadBack(live, false) }, addedPockets), { status: 'saved', detail: '' });
+});
+
+test('read-back: rows the tool wrote in the wrong order, or on a face it cannot find, stay unknown', () => {
+  const swapped = ppSaveVerification({ snapshot: pocketReadBack({ esq90: '', esq112: '1', dir90: '2', dir112: '1' }) }, addedPockets);
+  assert.equal(swapped.status, 'unknown');
+  // Dir holds only the two written rows, so they must read back exactly 1 and 2 in plan order.
+  assert.equal(swapped.detail, '90 was stored with Sort 2 instead of 1');
+  // A written row with a blank Sort is still a failure: only untouched kept rows are left out of the check.
+  const blank = ppSaveVerification({ snapshot: pocketReadBack({ esq90: '', esq112: '', dir90: '1', dir112: '2' }) }, addedPockets);
+  assert.equal(blank.status, 'unknown');
+  assert.match(blank.detail, /^112 was stored with Sort \(blank\)/);
+  // A face the read-back does not name is never matched against another face's rows.
+  const lost = ppSaveVerification({ snapshot: pocketReadBack({ esq90: '', esq112: '1', dir90: '1', dir112: '2' }) },
+    [{ magentoFace: 'Bolso Interior', catalogueId: '90' }]);
+  assert.equal(lost.status, 'unknown');
+  assert.match(lost.detail, /face of 90 was not found in the read-back/);
+});
+
+// Reviewer S1 (2026-12-10): two faces that share a label in one store must never mix.
+test('read-back: a plan face resolves to exactly one face, by its admin label first', () => {
+  const shared = (aSorts: [string, string], bSorts: [string, string], bAdmin = 'Costas') => ({
+    locations: { state: 'available', rows: [
+      { values: { key_id: 'b', name: JSON.stringify({ 0: bAdmin, 5: 'Frente' }) } },
+      { values: { key_id: 'a', name: '{"0":"Frente"}' } },
+    ] },
+    items: { state: 'available', rows: [
+      { values: { parent: 'b', name_option: '11', sort: bSorts[0] } },
+      { values: { parent: 'b', name_option: '12', sort: bSorts[1] } },
+      { values: { parent: 'a', name_option: '11', sort: aSorts[0] } },
+      { values: { parent: 'a', name_option: '12', sort: aSorts[1] } },
+    ] },
+  });
+  const plan = [{ magentoFace: 'Frente', catalogueId: '11' }, { magentoFace: 'Frente', catalogueId: '12' }];
+  // Face a is wrong, face b (listed first, "Frente" only in store 5) is right: still unknown.
+  const wrong = ppSaveVerification({ snapshot: shared(['2', '1'], ['1', '2']) }, plan);
+  assert.equal(wrong.status, 'unknown');
+  assert.equal(wrong.detail, '11 was stored with Sort 2 instead of 1');
+  // Face a right, b wrong: saved, because only a's admin label is Frente.
+  assert.deepEqual(ppSaveVerification({ snapshot: shared(['1', '2'], ['2', '1']) }, plan), { status: 'saved', detail: '' });
+  // Two faces whose admin label is Frente: never guessed.
+  const twice = ppSaveVerification({ snapshot: shared(['1', '2'], ['1', '2'], 'Frente') }, plan);
+  assert.equal(twice.status, 'unknown');
+  assert.match(twice.detail, /matches 2 faces in the read-back/);
+});

@@ -76,12 +76,15 @@ export function protectedPpRequest(ppCode: unknown, entityId: unknown): string |
 /**
  * The decision the `<pp-guard>` page copies make, written once here so the drift test can compare
  * them. The page refuses on the paired code, the record id in its own address, the form title or a
- * selected Attribute Set label. It does not refuse a missing code: the background already did.
+ * selected Attribute Set label, and refuses when the title (`undefined`) or every set label
+ * (none, or all blank) cannot be read. It does not refuse a missing code: the background already did.
  */
 export function protectedPpPageDecision(input: { ppCode?: unknown; entityId?: string; title?: string; attributeSets?: string[] }): boolean {
   const code = ppBusinessCode(input.ppCode);
   if (code !== null && PROTECTED_PP_CODE_LIST.includes(code)) return true;
   if (input.entityId !== undefined && PROTECTED_PP_ENTITY_IDS.includes(input.entityId)) return true;
-  if (protectedPpCodeIn(input.title ?? '')) return true;
-  return (input.attributeSets ?? []).some(label => protectedPpCodeIn(label) !== null);
+  if (input.title === undefined || protectedPpCodeIn(input.title)) return true;
+  const sets = input.attributeSets ?? [];
+  if (!sets.some(label => label.trim() !== '')) return true;
+  return sets.some(label => protectedPpCodeIn(label) !== null);
 }

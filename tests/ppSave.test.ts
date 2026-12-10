@@ -3,14 +3,18 @@ import assert from 'node:assert/strict';
 // @ts-expect-error - jsdom ships no types and is only used by DOM tests.
 import { JSDOM } from 'jsdom';
 import { pressPpSave, readPpItemPairs, readPpSaveOutcome, ppItemPair, ppSortCapture } from '../src/page/features/pp-scan/save';
-import { isPpHelperEditUrl, savePpForm, PP_WRITES_OFF_REASON } from '../src/entrypoints/background/ppFreshForm';
+import { isPpHelperEditUrl, savePpForm, PP_WRITES_OFF_REASON, PP_FORM_NOT_LOADED } from '../src/entrypoints/background/ppFreshForm';
 import { activatePpOptionsTab, scanCurrentPpDraft } from '../src/page/features/pp-scan/page';
 import { placePpItemRows } from '../src/page/features/pp-scan/apply';
 import { ppSavedVerification } from '../src/dashboard/sections/ui/ppPreviewModel';
+import { ppCopySetName } from '../src/entrypoints/background/ppCopyPlan';
+import { readPpCopyFields } from '../src/page/features/pp-scan/copy';
 import type { ScanPpDraftResponse } from '../src/core/messages';
 
+// The page guard refuses a form whose title or Attribute Set it cannot read, so test pages carry both.
+const FORM = '<input name="general[option_title]" value="PP 430 Aventais"><select name="general[attribute_set_id][]" multiple><option value="9" selected>AS&gt;PP0430_Aventais</option></select>';
 function withPage(html: string, run: (document: any) => void): void {
-  const dom = new JSDOM(`<!doctype html><html><body>${html}</body></html>`, {
+  const dom = new JSDOM(`<!doctype html><html><body>${html}${FORM}</body></html>`, {
     url: 'https://bestofgifts.pt/admin/toogas_attributesetcustomoptions/attributesetcustomoptions/edit/attributesetcustomoptions_id/42/',
   });
   const previous = Object.getOwnPropertyDescriptor(globalThis, 'document');
@@ -233,16 +237,19 @@ test('the injected Save still presses for a non-protected PP', () => {
 });
 
 const helperUrl = 'https://bestofgifts.pt/admin_fixture/toogas_attributesetcustomoptions/attributesetcustomoptions/edit/attributesetcustomoptions_id/42/key/PRIVATE/';
-function saveChrome(title: string | null): { calls: string[]; restore: () => void } {
+function saveChrome(title: string | null, fields = true): { calls: string[]; restore: () => void } {
   const globals = globalThis as any, previous = globals.chrome, calls: string[] = [];
   const empty = { state: 'available', rows: [], truncated: false, identifierGaps: 0, skippedPositions: [] };
   globals.chrome = {
     storage: { session: { get: async () => ({ ppFilledHelperTab: { tabId: 5, entityId: '42' } }), set: async () => undefined, remove: async () => undefined } },
-    tabs: { get: async () => ({ id: 5, url: helperUrl, status: 'complete' }), update: async () => ({}) },
+    tabs: { get: async () => ({ id: 5, url: helperUrl, status: 'complete' }), update: async (id: number) => { calls.push('front ' + id); return { id, windowId: 2 }; } },
+    windows: { update: async (id: number) => { calls.push('window ' + id); return {}; } },
     scripting: { executeScript: async (options: any) => {
       const name = options.func === activatePpOptionsTab ? 'activate' : options.func === placePpItemRows ? 'place'
-        : options.func === scanCurrentPpDraft ? 'scan' : options.func === pressPpSave ? 'press' : 'other';
+        : options.func === scanCurrentPpDraft ? 'scan' : options.func === pressPpSave ? 'press'
+        : options.func === readPpCopyFields ? 'fields' : 'other';
       calls.push(name);
+      if (name === 'fields') return [{ frameId: 0, result: fields ? { ok: true, reason: '' } : { ok: false, reason: 'not built' } }];
       if (name === 'place') return [{ frameId: 0, result: { total: 0, ordered: 0 } }];
       if (name === 'scan' && title === null) throw new Error('scan failed');
       if (name === 'scan') return [{ frameId: 0, result: { version: 1, status: 'ok', entityId: '42', providerEntityId: '42',
@@ -282,7 +289,7 @@ test('the background Save refuses a PP601 form title before any row is placed ag
     assert.equal(response.status, 'blocked');
     assert.match(response.reason, /the Magento form title names PP601/);
     assert.equal(response.keptOpen, true);
-    assert.deepEqual(fake.calls.filter(call => call !== 'activate'), ['scan']);
+    assert.deepEqual(fake.calls.filter(call => ['activate', 'fields'].indexOf(call) === -1 && !/^(front|window) /.test(call)), ['scan']);
   } finally { fake.restore(); }
 });
 
@@ -301,7 +308,8 @@ test('the background Save hands the paired code to the page press for a non-prot
   const fake = saveChrome('PP 430');
   try {
     const response = await savePpForm('save-3', '42', 5, [], undefined, 'append', { ppCode: 'PP430', confirm: true }, true);
-    assert.deepEqual(fake.calls.filter(call => call !== 'activate').slice(0, 2), ['scan', 'place']);
+    assert.deepEqual(fake.calls.filter(call => ['activate', 'fields'].indexOf(call) === -1 && !/^(front|window) /.test(call)).slice(0, 2), ['scan', 'place']);
+    assert.deepEqual(fake.calls.slice(0, 3), ['front 5', 'window 2', 'fields'], 'in front and the fields ready before anything else');
     assert.equal(fake.calls.includes('press'), true);
     assert.equal(response.status, 'blocked');
     assert.equal(response.reason, 'test stops here');
@@ -326,4 +334,49 @@ test('background Save refuses at once while the lane is off, before confirm and 
     assert.deepEqual(touched, []);
     assert.deepEqual(fake.calls, []);
   } finally { globals.chrome = chrome; fake.restore(); }
+});
+
+// Copy PP presses this same Save on the Duplicate page: title PP_<title>, Attribute Set = the new set only.
+test('the injected Save on a Copy PP form: allowed when its fields are read, refused before they render', () => {
+  const setName = ppCopySetName('1001', 'Aventais', '558');
+  const run = (rendered: boolean) => {
+    const dom = new JSDOM('<!doctype html><body><button id="save" type="button">Save</button></body>', { url:
+      'https://bestofgifts.pt/admin/toogas_attributesetcustomoptions/attributesetcustomoptions/edit/attributesetcustomoptions_id/977/' });
+    const globals = globalThis as any, previous = Object.getOwnPropertyDescriptor(globalThis, 'document'), oldRequire = globals.require;
+    Object.defineProperty(globalThis, 'document', { value: dom.window.document, configurable: true });
+    const fields = [{ index: 'option_title', dataScope: 'data.general.option_title', value: () => 'PP_Aventais' },
+      { index: 'attribute_set_id', dataScope: 'data.general.attribute_set_id', value: () => ['812'],
+        options: () => [{ value: '555', label: 'AS>PP0558_Aventais' }, { value: '812', label: setName }] }];
+    globals.require = rendered ? (name: string) => name === 'uiRegistry' ? { filter: (query: string) => fields.filter(item => query === 'index = ' + item.index) } : undefined : undefined;
+    let clicks = 0;
+    dom.window.document.querySelector('#save')!.addEventListener('click', () => { clicks += 1; });
+    try { return { ...(detach(pressPpSave) as (ppCode: string) => any)('1001'), clicks }; }
+    finally {
+      globals.require = oldRequire; dom.window.close();
+      if (previous) Object.defineProperty(globalThis, 'document', previous); else Reflect.deleteProperty(globalThis, 'document');
+    }
+  };
+  assert.match(setName, /^AS>PP1001_Aventais \(PP558\)$/);
+  const allowed = run(true);
+  assert.equal(allowed.clicked, true); assert.equal(allowed.clicks, 1);
+  const early = run(false);
+  assert.equal(early.clicked, false); assert.equal(early.clicks, 0);
+  assert.match(early.reason, /^Refused: the Magento form title could not be read\..*Save was not pressed\./);
+});
+
+test('the background Save brings the helper to the front, waits for the fields, and refuses when they never appear', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: 1_900_000_000_000 });
+  const fake = saveChrome('PP 430', false);
+  try {
+    const pending = savePpForm('save-never', '42', 5, [], 3, 'append', { ppCode: '430', confirm: true }, true);
+    let done = false; void pending.then(() => { done = true; });
+    for (let i = 0; i < 400 && !done; i++) { for (let j = 0; j < 20; j++) await Promise.resolve(); t.mock.timers.tick(500); }
+    const response = await pending;
+    assert.equal(response.status, 'unavailable');
+    assert.equal(response.reason, PP_FORM_NOT_LOADED);
+    assert.equal(response.keptOpen, true);
+    assert.deepEqual(fake.calls.slice(0, 3), ['front 5', 'window 2', 'fields'], 'focus comes before the first field read');
+    assert.equal(fake.calls.some(call => ['activate', 'place', 'press', 'scan'].includes(call)), false, 'nothing was clicked or read further');
+    assert.deepEqual(fake.calls.slice(-2), ['front 3', 'window 2'], 'the dashboard comes back to the front');
+  } finally { fake.restore(); }
 });

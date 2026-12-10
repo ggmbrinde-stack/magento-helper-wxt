@@ -1,7 +1,7 @@
 import test, { type TestContext } from 'node:test';
 import assert from 'node:assert/strict';
 import { runInNewContext } from 'node:vm';
-import { freshFormUrl, freshFormIssue, isNativePpReference, readFreshForm, cancelFreshForm, freshFormState, ppLaneFailure, ppApplyStatus, applyPpPlan, PP_WRITES_OFF_REASON } from '../src/entrypoints/background/ppFreshForm';
+import { freshFormUrl, freshFormIssue, isNativePpReference, readFreshForm, cancelFreshForm, freshFormState, ppLaneFailure, ppApplyStatus, applyPpPlan, savePpForm, PP_WRITES_OFF_REASON, PP_FORM_NOT_LOADED } from '../src/entrypoints/background/ppFreshForm';
 import { PP_WRITES_ENABLED } from '../src/shared/flags';
 import { applyPpPlanRows, placePpItemRows } from '../src/page/features/pp-scan/apply';
 import { removePpItemRows } from '../src/page/features/pp-scan/remove';
@@ -10,6 +10,7 @@ import { ppTabSelectionToken } from '../src/entrypoints/background/ppPreview';
 import { handleUiMessage } from '../src/entrypoints/background/routers/ui';
 import type { PpFreshFormResponse } from '../src/core/messages';
 import { readPpReadiness } from '../src/page/features/pp-scan/readiness';
+import { readPpCopyFields } from '../src/page/features/pp-scan/copy';
 // The PP list read tests run in this bundle (test:pp-selection).
 import './ppList.test';
 
@@ -23,10 +24,12 @@ async function settle<T>(t: TestContext, promise: Promise<T>): Promise<T> {
   await flush(); assert.equal(done, true, 'bounded lifecycle completed'); return promise;
 }
 
-function fixture(t: TestContext, config: { scenario?: string; removeFail?: boolean; createWait?: Promise<any>; injectionWait?: Promise<any>; queryWait?: Promise<any>; referenceWait?: Promise<any>; providerReadyAfterMs?: number } = {}) {
+function fixture(t: TestContext, config: { scenario?: string; removeFail?: boolean; createWait?: Promise<any>; injectionWait?: Promise<any>; queryWait?: Promise<any>; referenceWait?: Promise<any>; providerReadyAfterMs?: number; fieldsAfterMs?: number } = {}) {
   t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: 1_900_000_000_000 });
   const started = Date.now();
   const previous = globals.chrome, removedListeners = new Set<(id: number) => void>();
+  const focus: string[] = [], fieldReads: number[] = [];
+  let helperGone = false;
   const created: any[] = [], removed: number[] = [], injected: any[] = [], probes: any[] = [], queries: any[] = [], sourceGets: number[] = [], extractionAt: number[] = [];
   let gets = 0, loaderCalls = 0;
   const nativeData: any = { attributesetcustomoptions_id: '966', attribute_set_id: '479', general: { option_title: 'Fresh native form', attribute_set_id: ['479'] },
@@ -48,7 +51,7 @@ function fixture(t: TestContext, config: { scenario?: string; removeFail?: boole
           if (config.scenario === 'source-closed') throw new Error('PRIVATE_SESSION');
           return config.referenceWait ?? { id, status: 'complete', url: config.scenario === 'source-changed' ? full.replace('PRIVATE_SESSION', 'CHANGED_SESSION') : full };
         }
-        assert.equal(id, 77); gets++;
+        assert.equal(id, 77); if (helperGone) throw new Error('No tab with id 77'); gets++;
         const url = config.scenario === 'login' ? base + '/admin/auth/login/' :
           config.scenario === 'redirect' ? 'https://example.org/admin/' :
           config.scenario === 'entity-route' || (config.scenario === 'stale' && gets > 1) ? full.replace('/966/', '/49/') : full;
@@ -68,8 +71,18 @@ function fixture(t: TestContext, config: { scenario?: string; removeFail?: boole
         if (config.scenario === 'source-wrong-host') return [{ ...source, url: full.replace('bestofgifts.pt', 'example.org') }];
         if (config.scenario === 'source-pending') return [{ ...source, pendingUrl: full }];
         return [source];
-      }, update: () => { throw new Error('No tab navigation'); } },
+      }, update: async (id: number, props: any) => {
+        if (props?.url !== undefined || props?.active !== true) throw new Error('No tab navigation');
+        focus.push('tab ' + id); return { id, windowId: 9 };
+      } },
+    windows: { update: async (id: number, props: any) => { assert.deepEqual(props, { focused: true }); focus.push('window ' + id); return {}; } },
     scripting: { executeScript: async (options: any) => {
+      // The form title and Attribute Set: built late (fieldsAfterMs) or never (Infinity).
+      if (options.func === readPpCopyFields) {
+        fieldReads.push(Date.now() - started); focus.push('fields');
+        return [{ frameId: 0, result: Date.now() - started >= (config.fieldsAfterMs ?? 0)
+          ? { ok: true, reason: '' } : { ok: false, reason: 'The form field general.option_title was found 0 time(s).' } }];
+      }
       const probe = options.func === readPpReadiness;
       (probe ? probes : injected).push(options); assert.deepEqual(options.target, { tabId: 77, frameIds: [0] }); assert.equal(options.world, 'MAIN');
       if (!probe) extractionAt.push(Date.now() - started);
@@ -85,7 +98,7 @@ function fixture(t: TestContext, config: { scenario?: string; removeFail?: boole
         result }];
     } } };
   t.after(() => { globals.chrome = previous; });
-  return { config, created, removed, injected, probes, extractionAt, queries, sourceGets, nativeData, elapsed: () => Date.now() - started, loaderCalls: () => loaderCalls, manualClose: () => { for (const fn of [...removedListeners]) fn(77); }, listeners: removedListeners };
+  return { closeHelper: () => { helperGone = true; }, focus, fieldReads, config, created, removed, injected, probes, extractionAt, queries, sourceGets, nativeData, elapsed: () => Date.now() - started, loaderCalls: () => loaderCalls, manualClose: () => { for (const fn of [...removedListeners]) fn(77); }, listeners: removedListeners };
 }
 
 test('fresh target accepts only a configured allowed HTTPS admin base and exact positive entity', () => {
@@ -419,4 +432,86 @@ test('the APPLY_PP_PLAN and SAVE_PP_FORM messages are refused while the lane is 
     assert.equal(saved.reason, PP_WRITES_OFF_REASON);
     assert.deepEqual(locked.touched, []);
   } finally { locked.restore(); }
+});
+
+// PP429/PP601 on the form path (live step 3, 2026-12-10): a protected record never gets a helper tab.
+for (const entityId of ['429', '601']) {
+  test(`form read: protected entity ${entityId} is refused before any tab call`, async t => {
+    const old = globals.chrome;
+    let touched = 0;
+    globals.chrome = new Proxy({}, { get: () => { touched++; return undefined; } });
+    t.after(() => { globals.chrome = old; });
+    for (const source of ['exact-record', 'options-grid'] as const) {
+      const response = await readFreshForm(`protected-${entityId}-${source}`, entityId, 1, source);
+      assert.equal(response.status, 'invalid');
+      assert.match(response.reason, new RegExp(`^Refused: PP${entityId} is protected\\. .* No preview is offered for it\\.$`));
+      assert.equal(response.snapshot, undefined);
+    }
+    assert.equal(touched, 0, 'no storage, tab or script call');
+  });
+}
+
+for (const [title, code] of [['PP 429 Aventais', '429'], ['AS>PP0601_CANETAS', '601']] as const) {
+  test(`form read: a form whose own title names PP${code} gives no snapshot, and the helper closes`, async t => {
+    const f = fixture(t);
+    f.nativeData.general.option_title = title;
+    const response = await settle(t, readFreshForm('protected-title-' + code, '966', 1));
+    assert.equal(response.status, 'invalid');
+    assert.match(response.reason, new RegExp(`^Refused: PP${code} is protected\\. .* No preview is offered for it\\.$`));
+    assert.equal(response.snapshot, undefined); assert.equal(response.readAt, undefined);
+    assert.deepEqual(f.removed, [77]);
+  });
+}
+
+// Live r4 (2026-12-10): a hidden helper built general.option_title about 15 s after readiness, and the
+// fail-closed page guard refused all 5 removals. The helper now comes to the front and the fields are awaited.
+async function settleLong<T>(t: TestContext, promise: Promise<T>): Promise<T> {
+  let done = false; void promise.then(() => { done = true; }, () => { done = true; });
+  for (let i = 0; i < 400 && !done; i++) { await flush(); t.mock.timers.tick(500); }
+  await flush(); assert.equal(done, true, 'bounded lifecycle completed'); return promise;
+}
+
+for (const mode of ['add', 'remove'] as const) {
+  test(`background ${mode}: the helper comes to the front, then waits for fields built late, then acts`, async t => {
+    const f = fixture(t, { fieldsAfterMs: 20_000 });
+    const response = await settleLong(t, applyPpPlan('front-' + mode, '966', 3, 'exact-record', undefined, applyRows, mode, { ppCode: '430', confirm: true }, true));
+    assert.notEqual(response.reason, PP_FORM_NOT_LOADED);
+    assert.deepEqual(f.focus.slice(0, 3), ['tab 77', 'window 9', 'fields'], 'focus comes before the first field read');
+    assert.ok(f.fieldReads.length > 1 && f.fieldReads[f.fieldReads.length - 1]! >= 20_000, 'it waited for the fields');
+    const acted = f.injected.find(options => options.func === (mode === 'add' ? applyPpPlanRows : removePpItemRows));
+    assert.ok(acted, 'the page function ran after the wait');
+    assert.deepEqual(f.focus.slice(-2), ['tab 3', 'window 9'], 'the dashboard comes back to the front');
+    // The kept helper is closed, and the next save request forgets it, so later tests start clean.
+    f.closeHelper();
+    assert.equal((await savePpForm('forget-' + mode, '966', 77, [], undefined, 'append', { ppCode: '430', confirm: true }, true)).status, 'invalid');
+  });
+}
+
+test('background Apply: fields that never appear are refused within the bound, nothing clicked, helper closed', async t => {
+  const f = fixture(t, { fieldsAfterMs: Infinity });
+  const response = await settleLong(t, applyPpPlan('front-never', '966', 3, 'exact-record', undefined, applyRows, 'remove', { ppCode: '430', confirm: true }, true));
+  assert.equal(response.status, 'unavailable');
+  assert.equal(response.reason, PP_FORM_NOT_LOADED);
+  assert.equal(response.keptOpen, false);
+  assert.deepEqual(f.removed, [77]);
+  assert.equal(f.injected.some(options => changers.has(options.func)), false, 'no page function that clicks ran');
+  const last = f.fieldReads[f.fieldReads.length - 1]!;
+  assert.ok(last >= 120_000 && last < 130_000, `bounded wait, last read at ${last} ms`);
+});
+
+test('a Save refused while an Apply runs moves no focus and does not stop the Apply bringing the dashboard back', async t => {
+  const f = fixture(t, { fieldsAfterMs: 20_000 });
+  const pending = applyPpPlan('front-w1', '966', 3, 'exact-record', undefined, applyRows, 'add', { ppCode: '430', confirm: true }, true);
+  // Run until the helper is in front and the fields are being awaited.
+  for (let i = 0; i < 40 && !f.focus.includes('fields'); i++) { await flush(); t.mock.timers.tick(500); }
+  assert.ok(f.focus.includes('fields'), 'the Apply is waiting for the fields');
+  const before = f.focus.filter(entry => entry !== 'fields').length;
+  const refused = await savePpForm('save-during-apply', '966', 77, [], 3, 'append', { ppCode: '430', confirm: true }, true);
+  assert.notEqual(refused.status, 'saved');
+  assert.equal(f.focus.filter(entry => entry !== 'fields').length, before, 'the refused Save moved no focus');
+  const response = await settleLong(t, pending);
+  assert.notEqual(response.reason, PP_FORM_NOT_LOADED);
+  assert.deepEqual(f.focus.slice(-2), ['tab 3', 'window 9'], 'the Apply still brought the dashboard back');
+  f.closeHelper();
+  assert.equal((await savePpForm('forget-w1', '966', 77, [], undefined, 'append', { ppCode: '430', confirm: true }, true)).status, 'invalid');
 });

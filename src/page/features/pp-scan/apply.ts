@@ -13,6 +13,8 @@ export function applyPpPlanRows(plan: PpApplyPlanRow[], ppCode: unknown = ''): P
   // src/page/features/pp-scan/protected.ts, because an injected function cannot import. This block
   // must stay identical in apply.ts, remove.ts and save.ts, and its two lists must equal
   // PROTECTED_PP_CODE_LIST and PROTECTED_PP_ENTITY_IDS: the drift test in tests/ppApply.test.ts checks both.
+  // The form title and Attribute Set come from Magento's own form components, else from their rendered
+  // controls. A form not built yet cannot be checked, so it is refused, never passed (2026-12-10).
   const protectedPp = ((): string => {
     const codes: string[] = ['429', '601'];
     const entities: string[] = ['429', '601'];
@@ -26,13 +28,48 @@ export function applyPpPlanRows(plan: PpApplyPlanRow[], ppCode: unknown = ''): P
       }
       return '';
     };
-    const title = named(document.querySelector<HTMLInputElement>('input[name="general[option_title]"]')?.value);
-    if (title) return 'the Magento form title names PP' + title;
+    type GuardField = { dataScope?: unknown; value?: () => unknown; options?: unknown };
+    let found: GuardField[] = [];
+    try {
+      const load = (globalThis as unknown as { require?: unknown }).require;
+      const registry = typeof load === 'function' ? (load as (name: string) => unknown)('uiRegistry') as { filter?: (query: string) => GuardField[] } | undefined : undefined;
+      if (registry && typeof registry.filter === 'function') found = registry.filter('index = option_title').concat(registry.filter('index = attribute_set_id'));
+    } catch { found = []; }
+    const field = (index: string): GuardField | undefined => found.find(item => typeof item.value === 'function' &&
+      new RegExp('(?:^|\\.)general\\.' + index + '$').test(String(item.dataScope ?? '')));
+    const titles: string[] = [];
+    const titleField = field('option_title');
+    if (titleField) titles.push(String(titleField.value!() ?? ''));
+    for (const input of Array.from(document.querySelectorAll<HTMLInputElement>('input[name="general[option_title]"]'))) titles.push(input.value);
+    if (!titles.length) return 'the Magento form title could not be read';
+    for (const text of titles) {
+      const title = named(text);
+      if (title) return 'the Magento form title names PP' + title;
+    }
+    const sets: string[] = [];
+    const setField = field('attribute_set_id');
+    if (setField) {
+      const labels: Record<string, string> = {};
+      const walk = (list: unknown): void => {
+        if (!Array.isArray(list)) return;
+        for (const item of list) if (item && typeof item === 'object') {
+          const option = item as { value?: unknown; label?: unknown; optgroup?: unknown };
+          if (Array.isArray(option.value)) walk(option.value);
+          else if (option.value !== undefined) labels[String(option.value)] = String(option.label ?? '');
+          walk(option.optgroup);
+        }
+      };
+      walk(typeof setField.options === 'function' ? (setField.options as () => unknown)() : setField.options);
+      const now = setField.value!();
+      for (const id of (Array.isArray(now) ? now : [now]).map(item => String(item ?? '')).filter(Boolean)) sets.push(labels[id] ?? '');
+    }
     for (const select of Array.from(document.querySelectorAll<HTMLSelectElement>('select[name^="general[attribute_set_id]"]'))) {
-      for (const option of Array.from(select.selectedOptions ?? [])) {
-        const set = named(option.textContent);
-        if (set) return 'the Magento Attribute Set names PP' + set;
-      }
+      for (const option of Array.from(select.selectedOptions ?? [])) sets.push(option.textContent ?? '');
+    }
+    if (!sets.some(label => label.trim() !== '')) return 'the Magento Attribute Set could not be read';
+    for (const label of sets) {
+      const set = named(label);
+      if (set) return 'the Magento Attribute Set names PP' + set;
     }
     return '';
   })();
@@ -563,19 +600,23 @@ export interface PpPlacementReport {
  */
 export function ppSavedSortMismatch(snapshot: {
   items: { state: string; rows: Array<{ values: Record<string, unknown> }> };
-  locations: { state: string; rows: Array<{ values: Record<string, unknown> }> };
+  locations: { state: string; rows: Array<{ values: Record<string, unknown>; translations?: Record<string, { parsed?: unknown }> }> };
 }, plan: Array<{ magentoFace: string; catalogueId: string }>): string | null {
   const plain = (value: unknown): string => String(value ?? '').replace(/\s+/g, ' ').trim();
   const key = (value: unknown): string => plain(value).toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim().split(' ').sort().join('');
-  const name = (value: unknown): string => {
-    if (typeof value === 'string') return value.trim();
-    if (value && typeof value === 'object') {
-      for (const entry of Object.values(value as Record<string, unknown>)) {
-        const found = typeof entry === 'string' ? entry.trim() : '';
-        if (found) return found;
-      }
+  // A face name is stored per store view, as an object or its JSON text (live 977, 2026-12-10). The
+  // admin label (store 0, or a plain string) names the face first; the other stores only as a fallback.
+  const names = (value: unknown): { admin: string; all: string[] } => {
+    if (typeof value === 'string' && value.trim().startsWith('{')) {
+      try { value = JSON.parse(value); } catch { return { admin: '', all: [] }; }
     }
-    return '';
+    if (typeof value === 'string') return { admin: key(value), all: value.trim() ? [key(value)] : [] };
+    if (value && typeof value === 'object' && !Array.isArray(value)) {
+      const stores = value as Record<string, unknown>;
+      return { admin: typeof stores['0'] === 'string' ? key(stores['0']) : '',
+        all: Object.values(stores).filter((entry): entry is string => typeof entry === 'string').map(key).filter(Boolean) };
+    }
+    return { admin: '', all: [] };
   };
   const number = (value: string): string => /^\d+$/.test(value) ? String(Number(value)) : value;
   const groups: Array<{ face: string; ids: string[] }> = [];
@@ -589,25 +630,28 @@ export function ppSavedSortMismatch(snapshot: {
   if (snapshot.items.state !== 'available' || snapshot.locations.state !== 'available') {
     return 'the read-back did not include the item and face lists';
   }
-  // Items name their face by the location key, so the saved label is resolved first.
-  const faceOf = new Map<string, string>();
-  for (const row of snapshot.locations.rows) {
-    const id = plain(row.values.key_id), label = name(row.values.name);
-    if (id && label) faceOf.set(id, key(label));
-  }
+  // Items name their face by the location key, so each plan face is resolved to exactly one key.
+  const locations = snapshot.locations.rows.map(row => ({ id: plain(row.values.key_id),
+    ...names(row.translations?.name?.parsed ?? row.values.name) })).filter(row => row.id);
   const items = snapshot.items.rows.map(row => ({
-    face: faceOf.get(plain(row.values.parent)) ?? '',
+    parent: plain(row.values.parent),
     id: plain(row.values.name_option ?? row.values.name),
     sort: number(plain(row.values.sort)),
   }));
   for (const group of groups) {
-    const onFace = items.filter(item => item.face === group.face);
-    // A face whose key could not be resolved falls back to the whole list, so the values are still
-    // checked instead of being reported as unreadable.
-    const pool = onFace.length ? onFace : items;
+    // Rows are only ever matched on their own face: a fallback to the whole list once matched
+    // Dir 90 against a kept Esq 90 (live 977). The admin label decides; another store's label only
+    // when no admin label matches. A face not found, or named by two faces, leaves the save unproven.
+    let keys = locations.filter(row => row.admin === group.face);
+    if (!keys.length) keys = locations.filter(row => row.all.indexOf(group.face) !== -1);
+    if (!keys.length) return `the face of ${group.ids[0]} was not found in the read-back`;
+    if (keys.length > 1) return `the face of ${group.ids[0]} matches ${keys.length} faces in the read-back`;
+    const onFace = items.filter(item => item.parent === keys[0]!.id);
+    if (!onFace.length) return `the face of ${group.ids[0]} has no rows in the read-back`;
+    const pool = onFace;
     // A plan that names every row of its face must read back 1..n. A partial plan (the save lane
     // receives only the rows it handled) is judged by order: distinct and increasing.
-    const exact = onFace.length > 0 && onFace.length === group.ids.length;
+    const exact = onFace.length === group.ids.length;
     const used: number[] = [];
     let previous = 0;
     for (let at = 0; at < group.ids.length; at += 1) {

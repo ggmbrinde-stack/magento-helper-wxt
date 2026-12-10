@@ -174,7 +174,8 @@ export async function followPpListAction(args: { action: 'duplicate' | 'edit'; e
  * component, visible and enabled, each with its control in the page.
  */
 export function readPpCopyFields(entityId: string): PpCopyPageStep {
-  if (location.pathname.indexOf('/attributesetcustomoptions_id/' + entityId + '/') === -1) return { ok: false, reason: `The helper tab is not on record ${entityId}.` };
+  // The id may end the path or be followed by more segments (key/...), as readiness and isPpHelperEditUrl allow.
+  if ((location.pathname + '/').indexOf('/attributesetcustomoptions_id/' + entityId + '/') === -1) return { ok: false, reason: `The helper tab is not on record ${entityId}.` };
   type Component = { dataScope?: unknown; inputName?: unknown; value?: unknown; visible?: () => unknown; disabled?: () => unknown };
   type Registry = { filter?: (query: string) => Component[] };
   const page = window as unknown as { require?: unknown; requirejs?: unknown };
@@ -208,7 +209,8 @@ export function readPpCopyFields(entityId: string): PpCopyPageStep {
 export function fillPpCopyForm(args: { entityId: string; setId: string; optionTitle: string; setName?: string; expect?: { setId: string; title: string } }): PpCopyPageStep & { filled: string[] } {
   const filled: string[] = [];
   const stop = (reason: string): PpCopyPageStep & { filled: string[] } => ({ ok: false, reason: reason + ' Nothing was saved.', filled });
-  if (location.pathname.indexOf('/attributesetcustomoptions_id/' + args.entityId + '/') === -1) return stop(`The helper tab is not on record ${args.entityId}.`);
+  // Same rule as readPpCopyFields: the id may end the path, so a form that passed the wait is never refused here.
+  if ((location.pathname + '/').indexOf('/attributesetcustomoptions_id/' + args.entityId + '/') === -1) return stop(`The helper tab is not on record ${args.entityId}.`);
   type Component = { dataScope?: unknown; value?: (next?: unknown) => unknown; options?: unknown; disabled?: () => unknown };
   type Registry = { filter?: (query: string) => Component[] };
   const page = window as unknown as { require?: unknown; requirejs?: unknown };

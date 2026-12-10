@@ -5,9 +5,9 @@ import { PP_WRITES_ENABLED } from '../../../shared/flags';
 import { PP_CATALOG_DATABASE, PpCatalogResponseSchema, type PpCatalogResponse, type PpCatalogIndexRow } from '../../../shared/ppCatalog';
 import { isPpDraftScanResponse } from '../../../entrypoints/background/ppPreview';
 import { isPpListResponse, ppListMatch, ppListProtected, ppListRefusal, ppListSnapshot } from '../../../entrypoints/background/ppList';
-import { ppBusinessCode, PROTECTED_PP_CODE_LIST } from '../../../page/features/pp-scan/protected';
+import { ppBusinessCode, PROTECTED_PP_CODE_LIST, protectedPpInSnapshot } from '../../../page/features/pp-scan/protected';
 import type { PpOrderDiagnostics } from '../../../page/features/pp-scan/apply';
-import { attributeSetConsistency, catalogProblems, loadPpIndex, ppApplyPlannedOrder, ppCatalogueReason, ppCatalogueStatus, ppCell, PP_NEUTRAL_NOTICE, PP_NOT_LOADED, ppDropRemovedRows, ppExtraCopies, ppFaceRows, ppMergeReadBack, ppLanguage, ppNotionLists, ppOptionRows, ppOrderCheck, ppPartialMatches, ppSearchMode, ppSearchRows, PP_SEARCH_CAP, ppRemovedVerification, ppReviewLabel, ppSaveRows, ppSavedVerification, ppSnapshotSummary, ppUpdatePlan, ppWithLocationWarnings, PP_STORE_LANGUAGES, type PpIndexLoad, ppVerdict, ppTitleWithoutCode, ppUnclaimedRows, NO_MAGENTO_FACE, LIST_READ_WARNING, ppListFresh, ppConfirmGate, ppConfirmedChanged, ppSummarize, type PpVerdictInput } from './ppPreviewModel';
+import { attributeSetConsistency, catalogProblems, loadPpIndex, ppApplyPlannedOrder, ppCatalogueReason, ppCatalogueStatus, ppCell, PP_NEUTRAL_NOTICE, PP_NOT_LOADED, ppDropRemovedRows, ppExtraCopies, ppFaceRows, ppMergeReadBack, ppLanguage, ppNotionLists, ppOptionRows, ppOrderCheck, ppPartialMatches, ppSearchMode, ppSearchRows, PP_SEARCH_CAP, ppRemovedVerification, ppReviewLabel, ppSaveRows, ppSavedVerification, ppSnapshotSummary, ppUpdatePlan, ppWithLocationWarnings, PP_STORE_LANGUAGES, type PpIndexLoad, ppVerdict, ppTitleWithoutCode, ppUnclaimedRows, NO_MAGENTO_FACE, LIST_READ_WARNING, ppListFresh, ppConfirmGate, ppConfirmedChanged, ppSummarize, type PpVerdictInput, ppFormProtected } from './ppPreviewModel';
 import { PpBatchWork, ppBatchCounts, ppPreviewBatchResult, PP_BATCH_RUN_CAP, ppAttentionResult, type PpBatchResult, type PpBatchStatus, type PpBatchSummary, type PpBatchRun } from './PpBatchWork';
 import { ppPlanFaces } from './ppReconcileModel';
 import { PpCopyBatch, type PpCopyIncoming } from './PpCopyBatch';
@@ -134,6 +134,8 @@ export function PpPreview() {
   const match = readMode === 'list' && chosen && list?.status === 'ok' ? ppListMatch(list.records ?? [], chosen.code) : null;
   const matchRecord = match?.status === 'one' ? match.records[0] : undefined;
   const protectedHit = chosenCode && PROTECTED_PP_CODE_LIST.includes(chosenCode) ? chosenCode : matchRecord ? ppListProtected(matchRecord) : null;
+  // The old form path: a protected Notion code or entity id never opens a helper tab or reads Notion.
+  const formProtected = readMode === 'form' ? ppFormProtected(chosen?.code, entityId) : null;
   const search = ppSearchRows(index.rows, filter, PP_SEARCH_CAP), visible = search.shown;
   const searchMode = ppSearchMode(filter);
   // The single Tab stop of the step 1 table: the picked row if visible, else the first pickable one.
@@ -273,6 +275,7 @@ export function PpPreview() {
     finally { if (mounted.current) setChecking(false); }
   };
   const read = async (): Promise<void> => {
+    if (readMode === 'form' && formProtected) { setResult(null); setNotice(ppListRefusal(formProtected)); return; }
     if (connection?.status !== 'ready' || !selection || checking || previewJob.current || busy || !chosen || chosenProblem || !paired || !/^[1-9]\d{0,15}$/.test(entityId) || helper.status !== 'idle') return;
     const request = ++generation.current;
     // The queue entry belongs to the record this read runs for, not to whatever is selected later.
@@ -319,6 +322,8 @@ export function PpPreview() {
         setNotice('Magento snapshot did not match the target. Rejected; check the entity ID and tab.'); return;
       }
       if (response.cleanup !== 'failed') setHelper({ status: 'idle' });
+      const named = response.snapshot ? protectedPpInSnapshot(response.snapshot) : null;
+      if (named) { setResult(null); setNotice(ppListRefusal(named)); return; }
       completed = true;
       setResult({ desired, current: response });
       if (['ok', 'partial'].includes(response.status)) {
@@ -678,6 +683,7 @@ export function PpPreview() {
     : checking ? 'Wait for the connection check.'
     : !chosen ? 'Pick a PP row above.'
     : chosenProblem ? 'Review the chosen Notion record first.'
+    : formProtected ? 'PP' + formProtected + ' is protected; no preview is offered.'
     : !/^[1-9]\d{0,15}$/.test(entityId) ? 'Enter the Magento entity ID in Point at Magento.'
     : connection?.status !== 'ready' ? (connection ? 'Check the connection in Point at Magento: ' + connection.reason : 'Check the connection in Point at Magento.')
     : !selection ? 'Choose a source tab in Point at Magento.'
@@ -823,7 +829,8 @@ export function PpPreview() {
       <p class="db-meta">{chosen ? <>Pairing {chosen.code} · {ppTitleWithoutCode(chosen.name, chosen.code)} with Magento entity {entityId || '(not entered)'}.</> : 'No Notion PP picked. Click a row above.'}</p>
       <label class="db-pair"><input type="checkbox" checked={paired} disabled={!chosen || !!chosenProblem || !/^[1-9]\d{0,15}$/.test(entityId)} onChange={event => { generation.current++; setResult(null); stopPreview(); setPaired(event.currentTarget.checked); }} />
         <span>Pair this PP with this Magento entity (not verified).</span></label>
-      <div class="db-actions"><button type="button" class="db-btn db-btn--primary" disabled={checking || connection?.status !== 'ready' || !selection || busy || helper.status !== 'idle' || !chosen || !!chosenProblem || !paired} aria-busy={busy} onClick={() => void read()}>{busy ? 'Reading selected PP…' : 'Preview selected PP'}</button>
+      {formProtected ? <p class="db-warn" role="alert">{ppListRefusal(formProtected)}</p> : null}
+      <div class="db-actions"><button type="button" class="db-btn db-btn--primary" disabled={checking || connection?.status !== 'ready' || !selection || busy || helper.status !== 'idle' || !chosen || !!chosenProblem || !paired || !!formProtected} aria-busy={busy} onClick={() => void read()}>{busy ? 'Reading selected PP…' : 'Preview selected PP'}</button>
         <button type="button" class="db-btn" disabled={!busy && helper.status === 'idle'} onClick={() => void stopOrClose()}>Stop preview / close helper tab</button>
         <span class={'db-pill db-pill--' + helperTone}>Helper {helper.status}</span></div>
       {previewBlocked ? <p class="db-hint">Next: {previewBlocked}</p> : null}
@@ -941,6 +948,8 @@ export function PpPreview() {
           <button type="button" class="db-btn" disabled={writesOff || busy || !!applied || helper.status !== 'idle' || referenceSource === 'current-draft'}
             onClick={() => setApplyState({ phase: 'confirming', kind: 'remove' })}>
             Remove {removeRows.length} row{removeRows.length === 1 ? '' : 's'} in a Magento form</button>
+          {applied ? <span> Rows were already added to this form, so Remove is locked. Close the helper tab, read a fresh form and remove first.</span>
+            : plan.add > 0 ? <span> Remove first, then Add. Once rows are added, Remove is locked for that form.</span> : null}
         </div> : null}
       </div> : null}
       {!writesOff ? <div class="db-note">
@@ -948,7 +957,8 @@ export function PpPreview() {
           !(applyState.response && ['applied', 'partial'].includes(applyState.response.status)) ? <div class="db-actions">
           <button type="button" class="db-btn db-btn--primary" disabled={writesOff || referenceSource === 'current-draft' || helper.status !== 'idle'} onClick={() => setApplyState({ phase: 'confirming' })}>
             Add {plan.add} missing technique{plan.add === 1 ? '' : 's'} to a Magento form</button>
-          {referenceSource === 'current-draft' ? <span> An open user draft is never changed. Read a fresh helper form first.</span> : null}
+          {referenceSource === 'current-draft' ? <span> An open user draft is never changed. Read a fresh helper form first.</span>
+            : removeRows.length ? <span> Remove the ticked rows first: after Add, Remove is locked for this form.</span> : null}
         </div> : null}
         {applyState.phase === 'confirming' ? <div>
           <p><strong>{applyState.kind === 'remove'

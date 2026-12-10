@@ -1,6 +1,8 @@
 import { ppCatalogEntity } from '../../../shared/ppCatalog';
 import { loadPpCatalog, loadPpCatalogIndexPage, loadPpMigrationDetail } from '../../../audit';
 import { isPpPreviewSender } from '../ppPreview';
+import { ppListRefusal } from '../ppList';
+import { ppBusinessCode, PROTECTED_PP_CODE_LIST } from '../../../page/features/pp-scan/protected';
 /**
  * Lane B router — audit.
  *
@@ -108,6 +110,10 @@ export const handleAuditMessage: LaneRouter = (message, ctx) => {
     if (!isPpPreviewSender(ctx)) {
       sendResponse({ status: 'unavailable', code: typeof message.code === 'string' ? message.code : '',
         checkedAt: new Date().toISOString(), reason: 'Open PP Preview in the extension dashboard.' });
+    } else if (PROTECTED_PP_CODE_LIST.includes(ppBusinessCode(message.code) ?? '')) {
+      // PP429/PP601: their Notion page is never read, whatever the dashboard sends.
+      sendResponse({ status: 'invalid', code: String(message.code), checkedAt: new Date().toISOString(),
+        reason: ppListRefusal(ppBusinessCode(message.code)!) });
     } else {
       void loadPpCatalog(message.code).then(sendResponse).catch(() => sendResponse({
         status: 'unavailable', code: typeof message.code === 'string' ? message.code : '',
