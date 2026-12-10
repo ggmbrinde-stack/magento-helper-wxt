@@ -184,14 +184,14 @@ export function PpCopyBatch({ ticked, onPreview, incoming, onReceived, enabled =
   const at = batch?.rows.findIndex(row => row.state === 'running') ?? -1;
   return <section class="db-card">
     <div class="db-card-head"><h2>Copy PPs to new codes</h2><span class="db-badge db-warn">Changes Magento</span></div>
-    <p class="db-note">For each row: a new attribute set Based On the source set, Magento's Duplicate of the source record, then the copy gets only the new set and title and Magento's Save. Translations are copied as they are. One row is a single copy; several rows run one after another. Every row is checked first; a failure stops the rest and nothing is undone.{enabled ? '' : ' ' + PP_COPY_OFF_REASON}</p>
+    <p class="db-note">Each row: a new attribute set Based On the source set, Magento's Duplicate of the source record with only the new set and title changed, then Save. Translations are copied. Rows run one by one, each checked first. A failure stops the rest; nothing is undone.{enabled ? '' : ' ' + PP_COPY_OFF_REASON}</p>
 
     <h3>1. Add a row</h3>
     <label class="db-field mhx-field--code"><span>Old PP code</span><input inputMode="numeric" maxLength={6} value={addFrom} disabled={locked} onInput={event => setAddFrom(event.currentTarget.value)} /></label>
     <label class="db-field mhx-field--code"><span>New PP code</span><input inputMode="numeric" maxLength={6} value={addTo} disabled={locked} onInput={event => setAddTo(event.currentTarget.value)} /></label>
     <label class="db-field"><span>New title</span><em>Without PP_. Leave it empty to use the source title.</em><input maxLength={200} value={addTitle} disabled={locked} onInput={event => setAddTitle(event.currentTarget.value)} /></label>
     <div class="db-actions"><button type="button" class="db-btn" disabled={locked || !addFrom.trim()} onClick={add}>Add row</button></div>
-    <p class="db-note">Rows also come from catalogue ticks and the Migration list.</p>
+    <p class="db-note">Rows also come from ticks and the Migration list.</p>
 
     <h3>2. Rows ({rows.length} of at most {PP_COPY_BATCH_CAP})</h3>
     {!rows.length ? <p class="db-note">No rows yet. Add one, tick PPs in the catalogue list, or send from the Migration list.</p> : <div class="db-table-wrap"><table class="db-table">

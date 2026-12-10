@@ -1,4 +1,4 @@
-import { h, Fragment } from 'preact';
+import { h, Fragment, type ComponentChildren } from 'preact';
 import { useEffect, useRef, useState } from 'preact/hooks';
 import type { PpFreshFormResponse, PpFreshFormState, PpReferenceSource, PpConnectionResponse, PpSourceSelection, ApplyPpPlanResponse, SavePpFormResponse, PpListResponse } from '../../../core/messages';
 import { PP_WRITES_ENABLED } from '../../../shared/flags';
@@ -62,6 +62,13 @@ async function ppPreviewFromList(row: PpCatalogIndexRow, problem: string | null 
 const ppPartialNote = (magento: boolean, notion: boolean): string => magento && notion ? 'Magento and Notion read partly' : magento ? 'Magento read partly' : notion ? 'Notion read partly' : '';
 const batchSummaryOf = (summary: ReturnType<typeof ppSummarize>): PpBatchSummary => ({ missing: summary.plan?.add ?? 0, present: summary.plan?.present ?? 0, review: summary.plan?.review ?? 0,
   extras: summary.unclaimed.length, verdictOk: summary.verdict.ok, verdictText: summary.verdict.text });
+/** One of the four numbered, foldable steps of the PP Preview page. */
+function Step({ n, title, open, onToggle, children }: { n: number; title: string; open: boolean; onToggle: (open: boolean) => void; children?: ComponentChildren }) {
+  return <details class="db-disclosure db-stepblock" open={open} onToggle={event => onToggle((event.currentTarget as HTMLDetailsElement).open)}>
+    <summary><span class="db-step">{n}</span> {title}</summary>
+    {children}
+  </details>;
+}
 interface PreviewRequest { id: string; stopped: boolean; cancellation?: Promise<PpFreshFormResponse | null> }
 
 export function PpPreview() {
@@ -103,6 +110,11 @@ export function PpPreview() {
   const [confirmedLabel, setConfirmedLabel] = useState('');
   // Step 1 folds once a PP is picked; "Change PP" opens it again.
   const [pickerOpen, setPickerOpen] = useState(true);
+  // The four steps fold; only the step in use is open, and any step can be opened or closed by hand.
+  const [steps, setSteps] = useState<Record<number, boolean>>({ 1: true, 2: false, 3: false, 4: false });
+  const toggleStep = (n: number, value: boolean): void => setSteps(previous => previous[n] === value ? previous : { ...previous, [n]: value });
+  const openStep = (n: number): void => setSteps(previous => previous[n] ? previous : { ...previous, [n]: true });
+  const focusStep = (n: number): void => setSteps({ 1: n === 1, 2: n === 2, 3: n === 3, 4: n === 4 });
   // "Preview all": one summary per previewed code, and the state of the run that made them.
   const [batchSummaries, setBatchSummaries] = useState<Record<string, PpBatchSummary>>({});
   const [run, setRun] = useState<PpBatchRun | null>(null);
@@ -172,6 +184,7 @@ export function PpPreview() {
   const invalidate = (): void => { invalidateTarget(); setSelection(undefined); };
   // The entity ID belongs to one record, so picking another record clears it with the pairing.
   const pickRecord = (pageId: string): void => {
+    focusStep(3);
     if (pageId === activeId) return;
     invalidateTarget(); setActiveId(pageId); setEntityId(''); setPickerOpen(false);
     // One click: with Apply and Save off there is nothing to confirm, so the preview starts at once.
@@ -411,6 +424,7 @@ export function PpPreview() {
   // The Copy section's "Preview PP N": the existing preview against Notion, once the catalogue has the code.
   const previewCode = (code: string): string => {
     const row = index.rows.find(item => ppBusinessCode(item.code ?? '') === code);
+    openStep(3);
     if (!row) return `Load the PP catalogue, then preview PP${code}. Notion may not have it yet.`;
     void previewRow(row, true); return '';
   };
@@ -504,6 +518,7 @@ export function PpPreview() {
         setApplyState({ phase: 'done', error: 'The apply response was invalid. Check the Magento form before saving anything.' }); return;
       }
       setApplyState({ phase: 'done', response });
+      if (['applied', 'partial'].includes(response.status)) openStep(4);
       // What the change handled decides what Save writes, so it is captured before the read-back
       // re-bases the plan. A removal keeps its own list, and an order keeps every row it sent:
       // saving that arrangement writes the whole list, not just the rows that moved.
@@ -653,19 +668,19 @@ export function PpPreview() {
   const helperTone = helper.status === 'idle' ? 'ok' : helper.status === 'cleanup-failed' ? 'bad' : 'warn';
   // Why the primary action is still disabled, in the order the operator has to solve it.
   const previewBlocked = readMode === 'list' ? (listing ? 'Wait for the Magento list.'
-    : !chosen ? 'Pick a PP row in step 1.'
+    : !chosen ? 'Pick a PP row above.'
     : chosenProblem ? 'Review the chosen Notion record first.'
-    : list?.status !== 'ok' ? 'Read the Magento list in step 2.'
+    : list?.status !== 'ok' ? 'Read the Magento list in Match in Magento.'
     : protectedHit ? 'PP' + protectedHit + ' is protected; no preview is offered.'
     : match?.status === 'duplicate' ? 'This PP has several Magento records. Needs review.'
     : !matchRecord ? 'No Magento record for this PP. Needs review.'
     : ppConfirmGate(!writesOff, confirmedId === matchRecord.entityId))
     : checking ? 'Wait for the connection check.'
-    : !chosen ? 'Pick a PP row in step 1.'
+    : !chosen ? 'Pick a PP row above.'
     : chosenProblem ? 'Review the chosen Notion record first.'
-    : !/^[1-9]\d{0,15}$/.test(entityId) ? 'Enter the Magento entity ID in step 2.'
-    : connection?.status !== 'ready' ? (connection ? 'Check the connection in step 2: ' + connection.reason : 'Check the connection in step 2.')
-    : !selection ? 'Choose a source tab in step 2.'
+    : !/^[1-9]\d{0,15}$/.test(entityId) ? 'Enter the Magento entity ID in Point at Magento.'
+    : connection?.status !== 'ready' ? (connection ? 'Check the connection in Point at Magento: ' + connection.reason : 'Check the connection in Point at Magento.')
+    : !selection ? 'Choose a source tab in Point at Magento.'
     : helper.status !== 'idle' ? 'Close the open helper tab first.'
     : !paired ? 'Tick the pairing box.'
     : '';
@@ -691,19 +706,27 @@ export function PpPreview() {
   const tickedCount = checked.length;
   return <div class="db-stack">
     <p class="db-note">{writesOff ? PP_WRITES_OFF_NOTE : 'Previewing changes nothing. Apply and Save need your confirmation.'}</p>
+    <Step n={1} title="Migration list" open={!!steps[1]} onToggle={value => toggleStep(1, value)}>
+    <PpMigration onSend={rows => { focusStep(2); setSentRows(previous => ({ id: (previous?.id ?? 0) + 1, rows })); }}
+      sendNote={!sentRows ? '' : taken?.id === sentRows.id ? `Sent to Copy PPs: ${taken.note}` : 'Waiting: Copy PPs is busy.'} />
+    </Step>
+    <Step n={2} title="Copy PPs" open={!!steps[2]} onToggle={value => toggleStep(2, value)}>
+    <PpCopyBatch incoming={sentRows} onReceived={(id, note) => setTaken({ id, note })} onPreview={previewCode} ticked={index.rows.filter(row => row.pageId && checked.includes(row.pageId)).map(row => ppBusinessCode(row.code ?? '')).filter((code): code is string => !!code)} />
+    </Step>
+    <Step n={3} title="Apply: preview and fill the form" open={!!steps[3]} onToggle={value => toggleStep(3, value)}>
     <section class="db-card">
-      <h2><span class="db-step">1</span>Pick a Notion PP</h2>
-      <p class="db-note">Load the list and click a PP to preview it, or tick PPs and press Preview ticked.</p>
+      <h2>Pick a Notion PP</h2>
+      <p class="db-note">Click a PP to preview it, or tick PPs and press Preview ticked.</p>
       <details class="db-disclosure"><summary aria-label="How this works and its limits" title="How this works and its limits">?</summary>
         <ul class="db-pp-list">
-          <li>Magento list (default): reads the saved PP list from any open Magento admin tab. Exactly one record per code, which you confirm once.</li>
-          <li>Options Grid reads only rows already loaded. Filter and page it yourself; freshness is not verified.</li>
-          <li>Exact-record: keep one edit tab open for the entity. Only its address is copied, privately, to a fresh helper. Your draft is never read or reloaded.</li>
+          <li>Magento list (default): reads the saved PP list from an open Magento admin tab, one record per code.</li>
+          <li>Options Grid: only rows already loaded; freshness is not verified.</li>
+          <li>Exact-record: keep one edit tab open. Only its address is copied to a fresh helper; your draft is never read.</li>
           <li>Current draft: select the open edit tab. Unsaved edits are read. The tab is never navigated, reloaded or closed.</li>
           <li>Clicking a result row previews that PP again from the same Magento list read.</li>
           <li>A ready address proves the tab and the entity ID only, not a business-code match.</li>
-          <li>Search filters the list, not the exact code used for lookup. Digits match the exact code only.</li>
-          <li>Uniqueness is certain only once the catalogue is complete; the detail lookup rechecks it.</li>
+          <li>Search filters the list only. Digits match the exact code.</li>
+          <li>A code is certainly unique only once the catalogue is complete.</li>
           {writesOff ? null : <li>Apply changes a helper form and Save writes the Magento record, each after your confirmation. PP429 and PP601 are always refused.</li>}
         </ul>
       </details>
@@ -768,7 +791,7 @@ export function PpPreview() {
       onSkip={row => { if (row.pageId) setBatchResults(previous => ({ ...previous, [row.pageId!]: { status: 'skipped', note: 'Skipped by the operator.', at: Date.now() } })); }} />
     {readMode === 'form' ? <>
     <section class="db-card">
-      <h2><span class="db-step">2</span>Point at Magento</h2>
+      <h2>Point at Magento</h2>
       <label class="db-field"><span>Magento address source</span><select value={referenceSource} onChange={event => { invalidate(); setReferenceSource(event.currentTarget.value as PpReferenceSource); }}>
         <option value="options-grid">Options Grid: loaded results only</option><option value="exact-record">Exact-record edit tab: address for fresh helper</option><option value="current-draft">Read CURRENT DRAFT: selected open edit tab</option>
       </select></label>
@@ -796,8 +819,8 @@ export function PpPreview() {
       </> : null}
     </section>
     <section class="db-card">
-      <h2><span class="db-step">3</span>Pair and preview</h2>
-      <p class="db-meta">{chosen ? <>Pairing {chosen.code} · {ppTitleWithoutCode(chosen.name, chosen.code)} with Magento entity {entityId || '(not entered)'}.</> : 'No Notion PP picked. Click a row in step 1.'}</p>
+      <h2>Pair and preview</h2>
+      <p class="db-meta">{chosen ? <>Pairing {chosen.code} · {ppTitleWithoutCode(chosen.name, chosen.code)} with Magento entity {entityId || '(not entered)'}.</> : 'No Notion PP picked. Click a row above.'}</p>
       <label class="db-pair"><input type="checkbox" checked={paired} disabled={!chosen || !!chosenProblem || !/^[1-9]\d{0,15}$/.test(entityId)} onChange={event => { generation.current++; setResult(null); stopPreview(); setPaired(event.currentTarget.checked); }} />
         <span>Pair this PP with this Magento entity (not verified).</span></label>
       <div class="db-actions"><button type="button" class="db-btn db-btn--primary" disabled={checking || connection?.status !== 'ready' || !selection || busy || helper.status !== 'idle' || !chosen || !!chosenProblem || !paired} aria-busy={busy} onClick={() => void read()}>{busy ? 'Reading selected PP…' : 'Preview selected PP'}</button>
@@ -809,8 +832,8 @@ export function PpPreview() {
     </section>
     </> : <>
     <section class="db-card">
-      <h2><span class="db-step">2</span>Match in Magento</h2>
-      <p class="db-meta" role="status">{!chosen ? 'Pick a PP in step 1; its Magento record is matched by label.'
+      <h2>Match in Magento</h2>
+      <p class="db-meta" role="status">{!chosen ? 'Pick a PP above; its Magento record is matched by label.'
         : listing ? 'Reading the Magento list…'
         : list?.status !== 'ok' ? (list ? 'Magento list ' + list.status + '.' : 'Magento list not read yet.')
         : protectedHit || !matchRecord ? 'No record matched.'
@@ -945,15 +968,17 @@ export function PpPreview() {
         {applyState.phase === 'applying' ? <p role="status">Filling the helper form. Not saved.</p> : null}
         {applyState.phase === 'done' ? <div>
           <p role="alert">{applyState.error ?? applyState.response?.reason}</p>
-          {applyState.response?.tabId ? <p>Helper tab {applyState.response.tabId} holds the unsaved form in the background. Save from here, or open that tab if you want to check the form yourself.</p> : null}
+          {applyState.response?.tabId ? <p>Helper tab {applyState.response.tabId} holds the unsaved form in the background. Save in step 4, or open that tab if you want to check the form yourself.</p> : null}
           {applyState.response?.results.length ? <div class="db-table-wrap"><table class="db-table"><thead><tr><th scope="col">Face</th><th scope="col">Technique</th><th scope="col">Catalogue id</th><th scope="col">Outcome</th><th scope="col">Reason</th></tr></thead><tbody>
             {applyState.response.results.map((row, index) => <tr key={row.face + index}><td>{row.face}</td><td>{row.technique}</td><td>{row.catalogueId}</td><td>{row.outcome}</td><td>{row.reason}</td></tr>)}
           </tbody></table></div> : null}
           <div class="db-actions"><button type="button" class="db-btn" onClick={() => setApplyState(previous => ({ phase: 'idle', response: previous.response }))}>Dismiss</button></div>
         </div> : null}
-        {/* The save section stands on its own, so dismissing the report never hides it. */}
-        {applied ? <div class="db-save">
-          <h3>Save in Magento</h3>
+      </div> : null}
+    </section> : null}
+    </Step>
+    <Step n={4} title="Save in Magento" open={!!steps[4]} onToggle={value => toggleStep(4, value)}>
+        {!writesOff && plan && applied ? <div class="db-save">
           <p class="db-warn db-guard" role="alert">This Save changes the original Magento PP {entityId} in place. No copy is made.</p>
           {saveState.phase === 'idle' ? <>
             <p class="db-note">The rows are in helper tab {applied.tabId}, unsaved. Save presses Magento's Save, then reads the record back. Notion is untouched.</p>
@@ -996,9 +1021,9 @@ export function PpPreview() {
               ? <p class="db-note">Preview again before changing it further.</p> : null}
             <div class="db-actions"><button type="button" class="db-btn" onClick={() => setSaveState({ phase: 'idle' })}>Dismiss</button></div>
           </div> : null}
-      </div> : null}
-      </div> : null}
-    </section> : null}
+      </div> : <p class="db-note">{writesOff ? 'Apply and Save are off in this version (preview only).' : 'Nothing to save yet. Apply a plan first.'}</p>}
+    </Step>
+    <details class="db-disclosure db-tech"><summary>Technical details</summary>
     {saveState.response?.sortDiagnostic ? <section class="db-card">
       <h2>Save Sort diagnostic</h2>
       <p class="db-note">Face, option, catalogue ID and Sort only. Before and after reads; unavailable reads are marked.</p>
@@ -1044,9 +1069,6 @@ export function PpPreview() {
       </> : null}
       <p class="db-note">Catalogue ids are raw Magento values; labels are display only.</p>
     </details></section> : null}
-    <PpMigration onSend={rows => setSentRows(previous => ({ id: (previous?.id ?? 0) + 1, rows }))}
-      sendNote={!sentRows ? '' : taken?.id === sentRows.id ? `Sent to Copy PPs: ${taken.note}` : 'Waiting: Copy PPs is busy.'} />
-    <PpCopyBatch incoming={sentRows} onReceived={(id, note) => setTaken({ id, note })} onPreview={previewCode} ticked={index.rows.filter(row => row.pageId && checked.includes(row.pageId)).map(row => ppBusinessCode(row.code ?? '')).filter((code): code is string => !!code)} />
     <section class="db-card">
       <div class="db-card-head"><h2>Diagnostics and details</h2><span class="db-badge">Read-only</span></div>
       <details class="db-disclosure"><summary>Catalogue</summary>
@@ -1096,5 +1118,6 @@ export function PpPreview() {
       </details> : null}
       {draft ? <details><summary>Show raw Magento snapshot</summary><pre class="db-pp-data">{show(draft)}</pre></details> : null}
     </section>
+    </details>
   </div>;
 }

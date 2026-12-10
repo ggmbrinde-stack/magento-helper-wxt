@@ -925,7 +925,7 @@ export const ppListFresh = (list: { status: string; readAt?: number } | null | u
 
 /** The confirmation tick gates Preview only on the Apply/Save path; the preview-only build never asks for it. */
 export const ppConfirmGate = (writesEnabled: boolean, confirmed: boolean): string =>
-  writesEnabled && !confirmed ? 'Confirm the Magento record in step 2.' : '';
+  writesEnabled && !confirmed ? 'Confirm the Magento record in Match in Magento.' : '';
 
 /** With Apply and Save on: the record the operator confirmed (id and label) must still be the one the list now holds. */
 export const ppConfirmedChanged = (confirmedId: string, confirmedLabel: string, found: { entityId: string; label?: string | null }): boolean =>

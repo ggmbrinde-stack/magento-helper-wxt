@@ -103,7 +103,7 @@ function fixture(connectionResult?: any, mode: 'form' | 'list' = 'form') {
   globals.chrome = { runtime: { sendMessage: (message: any) => {
     messages.push(message);
     if (message.type === 'GET_PP_FRESH_FORM_STATE') return Promise.resolve({ status: 'idle' });
-    if (message.type === 'READ_PP_COPY_BATCH') return Promise.resolve({ source: 'magento-pp-copy-batch', requestId: '', status: 'none', reason: '', rows: [] });
+    if (message.type === 'READ_PP_COPY_BATCH') return Promise.resolve(globals.__copyReply ?? { source: 'magento-pp-copy-batch', requestId: '', status: 'none', reason: '', rows: [] });
     if (message.type === 'CHECK_PP_CONNECTION' && connectionResult !== 'pending') return Promise.resolve(connectionResult ?? { status: 'ready', reason: 'Connection ready', tabs: [{ tabId: 88, selectionToken: 'a'.repeat(64), host: 'bestofgifts.pt', kind: message.referenceSource === 'options-grid' ? 'options-grid' : 'edit', loading: false }] });
     return new Promise((resolve, reject) => pending.push({ message, resolve, reject }));
   } } };
@@ -460,7 +460,7 @@ test('a kept tab that no longer qualifies for the new entity ID is dropped and p
     await f.resolve('CHECK_PP_CONNECTION', { status: 'changed', reason: 'Select the detected source tab explicitly. If it changed, check the connection again.', tabs: [] }, 1);
     assert.equal((f.field('Detected source tab') as HTMLSelectElement).value, '');
     assert.equal(f.previewDisabled(), true);
-    assert.match(f.root.textContent!, /Next: Check the connection in step 2: Select the detected source tab explicitly/);
+    assert.match(f.root.textContent!, /Next: Check the connection in Point at Magento: Select the detected source tab explicitly/);
   } finally { f.close(); }
 });
 
@@ -469,7 +469,7 @@ test('clicking a row picks the record; ticks only queue; a new pick clears the e
   try {
     f.click('Load PP catalogue');
     await f.resolve('FETCH_PP_CATALOG_INDEX_PAGE', page([row(1, '49'), row(2, '50'), row(3, '50x'), { ...row(4), code: null }]));
-    assert.match(f.root.textContent!, /Next: Pick a PP row in step 1\./);
+    assert.match(f.root.textContent!, /Next: Pick a PP row above\./);
     // A tick queues the row for Batch without picking it.
     f.checkRow(1);
     assert.match(f.root.textContent!, /None picked · 1 ticked for Batch/);
@@ -480,7 +480,7 @@ test('clicking a row picks the record; ticks only queue; a new pick clears the e
     assert.equal(f.catalogueRows()[3]!.hasAttribute('tabindex'), false);
     f.pickRow(0);
     assert.match(f.root.textContent!, /Picked 49 · 1 ticked for Batch/);
-    assert.match(f.root.textContent!, /Next: Enter the Magento entity ID in step 2\./);
+    assert.match(f.root.textContent!, /Next: Enter the Magento entity ID in Point at Magento\./);
     f.change('Exact Magento custom-option entity ID', '966'); await f.connect(); f.pair();
     f.click('Preview selected PP'); await f.resolve('FETCH_PP_PREVIEW_CATALOG', desired(row(1, '49')));
     const request = f.pending.find(p => p.message.type === 'READ_PP_FRESH_FORM')!.message;
@@ -748,11 +748,42 @@ test('the Review column shows the mapped label, and the stale notice depends on 
   } finally { f.close(); }
 });
 
+test('the page shows four numbered steps in flow order, with Technical details closed at the end', async () => {
+  const f = fixture();
+  try {
+    const steps = Array.from(f.root.querySelectorAll<HTMLDetailsElement>('details.db-stepblock'));
+    assert.deepEqual(steps.map(d => d.querySelector('summary')!.textContent!.replace(/\s+/g, ' ').trim()), ['1 Migration list', '2 Copy PPs', '3 Apply: preview and fill the form', '4 Save in Magento']);
+    assert.deepEqual(steps.map(d => d.open), [true, false, false, false], 'only step 1 is open at first');
+    const tech = f.root.querySelector<HTMLDetailsElement>('details.db-tech')!;
+    assert.equal(tech.open, false); assert.equal(tech.querySelector('summary')!.textContent, 'Technical details');
+    assert.equal(tech.previousElementSibling, steps[3], 'Technical details come after the four steps');
+    await f.prepare();
+    assert.deepEqual(Array.from(f.root.querySelectorAll<HTMLDetailsElement>('details.db-stepblock')).map(d => d.open), [false, false, true, false], 'a pick opens step 3');
+  } finally { f.close(); }
+});
+
+test('step 4 says Apply and Save are off, and Preview PP from Copy opens step 3 but keeps step 2 open', async () => {
+  const g = globalThis as any;
+  g.__copyReply = { source: 'magento-pp-copy-batch', requestId: 'b1', status: 'done', reason: 'Done.', rows: [
+    { sourceCode: '661', targetCode: '945', state: 'done', detail: 'ok', created: { setId: '2001', recordId: '3001' } }] };
+  const f = fixture();
+  try {
+    await f.flush();
+    const steps = () => Array.from(f.root.querySelectorAll<HTMLDetailsElement>('details.db-stepblock'));
+    assert.match(steps()[3]!.textContent!, /Apply and Save are off in this version/);
+    // The operator opens step 2 by hand, then previews a copied code from it.
+    act(() => { steps()[1]!.open = true; steps()[1]!.dispatchEvent(new (g.window.Event)('toggle')); });
+    assert.equal(steps()[1]!.open, true);
+    f.click('Preview PP945');
+    assert.deepEqual(steps().map(d => d.open), [true, true, true, false], 'step 3 opens, step 2 stays open');
+  } finally { delete g.__copyReply; f.close(); }
+});
+
 test('the folded How box keeps the key safety lines', async () => {
   const f = fixture();
   try {
     await f.prepare();
-    const box = f.root.querySelector('details.db-disclosure')!.textContent!;
+    const box = f.root.querySelector('summary[aria-label="How this works and its limits"]')!.parentElement!.textContent!;
     assert.match(box, /A ready address proves the tab and the entity ID only/);
     assert.match(box, /Unsaved edits are read/);
     assert.match(box, /never navigated, reloaded or closed/);
@@ -839,7 +870,7 @@ test('list read: a sign-in reply never reads as an empty list', async () => {
 
 test('the confirm tick gates Preview only on the Apply/Save path, and a list read stays fresh for a few minutes', () => {
   assert.equal(ppConfirmGate(false, false), '', 'preview-only: no tick');
-  assert.equal(ppConfirmGate(true, false), 'Confirm the Magento record in step 2.');
+  assert.equal(ppConfirmGate(true, false), 'Confirm the Magento record in Match in Magento.');
   assert.equal(ppConfirmGate(true, true), '');
   assert.equal(ppListFresh({ status: 'ok', readAt: 1_000 }, 1_000 + 60_000), true);
   assert.equal(ppListFresh({ status: 'ok', readAt: 1_000 }, 1_000 + 4 * 60_000), false);
