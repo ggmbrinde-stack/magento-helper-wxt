@@ -168,12 +168,40 @@ export async function followPpListAction(args: { action: 'duplicate' | 'edit'; e
 }
 
 /**
+ * Read only: are the copy form's two fields built yet? Magento loads the form's data first and builds the
+ * field components about 5 s later, their selects about 3 s after that (live probe, 2026-12-10), so a ready
+ * provider is not a ready form. Exactly one `general.attribute_set_id` and one `general.option_title`
+ * component, visible and enabled, each with its control in the page.
+ */
+export function readPpCopyFields(entityId: string): PpCopyPageStep {
+  if (location.pathname.indexOf('/attributesetcustomoptions_id/' + entityId + '/') === -1) return { ok: false, reason: `The helper tab is not on record ${entityId}.` };
+  type Component = { dataScope?: unknown; inputName?: unknown; value?: unknown; visible?: () => unknown; disabled?: () => unknown };
+  type Registry = { filter?: (query: string) => Component[] };
+  const page = window as unknown as { require?: unknown; requirejs?: unknown };
+  const req = (page.require ?? page.requirejs) as ((name: string) => unknown) & { s?: { contexts?: { _?: { defined?: Record<string, unknown> } } } } | undefined;
+  let registry: Registry | undefined;
+  try { registry = req ? req('uiRegistry') as Registry : undefined; } catch { registry = undefined; }
+  if (!registry || typeof registry.filter !== 'function') registry = req?.s?.contexts?._?.defined?.['Magento_Ui/js/lib/registry/registry'] as Registry | undefined;
+  if (!registry || typeof registry.filter !== 'function') return { ok: false, reason: 'The Magento form registry is not available yet.' };
+  for (const index of ['attribute_set_id', 'option_title']) {
+    const found = registry.filter('index = ' + index).filter(item => new RegExp('(?:^|\\.)general\\.' + index + '$').test(String(item.dataScope ?? '')));
+    if (found.length !== 1 || typeof found[0]!.value !== 'function') return { ok: false, reason: `The form field general.${index} was found ${found.length} time(s).` };
+    const field = found[0]!;
+    if (typeof field.visible === 'function' && !field.visible()) return { ok: false, reason: `The form field general.${index} is not visible yet.` };
+    if (typeof field.disabled === 'function' && field.disabled()) return { ok: false, reason: `The form field general.${index} is disabled.` };
+    const name = typeof field.inputName === 'string' && field.inputName ? field.inputName : 'general[' + index + ']';
+    const control = Array.from(document.querySelectorAll<HTMLInputElement | HTMLSelectElement>('input, select, textarea')).find(node => node.name === name || node.name.indexOf(name + '[') === 0);
+    if (!control) return { ok: false, reason: `The form field general.${index} is not in the page yet.` };
+    if (control.disabled) return { ok: false, reason: `The form field general.${index} is disabled.` };
+  }
+  return { ok: true, reason: '' };
+}
+
+/**
  * The copy's edit form, through the page's own uiRegistry: link only the new set (replacing the
  * source set) and set the title. The translations stay as copied: they hold the customer labels,
  * not the PP_ title (REA 2026-12-09). Nothing is saved here; the read back is the proof that the
  * values reached Save.
- */
-/**
  * `expect`: what Duplicate's untouched copy holds (the source set, the source title plus " - Copy"); any
  * other value means this is not that copy, so nothing is filled. `setName`: the new set's name as offered.
  */

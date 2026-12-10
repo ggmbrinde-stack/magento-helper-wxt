@@ -11,7 +11,7 @@ import {
   PP_COPY_BATCH_CAP, PP_COPY_OFF_REASON, isPpCopyRescue, ppCopyBatchCapReason, ppCopyBatchPlan, ppCopyFinishCheck, ppCopyLeftovers, ppCopyMessageId, ppCopyNewRecord,
   ppCopyPlan, ppCopyReadBack, ppCopySamePlan, ppCopySameRescue, ppCopyShopWarning,
 } from './ppCopyPlan';
-import { fillPpCopyForm, fillPpSetForm, followPpListAction, goPpSetAdd, type PpCopyPageStep } from '../../page/features/pp-scan/copy';
+import { fillPpCopyForm, readPpCopyFields, fillPpSetForm, followPpListAction, goPpSetAdd, type PpCopyPageStep } from '../../page/features/pp-scan/copy';
 import { pressPpSave, readPpSaveOutcome, type PpSaveOutcome, type PpSavePress } from '../../page/features/pp-scan/save';
 import { readPpReadiness } from '../../page/features/pp-scan/readiness';
 
@@ -54,6 +54,8 @@ interface Helper {
   land: (from: string) => Promise<{ url: string; id?: string }>;
   /** Record N's form ready and matching, whatever the tab status says. */
   waitForm: (recordId: string) => Promise<string>;
+  /** Then its two fields built (readPpCopyFields), within the same form wait. */
+  waitFields: (recordId: string) => Promise<void>;
   /** The page after the copy's Save, once its HTML is parsed. */
   afterSave: (from: string) => Promise<string>;
   readList: () => Promise<PpListResponse>;
@@ -113,9 +115,22 @@ function helperTools(helperId: number, origin: string, host: string): Helper {
     }
     throw new CopyStop('Magento did not open a page after Duplicate in time.');
   };
+  // Chrome builds a hidden tab's form late: front tab 2 s, background tab 15 s (edit/558 probe, 2026-12-10).
+  // A click elsewhere or a window behind another can hide the helper, so it comes back to the front before
+  // each wait. Best effort: the fields wait is the guard.
+  const front = async (): Promise<void> => {
+    try {
+      const tab = await timed(chrome.tabs.get(helperId));
+      if (!tab.active) await timed(chrome.tabs.update(helperId, { active: true }));
+      if (typeof tab.windowId === 'number') await timed(chrome.windows.update(tab.windowId, { focused: true }));
+    } catch { /* the user may have closed or moved it; the waits below decide */ }
+  };
+  // One bound for the form and its fields together: the form wait starts it, the fields wait uses what is left.
+  let formBy = 0;
   const waitForm = async (recordId: string): Promise<string> => {
+    await front();
     const route = new RegExp(`/attributesetcustomoptions_id/${recordId}(?:/|$)`);
-    const deadline = Date.now() + ppCopyTiming.form;
+    const deadline = formBy = Date.now() + ppCopyTiming.form;
     while (Date.now() < deadline) {
       const now = await timed(chrome.tabs.get(helperId));
       const url = now.url ?? '';
@@ -129,6 +144,19 @@ function helperTools(helperId: number, origin: string, host: string): Helper {
       await pause(ppCopyTiming.poll);
     }
     throw new CopyStop(`The form of record ${recordId} was not ready within ${Math.round(ppCopyTiming.form / 1000)} seconds.`);
+  };
+  const waitFields = async (recordId: string): Promise<void> => {
+    await front();
+    const deadline = formBy || Date.now() + ppCopyTiming.form;
+    let last = '';
+    do {
+      let fields: PpCopyPageStep | undefined;
+      try { fields = await run(readPpCopyFields, [recordId], true, true) as PpCopyPageStep | undefined; } catch { fields = undefined; }
+      if (fields?.ok === true) return;
+      last = fields?.reason ?? last;
+      await pause(ppCopyTiming.poll);
+    } while (Date.now() < deadline);
+    throw new CopyStop(`The form fields of record ${recordId} were not ready within ${Math.round(ppCopyTiming.form / 1000)} seconds${last ? ` (${last.replace(/\.$/, '')})` : ''}. Nothing was filled.`);
   };
   const afterSave = async (from: string): Promise<string> => {
     const deadline = Date.now() + ppCopyTiming.form;
@@ -157,7 +185,7 @@ function helperTools(helperId: number, origin: string, host: string): Helper {
     if (list.status !== 'ok' || !list.records) throw new CopyStop(`The Magento list could not be read (${list.status}).`);
     return list;
   };
-  return { run, settle, land, waitForm, afterSave, readList };
+  return { run, settle, land, waitForm, waitFields, afterSave, readList };
 }
 
 const page = (result: PpCopyPageStep | undefined, fallback: string): void => {
@@ -176,6 +204,8 @@ async function gridTab(host: string): Promise<string | null> {
 async function openHelper(gridUrl: string): Promise<number> {
   const tab = await timed(chrome.tabs.create({ url: gridUrl, active: true }));
   if (typeof tab.id !== 'number') throw new CopyStop('No helper tab could be opened.');
+  // An active tab in a window behind another one is still hidden: raise its window too.
+  try { if (typeof tab.windowId === 'number') await timed(chrome.windows.update(tab.windowId, { focused: true })); } catch { /* best effort */ }
   return tab.id;
 }
 
@@ -193,6 +223,8 @@ async function closeHelper(helper: number | undefined, owner: number | undefined
  * and Magento's own message naming this record. `tried.saved` stays true when the answer is unclear.
  */
 async function saveCopy(h: Helper, at: string, recordId: string, setId: string, plan: PpCopyPlan, tried: { saved?: boolean }): Promise<string> {
+  // A ready provider comes about 5 s before the fields exist (r2, record 976): nothing is filled before both do.
+  await h.waitFields(recordId);
   const filled = await h.run(fillPpCopyForm, [{ entityId: recordId, setId, setName: plan.setName, optionTitle: plan.optionTitle,
     expect: { setId: plan.baseSetId, title: `${plan.sourceTitle} - Copy` } }], true);
   page(filled, 'The copy form could not be filled.');

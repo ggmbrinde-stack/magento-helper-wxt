@@ -11,7 +11,7 @@ import { copyPpBatch, finishPpCopy, runPpCopy, ppCopyBatchSettled, ppCopyBatchSt
 import { PpCopyBatch, ppCopyBatchTiming, ppCopyMerge, ppCopyMergeNote, ppCopyWithTicks } from '../src/dashboard/sections/ui/PpCopyBatch';
 import { h, options, render } from 'preact';
 import { PP_COPY_ENABLED } from '../src/shared/flags';
-import { fillPpCopyForm, fillPpSetForm, followPpListAction, goPpSetAdd } from '../src/page/features/pp-scan/copy';
+import { fillPpCopyForm, fillPpSetForm, followPpListAction, goPpSetAdd, readPpCopyFields } from '../src/page/features/pp-scan/copy';
 import { pressPpSave, readPpSaveOutcome } from '../src/page/features/pp-scan/save';
 import { readPpReadiness } from '../src/page/features/pp-scan/readiness';
 import { handleUiMessage } from '../src/entrypoints/background/routers/ui';
@@ -105,19 +105,24 @@ test('copy gate: off flag, confirm and plan are refused before any tab call', as
 function admin(t: { after: (fn: () => void) => void }, items: Array<Record<string, unknown>>, steps: Record<string, (args: any) => unknown>, opts: { stuck?: RegExp } = {}) {
   const globals = globalThis as Record<string, unknown>, old = globals.chrome;
   const grid = `${ADMIN}/toogas_attributesetcustomoptions/attributesetcustomoptions/index/key/${FAKE_KEY}/`;
-  const helper = { url: '', loading: false, closed: false };
+  const helper = { url: '', loading: false, closed: false, active: true };
   const calls: string[] = [];
   const go = (url: string): void => { helper.url = url; helper.loading = true; };
   const names = new Map<unknown, string>([[readPpListInPage, 'list'], [goPpSetAdd, 'goSetAdd'], [fillPpSetForm, 'fillSet'], [followPpListAction, 'follow'],
-    [readPpSaveOutcome, 'outcome'], [readPpReadiness, 'ready'], [fillPpCopyForm, 'fillCopy'], [pressPpSave, 'save']]);
+    [readPpSaveOutcome, 'outcome'], [readPpReadiness, 'ready'], [readPpCopyFields, 'fields'], [fillPpCopyForm, 'fillCopy'], [pressPpSave, 'save']]);
   globals.chrome = {
     tabs: {
       query: async () => [{ id: 3, url: grid, status: 'complete' }],
-      create: async ({ url }: { url: string }) => { helper.url = url; calls.push('create'); return { id: 99 }; },
-      get: async () => { const status = helper.loading || opts.stuck?.test(helper.url) ? 'loading' : 'complete'; helper.loading = false; return { id: 99, url: helper.url, status }; },
-      update: async (_id: number, { url }: { url: string }) => { go(url); return {}; },
+      create: async ({ url }: { url: string }) => { helper.url = url; calls.push('create'); return { id: 99, windowId: 7 }; },
+      get: async () => { const status = helper.loading || opts.stuck?.test(helper.url) ? 'loading' : 'complete'; helper.loading = false; return { id: 99, url: helper.url, status, active: helper.active, windowId: 7 }; },
+      update: async (id: number, props: { url?: string; active?: boolean }) => {
+        if (props.url) go(props.url);
+        if (props.active && id === 99) { helper.active = true; calls.push('front'); }
+        return { windowId: 7 };
+      },
       remove: async () => { helper.closed = true; },
     },
+    windows: { update: async (id: number, props: { focused?: boolean }) => { if (props.focused) calls.push(`focus ${id}`); return {}; } },
     scripting: { executeScript: async (details: { func: unknown; args?: unknown[]; world?: string }) => {
       const name = names.get(details.func) ?? 'unknown';
       calls.push(name + (details.world === 'MAIN' ? '@main' : ''));
@@ -1201,7 +1206,7 @@ test('copy run (gap 1): Duplicate landing on the copy is saved right there, with
   const result = await runPpCopy('g1', plan, true);
   assert.equal(result.status, 'done', result.reason);
   const between = calls.slice(calls.indexOf('follow') + 1, calls.indexOf('save@main'));
-  assert.ok(between.length && between.every(call => ['ready@main', 'outcome', 'fillCopy@main'].includes(call)), between.join(' '));
+  assert.ok(between.length && between.every(call => ['ready@main', 'outcome', 'fields@main', 'fillCopy@main', 'focus 7'].includes(call)), between.join(' '));
   assert.equal(calls.filter(call => call === 'follow').length, 1, 'the copy is never opened a second time');
   assert.deepEqual(result.readBack!.find(check => check.field === 'Only new record'), { field: 'Only new record', expected: '968', actual: '968', pass: true });
   assert.equal(result.rescue, undefined);
@@ -1504,6 +1509,10 @@ test('finish gate (R3): while the background holds the stopped row, only that ex
   assert.match((await finishPpCopy('v8', { ...held, plan: { ...held.plan, targetCode: '946' } }, true, undefined, true)).reason, not);
   // The held rescue itself passes this gate and goes on to the fresh list checks.
   assert.doesNotMatch((await finishPpCopy('v9', held, true, undefined, true)).reason, not);
+  // Leave no stopped row behind for later tests.
+  await startPpCopyBatch('v10', plans, true, undefined, stubCopy().copy);
+  await ppCopyBatchSettled();
+  assert.equal(ppCopyBatchStatus().rows.some(row => row.rescue), false);
 });
 
 test('copy card (R1, R4): a warning without a record id is red with no Finish; an unconfirmed Save says "may still be"', async t => {
@@ -1522,4 +1531,104 @@ test('copy card (R1, R4): a warning without a record id is red with no Finish; a
   await saved.until(() => /Record 968 may still be on the real source set 658/.test(saved.text()));
   assert.doesNotMatch(saved.text(), /is live/);
   assert.ok(saved.button('Finish this copy'));
+});
+
+// r2 live, record 976: the provider is ready about 5 s before the form's fields exist. Nothing is filled before both do.
+test('copy run (fields): fields that appear after the form is ready are waited for, then filled and saved once', async t => {
+  const items = [source(), listItem(42, 'AS>PP0042_Pen')];
+  const plan = planFor(items);
+  let asked = 0;
+  const { calls } = admin(t, items, { ...duplicateSteps(plan, 968),
+    fields: ({ args }: any) => { assert.equal(args, '968'); return ++asked < 4 ? { ok: false, reason: 'The form field general.attribute_set_id was found 0 time(s).' } : { ok: true, reason: '' }; } });
+  const result = await runPpCopy('x1', plan, true);
+  assert.equal(result.status, 'done', result.reason);
+  assert.equal(asked, 4);
+  assert.ok(calls.lastIndexOf('fields@main') < calls.indexOf('fillCopy@main'), 'filled only after the fields exist');
+  assert.equal(calls.filter(call => call === 'fillCopy@main').length, 1);
+  assert.equal(calls.filter(call => call === 'save@main').length, 1);
+});
+
+test('copy run (fields): fields that never appear stop with the red warning and Finish; nothing is filled or saved', async t => {
+  const items = [source(), listItem(42, 'AS>PP0042_Pen')];
+  const plan = planFor(items);
+  const { calls } = admin(t, items, { ...duplicateSteps(plan, 968),
+    fields: () => ({ ok: false, reason: 'The form field general.attribute_set_id was found 0 time(s).' }) });
+  const result = await runPpCopy('x2', plan, true);
+  assert.equal(result.status, 'failed');
+  assert.match(result.reason, /Stopped at step "save": The form fields of record 968 were not ready within 0 seconds \(The form field general\.attribute_set_id was found 0 time\(s\)\)\. Nothing was filled\./);
+  assert.match(result.reason, /record 968 \(a copy of PP661\) is on the REAL source set 658/);
+  assert.deepEqual(result.rescue, { plan, recordId: '968', setId: '1110' });
+  assert.equal(calls.includes('fillCopy@main') || calls.includes('save@main'), false);
+});
+
+test('finish run (fields): Finish waits for the fields too, and never fills or saves without them', async t => {
+  const items = [source(), copyRow(968)];
+  const rescue = rescueFor(items);
+  const { calls } = admin(t, items, {
+    follow: ({ go }) => { go(editAt(968)); return { ok: true, reason: '' }; },
+    ready: () => ({ stage: 'ready', identity: 'matching' }),
+    fields: () => ({ ok: false, reason: 'The form field general.option_title is not in the page yet.' }),
+  });
+  const result = await finishPpCopy('x3', rescue, true, undefined, true);
+  assert.equal(result.status, 'failed');
+  assert.match(result.reason, /were not ready .* Record 968 was not changed: it is still on the source set 658/);
+  assert.equal(calls.includes('fillCopy@main') || calls.includes('save@main'), false);
+});
+
+test('page step: the copy form fields are ready only when both components and their controls exist', async t => {
+  const edit = editAt(968);
+  const field = (index: string, extra: Record<string, unknown> = {}) => ({ index, dataScope: 'data.general.' + index, value: () => '', visible: () => true, disabled: () => false, ...extra });
+  const registry = (fields: Array<Record<string, unknown>>) => ({ require: (name: string) => name === 'uiRegistry'
+    ? { filter: (query: string) => fields.filter(item => query === 'index = ' + item.index) } : undefined });
+  const controls = '<select name="general[attribute_set_id][]" multiple></select><input name="general[option_title]">';
+  const both = [field('attribute_set_id', { inputName: 'general[attribute_set_id]' }), field('option_title')];
+  const cases: Array<[string, string, string, Record<string, unknown>, RegExp]> = [
+    ['other record', edit.replace('/968/', '/969/'), controls, registry(both), /not on record 968/],
+    ['no registry yet', edit, controls, {}, /registry is not available yet/],
+    ['provider ready, no fields (r2)', edit, '', registry([]), /general\.attribute_set_id was found 0 time\(s\)/],
+    ['title not built', edit, controls, registry([both[0]!]), /general\.option_title was found 0 time\(s\)/],
+    ['not visible', edit, controls, registry([field('attribute_set_id', { visible: () => false }), both[1]!]), /attribute_set_id is not visible yet/],
+    ['select not rendered yet', edit, '<input name="general[option_title]">', registry(both), /attribute_set_id is not in the page yet/],
+    ['disabled control', edit, '<select name="general[attribute_set_id][]"></select><input name="general[option_title]" disabled>', registry(both), /option_title is disabled/],
+  ];
+  for (const [name, url, html, extra, why] of cases) {
+    await t.test(name, async st => {
+      await onPage(st, url, `<!doctype html><body>${html}</body>`, extra);
+      const result = readPpCopyFields('968');
+      assert.equal(result.ok, false); assert.match(result.reason, why);
+    });
+  }
+  await t.test('ready', async st => {
+    await onPage(st, edit, `<!doctype html><body>${controls}</body>`, registry(both));
+    assert.deepEqual(readPpCopyFields('968'), { ok: true, reason: '' });
+  });
+});
+
+// Front tab: the form is built in 2 s; hidden: 15 s. A helper hidden after Duplicate comes back to the front before the waits.
+test('copy run (front): a helper tab hidden after Duplicate is made active and its window focused before the form wait and the fill', async t => {
+  const items = [source(), listItem(42, 'AS>PP0042_Pen')];
+  const plan = planFor(items);
+  const base = duplicateSteps(plan, 968);
+  const { calls, helper } = admin(t, items, { ...base, follow: (ctx: any) => { const done = base.follow(ctx); if (ctx.args.action === 'duplicate') helper.active = false; return done; } });
+  const result = await runPpCopy('y1', plan, true);
+  assert.equal(result.status, 'done', result.reason);
+  assert.equal(calls[calls.indexOf('create') + 1], 'focus 7', 'the new helper window is raised');
+  const after = calls.slice(calls.indexOf('follow'));
+  assert.ok(after.indexOf('front') !== -1 && after.indexOf('front') < after.indexOf('ready@main'), after.join(' '));
+  assert.ok(after.indexOf('focus 7') < after.indexOf('ready@main'));
+  assert.equal(after.filter(call => call === 'front').length, 1, 'only when it was hidden');
+  assert.ok(after.lastIndexOf('focus 7') < after.indexOf('fillCopy@main'));
+});
+
+test('finish run (front): Finish brings its helper to the front before the waits too', async t => {
+  const items = [source(), copyRow(968)];
+  const rescue = rescueFor(items);
+  const { calls, helper } = admin(t, items, {
+    follow: ({ go }) => { go(editAt(968)); helper.active = false; return { ok: true, reason: '' }; },
+    ready: () => ({ stage: 'ready', identity: 'matching' }),
+    fields: () => ({ ok: false, reason: 'not yet' }),
+  });
+  await finishPpCopy('y2', rescue, true, undefined, true);
+  const after = calls.slice(calls.indexOf('follow'));
+  assert.ok(after.indexOf('front') !== -1 && after.indexOf('front') < after.indexOf('ready@main'), after.join(' '));
 });
