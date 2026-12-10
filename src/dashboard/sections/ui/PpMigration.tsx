@@ -78,7 +78,8 @@ export function PpMigration({ onSend, sendNote = '' }: { onSend?: (rows: PpMigra
 
     const entries = magentoOk?.catalogue?.entries ?? null, readAt = magentoOk?.readAt ?? Date.now();
     const result = ppMigrationList({ index: index.rows, details,
-      magento: magentoOk ? { records: magentoOk.records ?? [], setCodes: magentoOk.catalogue?.setCodes ?? null, labels: !!entries } : null,
+      magento: magentoOk ? { records: magentoOk.records ?? [], setCodes: magentoOk.catalogue?.setCodes ?? null, labels: !!entries,
+        copySets: magentoOk.catalogue?.copySets ?? null } : null,
       snapshot: record => ppListSnapshot(record, entries, readAt), unread });
     if (!mounted.current) return;
     setLoaded({ list: result, notionAt: index.checkedAt, unread: unread.size,

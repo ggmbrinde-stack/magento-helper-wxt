@@ -271,7 +271,9 @@ export interface PpListResponse {
     /** PP codes named by any attribute set (`AS>PP0042_...`), from the same edit page; absent when not read. */
     setCodes?: string[];
     /** True when the attribute set names stopped at the read limit (5000), so later names were not read. */
-    setCodesCapped?: true };
+    setCodesCapped?: true;
+    /** Attribute set names made by Copy PP ("AS>PP<new>_<title> (PP<old>)"), from the same read; absent when not read. */
+    copySets?: string[] };
 }
 
 export interface PpFreshFormResponse {
@@ -412,6 +414,27 @@ export interface CopyPpResponse {
   /** What exists in Magento after this run, so a stopped copy says what to finish by hand. */
   created: { setId?: string; recordId?: string };
   readBack?: PpCopyCheck[];
+  /** Set when the copy exists on the source set and its Save was not confirmed: what "Finish this copy" may finish. */
+  rescue?: PpCopyRescue;
+  /** Duplicate was followed, the copy's id is unknown and no Save was confirmed: the shop warning, shown in red, with no Finish. */
+  shopWarning?: string;
+}
+/**
+ * A stopped copy: record `recordId` (Duplicate's copy) still on the source set, and the run's new set `setId`.
+ * `saved`: Save was pressed but not confirmed, so the copy may already be on the new set.
+ */
+export interface PpCopyRescue { plan: PpCopyPlan; recordId: string; setId: string; saved?: boolean }
+/**
+ * Finish a stopped copy: only the Save step, for that exact record, after the user's confirmation and
+ * a fresh list read proving the record is still the untouched copy on the source set. Never deletes.
+ */
+export interface FinishPpCopyRequest { type: 'FINISH_PP_COPY'; requestId: string; rescue: PpCopyRescue; confirm: boolean }
+export interface FinishPpCopyResponse {
+  source: 'magento-pp-copy-finish';
+  requestId: string;
+  status: 'off' | 'refused' | 'failed' | 'done';
+  reason: string;
+  readBack?: PpCopyCheck[];
 }
 /**
  * Copy the ticked PPs, one single copy after another, after one confirmation of the whole list. The
@@ -435,6 +458,10 @@ export interface PpCopyBatchRow {
   created: { setId?: string; recordId?: string };
   /** Pre-check problems; any problem in any row means nothing starts. */
   problems?: string[];
+  /** The copy is on the source set and its Save was not confirmed; the card offers "Finish this copy". */
+  rescue?: PpCopyRescue;
+  /** A copy may be on the source set and its id is unknown: the red warning, with no Finish. */
+  shopWarning?: string;
 }
 export interface CopyPpBatchResponse {
   source: 'magento-pp-copy-batch';

@@ -1,6 +1,6 @@
 import { h, Fragment } from 'preact';
 import { useEffect, useRef, useState } from 'preact/hooks';
-import type { CopyPpBatchResponse, PpCopyPlan, PpListResponse } from '../../../core/messages';
+import type { CopyPpBatchResponse, FinishPpCopyResponse, PpCopyPlan, PpCopyRescue, PpListResponse } from '../../../core/messages';
 import { PP_COPY_ENABLED } from '../../../shared/flags';
 import { isPpListResponse, ppListMatch } from '../../../entrypoints/background/ppList';
 import { ppBusinessCode } from '../../../page/features/pp-scan/protected';
@@ -101,8 +101,8 @@ export function PpCopyBatch({ ticked, onPreview, incoming, onReceived, enabled =
     const value = (event.currentTarget as HTMLInputElement).value;
     reset(); setRows(previous => previous.map((row, j) => j === i ? { ...row, [key]: value } : row));
   };
-  const readList = async (): Promise<PpListResponse | null> => {
-    const response: unknown = await chrome.runtime.sendMessage({ type: 'READ_PP_LIST', catalogue: false });
+  const readList = async (sets = false): Promise<PpListResponse | null> => {
+    const response: unknown = await chrome.runtime.sendMessage({ type: 'READ_PP_LIST', catalogue: sets });
     const reply = isPpListResponse(response) ? response : null;
     setList(reply);
     return reply;
@@ -134,14 +134,14 @@ export function PpCopyBatch({ ticked, onPreview, incoming, onReceived, enabled =
     if (locked || !rows.length || over || coded) return;
     setBusy(true); reset(); setBatch(null); setNote('Checking every row against a fresh Magento list.');
     try {
-      const reply = await readList();
+      const reply = await readList(true);
       // An empty title is filled from the source, shown in the summary before the confirmation.
       const filled = rows.map(row => {
         const match = !row.title.trim() && reply?.status === 'ok' && reply.records ? ppListMatch(reply.records, row.sourceCode) : null;
         return match?.status === 'one' ? { ...row, title: ppCopyPrefill(match.records[0]!) } : row;
       });
       setRows(filled);
-      const checked = ppCopyBatchPlan(reply, filled);
+      const checked = ppCopyBatchPlan(reply, filled, reply?.catalogue?.copySets ?? null);
       setProblems(checked.problems); setPlans(checked.plans ?? null);
       setNote(checked.plans ? 'Every row passed. Read the summary below.' : 'Blocked: fix the rows marked in the table. Nothing will start until every row passes.');
     } catch { setNote('The Magento list could not be read.'); }
@@ -228,7 +228,44 @@ export function PpCopyBatch({ ticked, onPreview, incoming, onReceived, enabled =
       <ul>{batch.rows.map((row, i) => <li key={`${i}-${row.sourceCode}`}>PP{row.sourceCode} to PP{row.targetCode}: {row.state === 'done'
         ? <>{`done, record ${row.created.recordId ?? '?'} on set ${row.created.setId ?? '?'} `}{running ? null
           : <button type="button" class="db-btn" onClick={() => setNote(onPreview(row.targetCode) || `Previewing PP${row.targetCode}.`)}>{`Preview PP${row.targetCode}`}</button>}</>
-        : row.state === 'failed' ? `failed. ${row.detail}` : row.state === 'unknown' ? row.detail : row.state === 'running' ? 'copying now' : row.problems?.length ? `blocked: ${row.problems.join(' ')}` : 'not started'}</li>)}</ul>
+        : row.state === 'failed' ? `failed. ${row.detail}` : row.state === 'unknown' ? row.detail : row.state === 'running' ? 'copying now' : row.problems?.length ? `blocked: ${row.problems.join(' ')}` : 'not started'}
+        {row.rescue && !running ? <PpCopyRescueBox rescue={row.rescue} enabled={enabled} locked={busy} />
+          : row.shopWarning && !running ? <p class="db-warn" role="alert"><strong>{row.shopWarning}</strong></p> : null}</li>)}</ul>
     </div> : null}
   </section>;
+}
+
+const isFinish = (value: unknown): value is FinishPpCopyResponse =>
+  !!value && (value as FinishPpCopyResponse).source === 'magento-pp-copy-finish' && typeof (value as FinishPpCopyResponse).reason === 'string';
+
+/**
+ * A copy that stopped after Duplicate is live on the real source set. Says so in red and offers to
+ * finish exactly that record (its Save step only), after the user's own tick; the background checks it all again.
+ */
+function PpCopyRescueBox({ rescue, enabled, locked }: { rescue: PpCopyRescue; enabled: boolean; locked: boolean }) {
+  const [ok, setOk] = useState(false), [busy, setBusy] = useState(false), [answer, setAnswer] = useState<FinishPpCopyResponse | null>(null);
+  const { plan, recordId, setId } = rescue;
+  const finish = async (): Promise<void> => {
+    if (!ok || busy || locked || !enabled) return;
+    setBusy(true);
+    const fail = (reason: string): FinishPpCopyResponse => ({ source: 'magento-pp-copy-finish', requestId: '', status: 'failed', reason });
+    try {
+      const reply: unknown = await chrome.runtime.sendMessage({ type: 'FINISH_PP_COPY', requestId: `finish-${Date.now()}`, rescue, confirm: true });
+      setAnswer(isFinish(reply) ? reply : fail(`Invalid reply. Check record ${recordId} in Magento before retrying.`));
+    } catch { setAnswer(fail(`Finishing did not answer. Check record ${recordId} in Magento before retrying.`)); }
+    finally { setBusy(false); setOk(false); }
+  };
+  const done = answer?.status === 'done';
+  return <div class={done ? 'db-note' : 'db-warn'} role={done ? 'status' : 'alert'}>
+    {done ? null : <>
+      <p><strong>{rescue.saved
+        ? `Record ${recordId} may still be on the real source set ${plan.baseSetId} (${plan.sourceLabel}): Save was pressed but Magento did not confirm it. If it is, its products show these options twice in the shop.`
+        : `Record ${recordId} is live on the real source set ${plan.baseSetId} (${plan.sourceLabel}): its products show these options twice in the shop.`}</strong></p>
+      <p>{`Finish this copy: record ${recordId} gets set ${setId} (${plan.setName}) and title ${plan.optionTitle}, then Magento's Save. Or delete record ${recordId} in Magento.`}</p>
+      <label class="db-pair"><input type="checkbox" checked={ok} disabled={busy || locked || !enabled} onChange={event => setOk(event.currentTarget.checked)} />{` Finish record ${recordId} as described.`}</label>
+      <div class="db-actions"><button type="button" class="db-btn db-btn--primary" disabled={!ok || busy || locked || !enabled} onClick={() => void finish()}>Finish this copy</button></div>
+    </>}
+    {busy ? <p role="status">{`Finishing record ${recordId}. Keep the Options Grid tab open.`}</p> : null}
+    {answer ? <p>{answer.reason}</p> : null}
+  </div>;
 }

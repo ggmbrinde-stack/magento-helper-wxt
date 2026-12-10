@@ -45,7 +45,7 @@ export async function goPpSetAdd(args: { readyWait: number }): Promise<PpCopyPag
  * The New Attribute Set form: refuse when a set for the new code already exists or the base set is
  * not the confirmed one, then fill Name and Based On and press Magento's own Save.
  */
-export async function fillPpSetForm(args: { setName: string; baseSetId: string; baseSetName: string; targetCode: string; readyWait: number }): Promise<PpCopyPageStep> {
+export async function fillPpSetForm(args: { setName: string; baseSetId: string; baseSetName: string; targetCode: string; sourceCode?: string; readyWait: number }): Promise<PpCopyPageStep> {
   const named = (value: unknown): boolean => {
     for (const hit of String(value ?? '').matchAll(/(?<![a-z])PP\s*[-_#.]?\s*0*(\d+)/gi)) if (hit[1] === '429' || hit[1] === '601') return true;
     return false;
@@ -69,6 +69,12 @@ export async function fillPpSetForm(args: { setName: string; baseSetId: string; 
   const options = Array.from(base.options);
   const clash = options.find(option => taken.test(plain(option.textContent)));
   if (clash) return { ok: false, reason: `An attribute set for PP${args.targetCode} already exists (${plain(clash.textContent).slice(0, 80)}). Nothing was created.` };
+  // A set named for an earlier copy of the same PP ("... (PP558)") means a copy already ran or stopped: never a second one.
+  const earlier = args.sourceCode ? options.find(option => {
+    const hit = / \(PP(\d{1,4})\)$/.exec(plain(option.textContent));
+    return !!hit && Number(hit[1]) === Number(args.sourceCode);
+  }) : undefined;
+  if (earlier) return { ok: false, reason: `A set from an earlier copy of PP${args.sourceCode} already exists (${plain(earlier.textContent).slice(0, 120)}). Finish or delete that copy first. Nothing was created.` };
   const wanted = options.find(option => option.value === args.baseSetId);
   if (!wanted) return { ok: false, reason: `Based On has no set ${args.baseSetId}. Nothing was created.` };
   if (plain(wanted.textContent) !== plain(args.baseSetName)) return { ok: false, reason: `Based On set ${args.baseSetId} is not named as confirmed. Nothing was created.` };
@@ -167,7 +173,11 @@ export async function followPpListAction(args: { action: 'duplicate' | 'edit'; e
  * not the PP_ title (REA 2026-12-09). Nothing is saved here; the read back is the proof that the
  * values reached Save.
  */
-export function fillPpCopyForm(args: { entityId: string; setId: string; optionTitle: string }): PpCopyPageStep & { filled: string[] } {
+/**
+ * `expect`: what Duplicate's untouched copy holds (the source set, the source title plus " - Copy"); any
+ * other value means this is not that copy, so nothing is filled. `setName`: the new set's name as offered.
+ */
+export function fillPpCopyForm(args: { entityId: string; setId: string; optionTitle: string; setName?: string; expect?: { setId: string; title: string } }): PpCopyPageStep & { filled: string[] } {
   const filled: string[] = [];
   const stop = (reason: string): PpCopyPageStep & { filled: string[] } => ({ ok: false, reason: reason + ' Nothing was saved.', filled });
   if (location.pathname.indexOf('/attributesetcustomoptions_id/' + args.entityId + '/') === -1) return stop(`The helper tab is not on record ${args.entityId}.`);
@@ -188,17 +198,28 @@ export function fillPpCopyForm(args: { entityId: string; setId: string; optionTi
   const sets = one('attribute_set_id'), title = one('option_title');
   for (const field of [sets, title]) if (typeof field === 'string') return stop(field);
   const setField = sets as Component, titleField = title as Component;
-  const flat: string[] = [];
+  if (args.expect) {
+    const now = setField.value!();
+    const ids = (Array.isArray(now) ? now : String(now ?? '').split(',')).map(id => String(id).trim()).filter(Boolean);
+    const named = String(titleField.value!() ?? '');
+    if (ids.length !== 1 || ids[0] !== args.expect.setId || named !== args.expect.title)
+      return stop(`Record ${args.entityId} is not the untouched copy (set ${ids.join(', ') || 'none'}, title "${named.slice(0, 80)}"). Not guessed.`);
+  }
+  const flat: string[] = [], labels: Record<string, string> = {};
   const walk = (list: unknown): void => {
     if (!Array.isArray(list)) return;
     for (const item of list) if (item && typeof item === 'object') {
-      const option = item as { value?: unknown; optgroup?: unknown };
-      if (Array.isArray(option.value)) walk(option.value); else if (option.value !== undefined) flat.push(String(option.value));
+      const option = item as { value?: unknown; label?: unknown; optgroup?: unknown };
+      if (Array.isArray(option.value)) walk(option.value);
+      else if (option.value !== undefined) { flat.push(String(option.value)); labels[String(option.value)] = String(option.label ?? ''); }
       walk(option.optgroup);
     }
   };
   walk(typeof setField.options === 'function' ? (setField.options as () => unknown)() : setField.options);
   if (flat.indexOf(args.setId) === -1) return stop(`The new attribute set ${args.setId} is not offered by the form yet.`);
+  const plainName = (value: string): string => value.replace(/\s+/g, ' ').trim();
+  if (args.setName !== undefined && plainName(labels[args.setId] ?? '') !== plainName(args.setName))
+    return stop(`Set ${args.setId} is not named "${args.setName.slice(0, 120)}".`);
   setField.value!([args.setId]);
   const nowSets = setField.value!();
   if (!Array.isArray(nowSets) || nowSets.length !== 1 || String(nowSets[0]) !== args.setId) return stop('The attribute set did not keep the new value.');

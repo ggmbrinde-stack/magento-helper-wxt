@@ -208,6 +208,9 @@ export function ppListReply(read: unknown): { status: 'ok'; total: number; items
 const FIELDS = ['option_title', 'attribute_set_id', 'option_type', 'is_required', 'sort_order', 'description', 'info_message',
   'placeholder', 'price', 'max_characters', 'allowed_extensions', 'translations', 'store_view'];
 
+/** A set name Copy PP makes: `AS>PP1000_Caneca (PP42)`. */
+export const PP_COPY_SET_NAME = /^AS>PP\d{4}_.* \(PP(\d{1,4})\)$/;
+
 /** `AS>PP0042_<title>` → `42`. Only a label that starts with `AS>PP` and four digits has a code. */
 export function ppListCode(label: unknown): string | null {
   const match = typeof label === 'string' ? /^AS>PP(\d{4})/.exec(label) : null;
@@ -266,9 +269,11 @@ export function ppListResponse(read: unknown, readAt: number, tabHost: string): 
   if (catalogue) {
     const entries = catalogue.state === 'ok' ? ppListCatalogue(catalogue.options) : null;
     const setCodes = Array.isArray(catalogue.sets) ? [...new Set(catalogue.sets.map(ppListCode).filter((code): code is string => !!code))] : undefined;
+    const copySets = Array.isArray(catalogue.sets) ? [...new Set(catalogue.sets.filter((name): name is string => typeof name === 'string' && PP_COPY_SET_NAME.test(name)))] : undefined;
     const entityId = typeof catalogue.entityId === 'string' && /^[1-9]\d{0,15}$/.test(catalogue.entityId) ? catalogue.entityId : undefined;
     response.catalogue = entries
-      ? { status: 'ok', reason: `${entries.length} technique labels read from record ${entityId}.`, entityId, entries, ...(setCodes ? { setCodes } : {}), ...(setCodes && catalogue.setsCapped === true ? { setCodesCapped: true } : {}) }
+      ? { status: 'ok', reason: `${entries.length} technique labels read from record ${entityId}.`, entityId, entries, ...(setCodes ? { setCodes } : {}), ...(setCodes && catalogue.setsCapped === true ? { setCodesCapped: true } : {}),
+        ...(copySets ? { copySets } : {}) }
       : { status: 'unavailable', ...(entityId ? { entityId } : {}), reason: catalogue.state === 'no-source' ? 'No PP record offered an edit page for the technique labels.'
         : catalogue.state === 'blocked' ? 'The edit page request for the technique labels was blocked before Magento answered.'
         : catalogue.state === 'http' ? 'The edit page for the technique labels did not load. Sign in to Magento, then retry.'
@@ -293,7 +298,8 @@ export function isPpListResponse(value: unknown): value is PpListResponse {
       (catalogue.entries === undefined || (Array.isArray(catalogue.entries) && catalogue.entries.every(entry => isRecord(entry) &&
         typeof entry.id === 'string' && /^\d{1,16}$/.test(entry.id) && typeof entry.label === 'string' && entry.label.length > 0 && entry.label.length <= 200))) &&
       (catalogue.setCodes === undefined || (Array.isArray(catalogue.setCodes) && catalogue.setCodes.every(code => typeof code === 'string' && /^[1-9]\d{0,3}$/.test(code)))) &&
-      (catalogue.setCodesCapped === undefined || catalogue.setCodesCapped === true)));
+      (catalogue.setCodesCapped === undefined || catalogue.setCodesCapped === true) &&
+      (catalogue.copySets === undefined || (Array.isArray(catalogue.copySets) && catalogue.copySets.every(name => typeof name === 'string' && PP_COPY_SET_NAME.test(name))))));
 }
 
 /** Exactly one record per code, or the code stops at "needs review". */

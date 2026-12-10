@@ -272,6 +272,16 @@ test('migration list (S1): a PP already copied shows where to, with no code and 
   assert.deepEqual(ppMigrationSendRows(list.rows, new Set([id(1), id(2)])).map(row => row.sourceCode), ['559']);
 });
 
+test('migration list (gap 3): a set a stopped copy left blocks that PP with its new code, and no code is suggested', () => {
+  const list = ppMigrationList({ index: [page(1, '558'), page(2, '559')], details: new Map([[id(1), detail(1)], [id(2), detail(2)]]),
+    magento: { records: [record('558', '700'), record('559', '701')], setCodes: ['990'], copySets: ['AS>PP0990_TESTE BOG (PP558)'] }, snapshot });
+  const [a, b] = list.rows;
+  assert.deepEqual([a!.unfinished, a!.suggested, ppSendBlock(a!), ppNoCodeReason(a!, true)], [['990'], null, 'Unfinished copy -> 990', 'Unfinished copy -> 990']);
+  assert.deepEqual([b!.unfinished, ppSendBlock(b!)], [[], '']);
+  assert.notEqual(b!.suggested, '990', 'the leftover set code is taken');
+  assert.deepEqual(ppMigrationSendRows(list.rows, new Set([id(1), id(2)])).map(row => row.sourceCode), ['559']);
+});
+
 test('migration list (N1, N2): no comparison without the labels; codes that are not digits sort last', () => {
   const index = [page(1, '558'), page(2, ''), page(3, '30')];
   const details = new Map([[id(1), detail(1)], [id(2), detail(2)], [id(3), detail(3)]]);

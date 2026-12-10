@@ -82,6 +82,10 @@ Current version: **0.2.1** (`package.json`, which also drives the manifest and t
   A batch (user decision 2026-12-09) runs the same single copy for each ticked PP, one after another,
   after one confirmation of the whole from-to list; every row is pre-checked first, and the batch
   stops at the first failure.
+  Magento's Duplicate saves the copy on the source set at once, so the copy is saved on the page
+  Duplicate opens. A stop before that Save shows a red warning, and "Finish this copy" (user decision
+  2026-12-10) may redo only the Save step on that exact stuck copy, after the user's confirmation and
+  a fresh check; it never deletes and never touches the source record.
   On in `experimental` (`PP_COPY_ENABLED = true`, user decision 2026-12-09, after live tests on
   throwaway codes passed); taking it to `main` needs the user's separate yes at release.
 - **Category tree:** keep the real `Default Category` root checked and enabled.

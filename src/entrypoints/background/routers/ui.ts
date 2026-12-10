@@ -14,7 +14,7 @@ import { selectAssociatedSkus } from '../../../page/features/assoc-bulk/page';
 import { isPpPreviewSender, isPpDraftScanResponse, ppPreviewTab, PP_PREVIEW_TAB_URLS } from '../ppPreview';
 import { readFreshForm, cancelFreshForm, freshFormState, checkPpConnection, applyPpPlan, savePpForm } from '../ppFreshForm';
 import { readPpList } from '../ppList';
-import { copyPpBatch, ppCopyBatchStatus } from '../ppCopy';
+import { copyPpBatch, finishPpCopy, ppCopyBatchStatus } from '../ppCopy';
 import {
   activatePpOptionsTab,
   ppEntityIdFromUrl,
@@ -61,6 +61,13 @@ export const handleUiMessage: LaneRouter = (message, ctx) => {
     if (!isPpPreviewSender(ctx)) ctx.sendResponse({ source: 'magento-pp-copy-batch', requestId, status: 'refused', reason: 'Open PP Preview in the extension dashboard.', rows: [] });
     else if (message.type === 'READ_PP_COPY_BATCH') ctx.sendResponse(ppCopyBatchStatus());
     else void copyPpBatch(requestId, message.plans, message.confirm, ctx.senderTabId).then(ctx.sendResponse);
+    return true;
+  }
+
+  if (message?.type === 'FINISH_PP_COPY') {
+    const requestId = typeof message.requestId === 'string' ? message.requestId.slice(0, 80) : '';
+    if (!isPpPreviewSender(ctx)) ctx.sendResponse({ source: 'magento-pp-copy-finish', requestId, status: 'refused', reason: 'Open PP Preview in the extension dashboard.' });
+    else void finishPpCopy(requestId, message.rescue, message.confirm, ctx.senderTabId).then(ctx.sendResponse);
     return true;
   }
 

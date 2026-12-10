@@ -6,8 +6,8 @@ import assert from 'node:assert/strict';
 import type { PpCopyPlan, PpListResponse } from '../src/core/messages';
 import type { PpListPage } from '../src/entrypoints/background/ppList';
 import { readPpListInPage } from '../src/entrypoints/background/ppList';
-import { PP_COPY_BATCH_CAP, PP_COPY_OFF_REASON, PP_TITLE_CODE_PROBLEM, ppCopiedTo, ppCopyBatchLost, ppCopyBatchPlan, ppCopyFromCode, ppCopyLeftovers, ppCopyMessageId, ppCopyNewRecord, ppCopyPlan, ppCopyPrefill, ppCopyReadBack, ppCopySamePlan, ppCopySetIds, ppTitleHasCode } from '../src/entrypoints/background/ppCopyPlan';
-import { copyPpBatch, runPpCopy, ppCopyBatchSettled, ppCopyBatchStatus, ppCopyTiming, startPpCopyBatch } from '../src/entrypoints/background/ppCopy';
+import { PP_COPY_BATCH_CAP, PP_COPY_OFF_REASON, PP_TITLE_CODE_PROBLEM, ppCopiedTo, ppCopyFinishCheck, ppCopyLeftoverSets, ppCopyBatchLost, ppCopyBatchPlan, ppCopyFromCode, ppCopyLeftovers, ppCopyMessageId, ppCopyNewRecord, ppCopyPlan, ppCopyPrefill, ppCopyReadBack, ppCopySamePlan, ppCopySetIds, ppTitleHasCode } from '../src/entrypoints/background/ppCopyPlan';
+import { copyPpBatch, finishPpCopy, runPpCopy, ppCopyBatchSettled, ppCopyBatchStatus, ppCopyTiming, startPpCopyBatch } from '../src/entrypoints/background/ppCopy';
 import { PpCopyBatch, ppCopyBatchTiming, ppCopyMerge, ppCopyMergeNote, ppCopyWithTicks } from '../src/dashboard/sections/ui/PpCopyBatch';
 import { h, options, render } from 'preact';
 import { PP_COPY_ENABLED } from '../src/shared/flags';
@@ -85,7 +85,7 @@ test('read back: pass and fail per field; leftovers say what exists', () => {
   assert.deepEqual(wrong.filter(check => !check.pass).map(check => check.field), ['Attribute set id']);
   const renamed = ppCopyReadBack(listOf([source(), { ...saved, translations: '{"option_title":{"1":"PP_Caneca nova"}}' }]).records!, plan, '968', '1110', src);
   assert.deepEqual(renamed.filter(check => !check.pass).map(check => check.field), ['Translations (kept from the source)']);
-  assert.match(ppCopyLeftovers({ setId: '1110', recordId: '968' }, plan), /attribute set 1110 .* record 968 was created; check whether it is still linked to the source set 658.* Nothing was undone/);
+  assert.match(ppCopyLeftovers({ setId: '1110', recordId: '968' }, plan), /attribute set 1110 .* record 968 \(a copy of PP661\) is on the REAL source set 658 \(AS>PP0661_Caneca\), so every product on that set shows these options twice in the shop\. Press "Finish this copy".* Nothing was undone/);
   assert.match(ppCopyLeftovers({}, plan), /Nothing was created/);
   assert.match(ppCopyLeftovers({ setId: '1110' }, plan, { duplicate: true, copyId: '969' }), /a copy of PP661 may have been created as record 969/);
 });
@@ -102,7 +102,7 @@ test('copy gate: off flag, confirm and plan are refused before any tab call', as
 });
 
 // A stubbed admin: one Options Grid tab, a helper tab whose address moves when a page step navigates.
-function admin(t: { after: (fn: () => void) => void }, items: Array<Record<string, unknown>>, steps: Record<string, (args: any) => unknown>) {
+function admin(t: { after: (fn: () => void) => void }, items: Array<Record<string, unknown>>, steps: Record<string, (args: any) => unknown>, opts: { stuck?: RegExp } = {}) {
   const globals = globalThis as Record<string, unknown>, old = globals.chrome;
   const grid = `${ADMIN}/toogas_attributesetcustomoptions/attributesetcustomoptions/index/key/${FAKE_KEY}/`;
   const helper = { url: '', loading: false, closed: false };
@@ -114,7 +114,7 @@ function admin(t: { after: (fn: () => void) => void }, items: Array<Record<strin
     tabs: {
       query: async () => [{ id: 3, url: grid, status: 'complete' }],
       create: async ({ url }: { url: string }) => { helper.url = url; calls.push('create'); return { id: 99 }; },
-      get: async () => { const status = helper.loading ? 'loading' : 'complete'; helper.loading = false; return { id: 99, url: helper.url, status }; },
+      get: async () => { const status = helper.loading || opts.stuck?.test(helper.url) ? 'loading' : 'complete'; helper.loading = false; return { id: 99, url: helper.url, status }; },
       update: async (_id: number, { url }: { url: string }) => { go(url); return {}; },
       remove: async () => { helper.closed = true; },
     },
@@ -125,8 +125,8 @@ function admin(t: { after: (fn: () => void) => void }, items: Array<Record<strin
       return [{ result: steps[name] ? steps[name]!({ args: details.args?.[0], go, items }) : { ok: true, reason: '' } }];
     } },
   };
-  ppCopyTiming.poll = 1; ppCopyTiming.wait = 300; ppCopyTiming.click = 40;
-  t.after(() => { globals.chrome = old; ppCopyTiming.poll = 150; ppCopyTiming.wait = 45_000; ppCopyTiming.click = 8_000; });
+  ppCopyTiming.poll = 1; ppCopyTiming.wait = 300; ppCopyTiming.click = 40; ppCopyTiming.form = 300;
+  t.after(() => { globals.chrome = old; ppCopyTiming.poll = 150; ppCopyTiming.wait = 45_000; ppCopyTiming.click = 8_000; ppCopyTiming.form = 120_000; });
   return { calls, helper, grid };
 }
 
@@ -159,6 +159,9 @@ test('copy run: an unclear Duplicate stops and names the set already created', a
   assert.deepEqual(result.created, { setId: '1110' });
   assert.match(result.reason, /step "duplicate": 2 new records/); assert.match(result.reason, /attribute set 1110 \(AS>PP0945_Caneca nova \(PP661\)\) was created/);
   assert.match(result.reason, /a copy of PP661 may have been created/);
+  assert.match(result.reason, /every product on that set shows these options twice in the shop: delete it, or move it to set 1110 by hand/);
+  assert.match(result.shopWarning ?? '', /^A copy of PP661 may be live on the real source set 658 \(AS>PP0661_Caneca\)/);
+  assert.equal(result.rescue, undefined);
   assert.equal(calls.includes('save@main'), false);
 });
 
@@ -168,7 +171,7 @@ test('copy run: set, Duplicate, relink and Save, then a passing read back', asyn
   const gridAt = `${ADMIN}/toogas_attributesetcustomoptions/attributesetcustomoptions/index/key/${FAKE_KEY}/`;
   const { calls, helper } = admin(t, items, {
     goSetAdd: ({ go }) => { go(`${ADMIN}/catalog/product_set/add/key/${FAKE_KEY}/`); return { ok: true, reason: 'add' }; },
-    fillSet: ({ go, args }) => { assert.deepEqual({ ...args, readyWait: 0 }, { setName: 'AS>PP0945_Caneca nova (PP661)', baseSetId: '658', baseSetName: 'AS>PP0661_Caneca', targetCode: '945', readyWait: 0 });
+    fillSet: ({ go, args }) => { assert.deepEqual({ ...args, readyWait: 0 }, { setName: 'AS>PP0945_Caneca nova (PP661)', baseSetId: '658', baseSetName: 'AS>PP0661_Caneca', targetCode: '945', sourceCode: '661', readyWait: 0 });
       go(`${ADMIN}/catalog/product_set/edit/id/1110/key/${FAKE_KEY}/`); return { ok: true, reason: '' }; },
     follow: ({ go, items: rows, args }) => {
       if (args.action === 'duplicate') { assert.equal(args.entityId, '661'); rows.push(listItem(968, 'AS>PP0661_Caneca', { attribute_set_id: ['658'], option_title: 'PP_Caneca - Copy', translations: LABELS })); go(gridAt); }
@@ -177,7 +180,7 @@ test('copy run: set, Duplicate, relink and Save, then a passing read back', asyn
     },
     outcome: () => ({ success: ['You saved the attribute set custom option 968'], errors: [] }),
     ready: () => ({ stage: 'ready', identity: 'matching' }),
-    fillCopy: ({ args }) => { assert.deepEqual(args, { entityId: '968', setId: '1110', optionTitle: 'PP_Caneca nova' }); return { ok: true, reason: '', filled: [] }; },
+    fillCopy: ({ args }) => { assert.deepEqual(args, { entityId: '968', setId: '1110', setName: plan.setName, optionTitle: 'PP_Caneca nova', expect: { setId: '658', title: 'PP_Caneca - Copy' } }); return { ok: true, reason: '', filled: [] }; },
     save: ({ go, items: rows, args }) => {
       assert.equal(args, '945');
       const index = rows.findIndex((row: Record<string, unknown>) => row.attributesetcustomoptions_id === '968');
@@ -440,6 +443,28 @@ test('page step: the copy form stops before Save when it cannot be filled safely
     await onPage(st, edit, '<!doctype html><body></body>', registry([sets, title]));
     assert.deepEqual(fillPpCopyForm(args), { ok: true, reason: '', filled: ['attribute set', 'title'] });
     assert.deepEqual(sets.value(), ['1110']); assert.equal(title.value(), 'PP_Caneca nova');
+  });  // The 2026-12-10 checks: only the untouched copy, and only a set offered under the planned name.
+  const guarded = { ...args, setName: 'AS>PP0945_Caneca nova (PP661)', expect: { setId: '658', title: 'PP_Caneca - Copy' } };
+  const offered = [{ value: '658', label: 'AS>PP0661_Caneca' }, { value: '1110', label: 'AS>PP0945_Caneca nova (PP661)' }];
+  for (const [name, set, named, labels, why] of [
+    ['moved copy', ['1110'], 'PP_Caneca - Copy', offered, /not the untouched copy \(set 1110/],
+    ['two sets', ['658', '1070'], 'PP_Caneca - Copy', offered, /not the untouched copy/],
+    ['renamed copy', ['658'], 'PP_Caneca', offered, /not the untouched copy .*title "PP_Caneca"/],
+    ['set named otherwise', ['658'], 'PP_Caneca - Copy', [offered[0], { value: '1110', label: 'AS>PP0945_Outro' }], /Set 1110 is not named "AS>PP0945_Caneca nova \(PP661\)"/],
+  ] as const) {
+    await t.test(name, async st => {
+      const sets = field('attribute_set_id', [...set], { options: labels }), title = field('option_title', named);
+      await onPage(st, edit, '<!doctype html><body></body>', registry([sets, title]));
+      const result = fillPpCopyForm(guarded);
+      assert.equal(result.ok, false); assert.match(result.reason, why);
+      assert.deepEqual([sets.value(), title.value()], [[...set], named], 'nothing was filled');
+    });
+  }
+  await t.test('guarded and filled', async st => {
+    const sets = field('attribute_set_id', ['658'], { options: offered }), title = field('option_title', 'PP_Caneca - Copy');
+    await onPage(st, edit, '<!doctype html><body></body>', registry([sets, title]));
+    assert.deepEqual(fillPpCopyForm(guarded), { ok: true, reason: '', filled: ['attribute set', 'title'] });
+    assert.deepEqual(sets.value(), ['1110']);
   });
 });
 
@@ -557,9 +582,12 @@ test('copy run: Duplicate landing on another record\'s edit page stops and names
   const { calls } = admin(t, items, duplicateSteps(plan, 970));
   const result = await runPpCopy('d2', plan, true);
   assert.equal(result.status, 'failed');
-  assert.match(result.reason, /step "duplicate": Magento opened record 970 after Duplicate, but the list shows 968 as new/);
+  assert.match(result.reason, /step "duplicate": Magento named record 968, but opened record 970 after Duplicate\. Not guessed/);
   assert.match(result.reason, /a copy of PP661 may have been created as record 970/);
   assert.deepEqual(result.created, { setId: '1110' });
+  assert.equal(result.rescue, undefined, 'no Finish for a record that is not surely the copy');
+  assert.match(result.reason, /may have been created as record 970 or 968/);
+  assert.match(result.shopWarning ?? '', /find "PP_Caneca - Copy" on set 658 \(record 970 or 968\) and delete it, or move it to set 1110 by hand/);
   assert.equal(calls.includes('fillCopy@main') || calls.includes('save@main'), false);
 });
 
@@ -791,8 +819,8 @@ async function panel(t: { after: (fn: () => void) => void }, answer: (type: stri
   const keys = ['window', 'document', 'Event', 'HTMLElement', 'Node'];
   for (const key of [...keys, 'chrome']) saved[key] = globals[key];
   for (const key of keys) globals[key] = dom.window[key];
-  const sent: string[] = [];
-  globals.chrome = { runtime: { sendMessage: async (message: { type: string }) => { sent.push(message.type); return answer(message.type); } } };
+  const sent: string[] = [], payloads: any[] = [];
+  globals.chrome = { runtime: { sendMessage: async (message: { type: string }) => { sent.push(message.type); payloads.push(message); return answer(message.type); } } };
   const root = dom.window.document.getElementById('root');
   ppCopyBatchTiming.poll = 5;
   // Effects run in the next task, as act() would, not on Preact's 35 ms fallback timer (jsdom has no
@@ -814,7 +842,7 @@ async function panel(t: { after: (fn: () => void) => void }, answer: (type: stri
   };
   // For the progress poll, which runs on its own timer: wait for the condition, bounded, never a fixed sleep.
   const until = async (done: () => boolean, ms = 2000) => { const end = Date.now() + ms; while (!done() && Date.now() < end) await flush(1); await flush(); assert.ok(done(), 'condition not reached in time'); };
-  return { root, sent, received, flush, field, type, button, show, until, text: () => root.textContent as string };
+  return { root, sent, payloads, received, flush, field, type, button, show, until, text: () => root.textContent as string };
 }
 
 test('batch panel: a reopened dashboard follows the running batch, and a lost status marks the row unknown (N1, N2)', async t => {
@@ -1159,4 +1187,339 @@ test('batch run (W1): a first row that failed before any write, with "Nothing wa
   await startPpCopyBatch('w3', batchPlans(['661', '945']), true, undefined, stop('Stopped at step "set": timeout. In Magento: a new attribute set (X) may have been created. Nothing was undone.'));
   await ppCopyBatchSettled();
   assert.match(ppCopyBatchStatus().reason, /Nothing was undone\.$/, 'a possible write is never called nothing');
+});
+
+// 2026-12-10 gap: Duplicate saves the copy on the SOURCE set at once; the run must Save it on the page Duplicate opened.
+const editAt = (id: number | string) => `${ADMIN}/toogas_attributesetcustomoptions/attributesetcustomoptions/edit/attributesetcustomoptions_id/${id}/key/${FAKE_KEY}/`;
+const gridAt = `${ADMIN}/toogas_attributesetcustomoptions/attributesetcustomoptions/index/key/${FAKE_KEY}/`;
+const copyRow = (id: number, extra: Record<string, unknown> = {}) => listItem(id, 'AS>PP0661_Caneca', { attribute_set_id: ['658'], option_title: 'PP_Caneca - Copy', translations: LABELS, ...extra });
+
+test('copy run (gap 1): Duplicate landing on the copy is saved right there, with no grid round trip and no second opening', async t => {
+  const items = [source(), listItem(42, 'AS>PP0042_Pen')];
+  const plan = planFor(items);
+  const { calls } = admin(t, items, duplicateSteps(plan, 968));
+  const result = await runPpCopy('g1', plan, true);
+  assert.equal(result.status, 'done', result.reason);
+  const between = calls.slice(calls.indexOf('follow') + 1, calls.indexOf('save@main'));
+  assert.ok(between.length && between.every(call => ['ready@main', 'outcome', 'fillCopy@main'].includes(call)), between.join(' '));
+  assert.equal(calls.filter(call => call === 'follow').length, 1, 'the copy is never opened a second time');
+  assert.deepEqual(result.readBack!.find(check => check.field === 'Only new record'), { field: 'Only new record', expected: '968', actual: '968', pass: true });
+  assert.equal(result.rescue, undefined);
+});
+
+test('copy run (gap 2): a copy page whose tab never reaches "complete" goes ahead once its form is ready', async t => {
+  const items = [source(), listItem(42, 'AS>PP0042_Pen')];
+  const plan = planFor(items);
+  let asked = 0;
+  const steps = { ...duplicateSteps(plan, 968), ready: () => ++asked < 3 ? { stage: 'document-loading', identity: 'unknown' } : { stage: 'ready', identity: 'matching' } };
+  const { calls } = admin(t, items, steps, { stuck: /attributesetcustomoptions_id\/968\// });
+  const result = await runPpCopy('g2', plan, true);
+  assert.equal(result.status, 'done', result.reason);
+  assert.ok(asked >= 3, 'the form was asked until it was ready');
+  assert.equal(calls.filter(call => call === 'save@main').length, 1);
+});
+
+test('copy run (gap 3): a form that never gets ready stops after Duplicate, says plainly where the copy is and offers Finish', async t => {
+  const items = [source(), listItem(42, 'AS>PP0042_Pen')];
+  const plan = planFor(items);
+  const { calls } = admin(t, items, { ...duplicateSteps(plan, 968), ready: () => ({ stage: 'document-loading', identity: 'unknown' }) }, { stuck: /attributesetcustomoptions_id\/968\// });
+  const result = await runPpCopy('g3', plan, true);
+  assert.equal(result.status, 'failed');
+  assert.deepEqual(result.steps.map(step => step.state), ['done', 'done', 'failed', 'not-run', 'not-run']);
+  assert.match(result.reason, /Stopped at step "duplicate": The form of record 968 was not ready within 0 seconds\./);
+  assert.match(result.reason, /record 968 \(a copy of PP661\) is on the REAL source set 658 \(AS>PP0661_Caneca\), so every product on that set shows these options twice in the shop\. Press "Finish this copy" to move it to set 1110, or delete record 968 in Magento now/);
+  assert.deepEqual(result.rescue, { plan, recordId: '968', setId: '1110' });
+  assert.deepEqual(result.created, { setId: '1110', recordId: '968' });
+  assert.equal(calls.includes('fillCopy@main') || calls.includes('save@main'), false);
+});
+
+test('copy run (gap 3): a form that is not the untouched copy is neither filled nor saved', async t => {
+  const items = [source(), listItem(42, 'AS>PP0042_Pen')];
+  const plan = planFor(items);
+  const { calls } = admin(t, items, { ...duplicateSteps(plan, 968),
+    fillCopy: () => ({ ok: false, reason: 'Record 968 is not the untouched copy (set 1110, title "PP_X"). Not guessed. Nothing was saved.', filled: [] }) });
+  const result = await runPpCopy('g4', plan, true);
+  assert.equal(result.status, 'failed');
+  assert.match(result.reason, /Stopped at step "save": Record 968 is not the untouched copy/);
+  assert.equal(calls.includes('save@main'), false);
+  assert.deepEqual(result.rescue, { plan, recordId: '968', setId: '1110' }, 'Finish checks the record again before anything');
+});
+
+test('copy run (gap 3): a Save Magento does not confirm says so and still offers Finish', async t => {
+  const items = [source(), listItem(42, 'AS>PP0042_Pen')];
+  const plan = planFor(items);
+  let pressed = false;
+  const base = duplicateSteps(plan, 968);
+  admin(t, items, { ...base, save: (ctx: any) => { pressed = true; return base.save(ctx); },
+    outcome: () => pressed ? { success: [], errors: [] } : { success: ['You saved the attribute set custom option 968'], errors: [] } });
+  const result = await runPpCopy('g5', plan, true);
+  assert.equal(result.status, 'failed');
+  assert.match(result.reason, /Stopped at step "save": Magento did not confirm saving record 968\./);
+  assert.match(result.reason, /record 968 was created and Save was pressed, but Magento did not confirm it/);
+  assert.deepEqual(result.rescue, { plan, recordId: '968', setId: '1110', saved: true });
+  assert.equal(result.shopWarning, undefined, 'the rescue box says it');
+});
+
+test('batch run (gap 3): the row that stopped after Duplicate keeps its rescue for the card', async t => {
+  listTab(t, batchItems());
+  const plans = batchPlans(['661', '945']);
+  const rescue = { plan: plans[0]!, recordId: '968', setId: '1110' };
+  const copy = (async (id: string) => ({ source: 'magento-pp-copy', requestId: id, status: 'failed', reason: 'Stopped at step "duplicate": ...', steps: [],
+    created: { setId: '1110', recordId: '968' }, rescue })) as typeof runPpCopy;
+  await startPpCopyBatch('g6', plans, true, undefined, copy);
+  await ppCopyBatchSettled();
+  assert.deepEqual(ppCopyBatchStatus().rows[0]!.rescue, rescue);
+  assert.match(ppCopyBatchStatus().reason, /Nothing was undone\.$/);
+});
+
+test('leftover set (gap 3): a set named for a copy of the same PP with no record refuses a new copy', () => {
+  const records = listOf([...batchItems(), listItem(970, 'AS>PP1000_Pen novo (PP70)', { attribute_set_id: ['1970'], option_title: 'PP_Pen novo' })]);
+  const names = ['AS>PP0661_Caneca', 'AS>PP0990_TESTE BOG Helper Save (PP661)', 'AS>PP1000_Pen novo (PP70)', 'AS>PP0991_X (PP6610)'];
+  assert.deepEqual(ppCopyLeftoverSets(records.records!, names, '661'), ['AS>PP0990_TESTE BOG Helper Save (PP661)']);
+  assert.deepEqual(ppCopyLeftoverSets(records.records!, names, '70'), [], 'a set with its record is a finished copy (refused as already copied)');
+  assert.deepEqual(ppCopyLeftoverSets(records.records!, null, '661'), []);
+  const refused = ppCopyPlan(records, '661', '945', 'Caneca nova', names);
+  assert.equal(refused.plan, undefined);
+  assert.ok(refused.problems.includes('Refused: set "AS>PP0990_TESTE BOG Helper Save (PP661)" is left from a stopped copy of PP661 and has no record. Finish that copy or delete the set first.'));
+  assert.ok(ppCopyPlan(records, '661', '945', 'Caneca nova').plan, 'without the set names the record checks alone decide');
+});
+
+test('leftover set (gap 3): the batch pre-check reads the set names and refuses before any row starts', async t => {
+  const globals = globalThis as Record<string, unknown>, old = globals.chrome;
+  globals.chrome = { tabs: { query: async () => [{ id: 3, url: gridAt, status: 'complete' }] },
+    scripting: { executeScript: async (details: { args?: Array<{ catalogue?: boolean }> }) => [{ result: details.args?.[0]?.catalogue
+      ? { ...listRead([okPage(batchItems())]), catalogue: { state: 'ok', entityId: '661', options: [{ value: '12', label: 'Laser' }], sets: ['AS>PP0661_Caneca', 'AS>PP0990_TESTE (PP661)'] } }
+      : listRead([okPage(batchItems())]) }] } };
+  t.after(() => { globals.chrome = old; });
+  const stub = stubCopy();
+  const answer = await startPpCopyBatch('g7', batchPlans(['661', '945']), true, undefined, stub.copy);
+  assert.equal(answer.status, 'refused');
+  assert.match(answer.rows[0]!.problems!.join(' '), /"AS>PP0990_TESTE \(PP661\)" is left from a stopped copy of PP661/);
+  assert.deepEqual(stub.log, [], 'no row started');
+});
+
+test('leftover set (gap 3): the Add Set form refuses when a set from an earlier copy of the same PP exists', async t => {
+  const html = (options: string) => `<!doctype html><body><form id="set-prop-form"><input name="attribute_set_name"><select name="skeleton_set">${options}</select></form><button data-ui-id="page-actions-toolbar-save-button">Save</button></body>`;
+  const dom = await magentoPage(`${ADMIN}/catalog/product_set/add/key/${FAKE_KEY}/`, html('<option value="658">AS&gt;PP0661_Caneca</option><option value="1117">AS&gt;PP0990_TESTE (PP661)</option>'), true);
+  let pressed = 0; dom.window.document.querySelector('button').addEventListener('click', () => pressed++);
+  t.after(() => dom.window.close());
+  const args = { setName: 'AS>PP0945_Caneca nova (PP661)', baseSetId: '658', baseSetName: 'AS>PP0661_Caneca', targetCode: '945', sourceCode: '661', readyWait: 200 };
+  const result = await inPage(dom, () => fillPpSetForm(args));
+  assert.equal(result.ok, false);
+  assert.match(result.reason, /A set from an earlier copy of PP661 already exists \(AS>PP0990_TESTE \(PP661\)\)\. Finish or delete that copy first\. Nothing was created\./);
+  assert.equal(pressed, 0);
+});
+
+// "Finish this copy": the Save step only, for that exact record, after every check.
+const rescueFor = (items: Array<Record<string, unknown>>) => ({ plan: planFor(items.filter(item => item.attributesetcustomoptions_id !== '968' && item.attributesetcustomoptions_id !== 968)), recordId: '968', setId: '1110' });
+
+test('finish gates: off, no confirmation, a broken rescue and a running copy are refused before any tab call', async t => {
+  const items = [source(), copyRow(968)];
+  const rescue = rescueFor(items);
+  const globals = globalThis as Record<string, unknown>, old = globals.chrome;
+  let touched = 0;
+  globals.chrome = new Proxy({}, { get: () => { touched++; return undefined; } });
+  try {
+    assert.equal((await finishPpCopy('f0', rescue, true, undefined, false)).status, 'off');
+    assert.match((await finishPpCopy('f1', rescue, false, undefined, true)).reason, /needs your confirmation/);
+    assert.match((await finishPpCopy('f2', { ...rescue, recordId: '96x' }, true, undefined, true)).reason, /not complete/);
+    assert.match((await finishPpCopy('f3', { recordId: '968', setId: '1110' }, true, undefined, true)).reason, /not complete/);
+  } finally { globals.chrome = old; }
+  assert.equal(touched, 0);
+  listTab(t, batchItems());
+  const stub = stubCopy({}, [1]);
+  await startPpCopyBatch('f4', batchPlans(['661', '945']), true, undefined, stub.copy);
+  assert.match((await finishPpCopy('f5', rescue, true, undefined, true)).reason, /Another copy is running/);
+  stub.release(1); await ppCopyBatchSettled();
+});
+
+test('finish check: every way the record is not the untouched copy on the source set is refused', () => {
+  const items = [source(), copyRow(968), pen(70, '70')];
+  const rescue = rescueFor(items);
+  const check = (rows: Array<Record<string, unknown>>, change: Partial<typeof rescue> = {}) => ppCopyFinishCheck(listOf(rows), { ...rescue, ...change }).problems.join(' ');
+  assert.equal(check(items), '');
+  assert.match(check([source(), pen(70, '70')]), /Record 968 is not in the Options Grid any more/);
+  assert.match(check([source(), copyRow(968, { attribute_set_name: rescue.plan.setName, attribute_set_id: ['1110'] }), pen(70, '70')]), /already on the new set/);
+  assert.match(check([source(), listItem(968, 'AS>PP0070_Pen 70', { attribute_set_id: ['1070'], option_title: 'PP_Caneca - Copy' })]), /no longer on the source set 658/);
+  assert.match(check([source(), copyRow(968, { attribute_set_id: ['658', '1070'] })]), /no longer on the source set 658 alone/);
+  assert.match(check([source(), copyRow(968, { option_title: 'PP_Caneca' })]), /does not carry the source title plus " - Copy"/);
+  assert.match(check(items, { recordId: '661' }), /record 661 is the source record/);
+  assert.match(check([listItem(661, 'AS>PP0661_Caneca', { attribute_set_id: ['658'], option_title: 'PP_Outro' }), copyRow(968)]), /source record 661 is not as confirmed/);
+  assert.match(check([...items, listItem(971, 'AS>PP0070_Pen 70', { attribute_set_id: ['1110'] })]), /Set 1110 already has record 971/);
+  assert.match(check([...items, listItem(972, 'AS>PP0945_Outro')]), /PP945 already has a Magento record \(972\)/);
+  assert.match(check(items, { plan: { ...rescue.plan, targetCode: '429' } }), /PP429 is protected/);
+  assert.match(ppCopyFinishCheck(null, rescue).problems.join(' '), /Read the Magento list first/);
+});
+
+test('finish run: opens only that record, checks its form, presses Save once, reads back; nothing else is written', async t => {
+  const items = [source(), copyRow(968), listItem(42, 'AS>PP0042_Pen')];
+  const rescue = rescueFor(items);
+  const actions: string[] = [];
+  const { calls, helper } = admin(t, items, {
+    follow: ({ go, args }) => { actions.push(`${args.action} ${args.entityId}`); go(editAt(968)); return { ok: true, reason: '' }; },
+    ready: () => ({ stage: 'ready', identity: 'matching' }),
+    fillCopy: ({ args }) => { assert.deepEqual(args, { entityId: '968', setId: '1110', setName: rescue.plan.setName, optionTitle: rescue.plan.optionTitle, expect: { setId: '658', title: 'PP_Caneca - Copy' } }); return { ok: true, reason: '', filled: [] }; },
+    save: ({ go, items: rows }) => {
+      const index = rows.findIndex((row: Record<string, unknown>) => row.attributesetcustomoptions_id === '968' || row.attributesetcustomoptions_id === 968);
+      rows[index] = { ...rows[index], attribute_set_name: rescue.plan.setName, attribute_set_id: ['1110'], option_title: rescue.plan.optionTitle };
+      go(gridAt); return { clicked: true, label: 'Save', reason: '' };
+    },
+    outcome: () => ({ success: ['You saved the attribute set custom option 968'], errors: [] }),
+  });
+  const result = await finishPpCopy('f6', rescue, true, undefined, true);
+  assert.equal(result.status, 'done', result.reason);
+  assert.match(result.reason, /Finished: record 968 is PP945 on set 1110\. Set 658 has only its own record again\./);
+  assert.equal(result.readBack!.every(check => check.pass), true, JSON.stringify(result.readBack!.filter(check => !check.pass)));
+  assert.deepEqual(actions, ['edit 968'], 'no Duplicate, only the copy is opened');
+  assert.equal(calls.filter(call => call === 'save@main').length, 1);
+  assert.equal(calls.some(call => call === 'goSetAdd@main' || call === 'fillSet@main'), false, 'no new set');
+  assert.equal(helper.closed, true);
+});
+
+test('finish run: a form that is not the untouched copy is not saved, and the answer says the record is still on the source set', async t => {
+  const items = [source(), copyRow(968)];
+  const rescue = rescueFor(items);
+  const { calls } = admin(t, items, {
+    follow: ({ go }) => { go(editAt(968)); return { ok: true, reason: '' }; },
+    ready: () => ({ stage: 'ready', identity: 'matching' }),
+    fillCopy: () => ({ ok: false, reason: 'Set 1110 is not named "AS>PP0945_Caneca nova (PP661)". Nothing was saved.', filled: [] }),
+  });
+  const result = await finishPpCopy('f7', rescue, true, undefined, true);
+  assert.equal(result.status, 'failed');
+  assert.match(result.reason, /Set 1110 is not named .* Record 968 was not changed: it is still on the source set 658, so its options still show twice in the shop/);
+  assert.equal(calls.includes('save@main'), false);
+});
+
+test('copy card (gap 3): a stopped copy shows in red where it is, and Finish is sent only after the tick', async t => {
+  const plans = batchPlans(['661', '945']);
+  const rescue = { plan: plans[0]!, recordId: '968', setId: '1110' };
+  const ui = await panel(t, type => type === 'READ_PP_COPY_BATCH'
+    ? { source: 'magento-pp-copy-batch', requestId: 'b', status: 'failed', reason: 'Stopped at row 1 of 1 (PP661 to PP945). Nothing was undone.',
+      rows: [{ sourceCode: '661', targetCode: '945', state: 'failed', detail: 'Stopped at step "duplicate": ...', created: { setId: '1110', recordId: '968' }, rescue }] }
+    : type === 'FINISH_PP_COPY' ? { source: 'magento-pp-copy-finish', requestId: 'x', status: 'done', reason: 'Finished: record 968 is PP945 on set 1110.' } : null);
+  await ui.show([]);
+  await ui.until(() => /Record 968 is live on the real source set 658/.test(ui.text()));
+  assert.ok(ui.root.querySelector('.db-warn[role="alert"] strong'), 'said in red, as an alert');
+  assert.equal(ui.button('Finish this copy').disabled, true);
+  ui.root.querySelector('.db-warn label.db-pair input').click(); await ui.flush();
+  ui.button('Finish this copy').click();
+  await ui.until(() => /Finished: record 968/.test(ui.text()));
+  const sent = ui.payloads.filter(message => message.type === 'FINISH_PP_COPY');
+  assert.equal(sent.length, 1);
+  assert.deepEqual([sent[0].rescue, sent[0].confirm], [rescue, true]);
+  assert.equal(ui.button('Finish this copy'), undefined, 'done: no second Finish');
+});
+
+test('copy card (gap 3): Finish stays off while copying is switched off', async t => {
+  const plans = batchPlans(['661', '945']);
+  const rescue = { plan: plans[0]!, recordId: '968', setId: '1110' };
+  const ui = await panel(t, type => type === 'READ_PP_COPY_BATCH'
+    ? { source: 'magento-pp-copy-batch', requestId: 'b', status: 'failed', reason: 'Stopped.', rows: [{ sourceCode: '661', targetCode: '945', state: 'failed', detail: '', created: {}, rescue }] } : null);
+  await ui.show([], undefined, { enabled: false });
+  await ui.until(() => /Record 968 is live/.test(ui.text()));
+  assert.equal(ui.root.querySelector('.db-warn label.db-pair input').disabled, true);
+  assert.equal(ui.button('Finish this copy').disabled, true);
+});
+
+test('copy card (gap 3): Check reads the set names and blocks a PP whose earlier copy stopped', async t => {
+  const list = { ...listOf(batchItems()), catalogue: { status: 'ok', reason: 'ok', entityId: '661', entries: [{ id: '12', label: 'Laser' }], copySets: ['AS>PP0990_TESTE (PP661)'] } };
+  const ui = await panel(t, type => type === 'READ_PP_LIST' ? list : null);
+  await ui.show(['661']);
+  ui.type('New code for PP661', '945'); await ui.flush();
+  ui.button('Check the rows').click();
+  await ui.until(() => /Blocked: fix the rows/.test(ui.text()));
+  assert.match(ui.text(), /set "AS>PP0990_TESTE \(PP661\)" is left from a stopped copy of PP661/);
+  assert.equal(ui.payloads.find(message => message.type === 'READ_PP_LIST').catalogue, true, 'Check asks for the set names');
+});
+
+// Review R1, R2: the copy's id is unknown, so the red warning comes without Finish; an old record is never named.
+test('copy run (R1): Duplicate that never opens a page gives the red shop warning and no Finish', async t => {
+  const items = [source(), listItem(42, 'AS>PP0042_Pen')];
+  const plan = planFor(items);
+  const base = duplicateSteps(plan, 968);
+  const { calls } = admin(t, items, { ...base, follow: () => ({ ok: true, reason: '' }) });
+  const result = await runPpCopy('v1', plan, true);
+  assert.equal(result.status, 'failed');
+  assert.match(result.reason, /Stopped at step "duplicate": Magento did not open a page after Duplicate in time\./);
+  assert.match(result.reason, /may have been created: check the Options Grid .* shows these options twice in the shop/);
+  assert.equal(result.shopWarning, 'A copy of PP661 may be live on the real source set 658 (AS>PP0661_Caneca): its products may show these options twice in the shop. '
+    + 'In the Options Grid, find "PP_Caneca - Copy" on set 658 and delete it, or move it to set 1110 by hand.');
+  assert.equal(result.rescue, undefined);
+  assert.equal(calls.includes('fillCopy@main') || calls.includes('save@main'), false);
+});
+
+test('copy run (R2): Duplicate landing on a record that existed before never names it as the copy', async t => {
+  const items = [source(), listItem(42, 'AS>PP0042_Pen')];
+  const plan = planFor(items);
+  const { calls } = admin(t, items, duplicateSteps(plan, 661));
+  const result = await runPpCopy('v2', plan, true);
+  assert.equal(result.status, 'failed');
+  assert.match(result.reason, /Magento opened record 661 after Duplicate, but that record existed before\. Not guessed\./);
+  assert.doesNotMatch(result.reason, /as record 661|record 661 \(a copy/);
+  assert.doesNotMatch(result.shopWarning ?? '', /661\)? and delete|\(record 661/);
+  assert.match(result.shopWarning ?? '', /may be live on the real source set 658/);
+  assert.equal(result.rescue, undefined);
+  assert.deepEqual(result.created, { setId: '1110' });
+  assert.equal(calls.includes('fillCopy@main') || calls.includes('save@main'), false);
+});
+
+test('batch run (R1): the row keeps the shop warning for the card', async t => {
+  listTab(t, batchItems());
+  const plans = batchPlans(['661', '945']);
+  const copy = (async (id: string) => ({ source: 'magento-pp-copy', requestId: id, status: 'failed', reason: 'Stopped.', steps: [],
+    created: { setId: '1110' }, shopWarning: 'A copy of PP661 may be live.' })) as typeof runPpCopy;
+  await startPpCopyBatch('v3', plans, true, undefined, copy);
+  await ppCopyBatchSettled();
+  assert.equal(ppCopyBatchStatus().rows[0]!.shopWarning, 'A copy of PP661 may be live.');
+  assert.equal(ppCopyBatchStatus().rows[0]!.rescue, undefined);
+});
+
+test('finish check (R3): a plan Copy PP would not make from its codes and title is refused', () => {
+  const items = [source(), copyRow(968), pen(70, '70')];
+  const rescue = rescueFor(items);
+  const refused = (plan: Partial<typeof rescue.plan>) => ppCopyFinishCheck(listOf(items), { ...rescue, plan: { ...rescue.plan, ...plan } }).problems.join(' ');
+  const why = /Refused: this copy plan is not what Copy PP makes from its codes and title/;
+  assert.equal(refused({}), '');
+  assert.match(refused({ setName: 'AS>PP0945_Outra' }), why);
+  assert.match(refused({ setName: 'AS>PP0070_Pen 70' }), why, 'never an existing set of another PP');
+  assert.match(refused({ optionTitle: 'PP_Outro' }), why);
+  assert.match(refused({ title: '661 Caneca', setName: 'AS>PP0945_661 Caneca (PP661)', optionTitle: 'PP_661 Caneca' }), why, 'the title rule');
+  assert.match(refused({ title: ' Caneca nova ' }), why);
+  assert.match(refused({ targetCode: '0945' }), why);
+  assert.match(refused({ targetCode: '661' }), why);
+});
+
+test('finish gate (R3): while the background holds the stopped row, only that exact rescue is finished', async t => {
+  listTab(t, batchItems());
+  const plans = batchPlans(['661', '945']);
+  const held = { plan: plans[0]!, recordId: '968', setId: '1110' };
+  const copy = (async (id: string) => ({ source: 'magento-pp-copy', requestId: id, status: 'failed', reason: 'Stopped.', steps: [],
+    created: { setId: '1110', recordId: '968' }, rescue: held })) as typeof runPpCopy;
+  await startPpCopyBatch('v4', plans, true, undefined, copy);
+  await ppCopyBatchSettled();
+  const not = /Refused: this is not the copy the last run stopped on/;
+  assert.match((await finishPpCopy('v5', { ...held, recordId: '969' }, true, undefined, true)).reason, not);
+  assert.match((await finishPpCopy('v6', { ...held, setId: '1111' }, true, undefined, true)).reason, not);
+  assert.match((await finishPpCopy('v7', { ...held, plan: { ...held.plan, sourceRecordId: '42' } }, true, undefined, true)).reason, not);
+  assert.match((await finishPpCopy('v8', { ...held, plan: { ...held.plan, targetCode: '946' } }, true, undefined, true)).reason, not);
+  // The held rescue itself passes this gate and goes on to the fresh list checks.
+  assert.doesNotMatch((await finishPpCopy('v9', held, true, undefined, true)).reason, not);
+});
+
+test('copy card (R1, R4): a warning without a record id is red with no Finish; an unconfirmed Save says "may still be"', async t => {
+  const plans = batchPlans(['661', '945']);
+  const ui = await panel(t, type => type === 'READ_PP_COPY_BATCH'
+    ? { source: 'magento-pp-copy-batch', requestId: 'b', status: 'failed', reason: 'Stopped.', rows: [
+      { sourceCode: '661', targetCode: '945', state: 'failed', detail: 'Stopped.', created: { setId: '1110' }, shopWarning: 'A copy of PP661 may be live on the real source set 658.' }] } : null);
+  await ui.show([]);
+  await ui.until(() => /may be live on the real source set 658/.test(ui.text()));
+  assert.ok(ui.root.querySelector('.db-warn[role="alert"] strong'));
+  assert.equal(ui.button('Finish this copy'), undefined);
+  const saved = await panel(t, type => type === 'READ_PP_COPY_BATCH'
+    ? { source: 'magento-pp-copy-batch', requestId: 'b', status: 'failed', reason: 'Stopped.', rows: [
+      { sourceCode: '661', targetCode: '945', state: 'failed', detail: '', created: { setId: '1110', recordId: '968' }, rescue: { plan: plans[0], recordId: '968', setId: '1110', saved: true } }] } : null);
+  await saved.show([]);
+  await saved.until(() => /Record 968 may still be on the real source set 658/.test(saved.text()));
+  assert.doesNotMatch(saved.text(), /is live/);
+  assert.ok(saved.button('Finish this copy'));
 });

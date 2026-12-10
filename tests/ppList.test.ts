@@ -201,6 +201,12 @@ test('page read: the attribute set names in the same edit page give the codes th
   assert.equal(isPpListResponse({ ...response, catalogue: { ...response.catalogue, setCodes: ['0042'] } }), false, 'codes are plain numbers');
   // Without the field the catalogue carries no `sets` at all: the first page read test pins that shape.
   assert.equal(response.catalogue?.setCodesCapped, undefined);
+  assert.deepEqual(response.catalogue?.copySets, [], 'no set made by Copy PP');
+  // Copy PP set names travel as they are, so the card and the Migration list see a set a stopped copy left.
+  const named = respond({ ...result, catalogue: { ...result.catalogue!, sets: [...result.catalogue!.sets!, 'AS>PP0990_TESTE BOG (PP558)', 'AS>PP0990_TESTE BOG (PP558)'] } } as typeof result, 1);
+  assert.deepEqual(named.catalogue?.copySets, ['AS>PP0990_TESTE BOG (PP558)']);
+  assert.ok(isPpListResponse(named));
+  assert.equal(isPpListResponse({ ...named, catalogue: { ...named.catalogue!, copySets: ['Default'] } }), false, 'only Copy PP set names');
 });
 
 test('page read: more than 5000 attribute set names are cut at 5000 and the reply says so', async t => {

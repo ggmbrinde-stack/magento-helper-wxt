@@ -1,8 +1,8 @@
 import type { PpListRecord, ScanPpDraftResponse } from '../../../core/messages';
 import type { PpCatalogDefinition, PpCatalogIndexRow, PpMigrationDetail } from '../../../shared/ppCatalog';
 import { PROTECTED_PP_CODE_LIST, ppBusinessCode } from '../../../page/features/pp-scan/protected';
-import { ppListMatch, ppListProtected } from '../../../entrypoints/background/ppList';
-import { ppCopiedTo } from '../../../entrypoints/background/ppCopyPlan';
+import { ppListCode, ppListMatch, ppListProtected } from '../../../entrypoints/background/ppList';
+import { ppCopiedTo, ppCopyLeftoverSets } from '../../../entrypoints/background/ppCopyPlan';
 import { ppLocationTables, ppOptionRows, ppTitleWithoutCode, ppUnclaimedRows, ppUpdatePlan } from './ppPreviewModel';
 
 /**
@@ -132,6 +132,8 @@ export interface PpMigrationRow {
   diff: PpMigrationDiff | null;
   /** New codes of copies already made from this code (set names ending in "(PP<code>)"). */
   copiedTo: string[];
+  /** New codes of sets a stopped copy of this code left with no record ("(PP<code>)" set, no record). */
+  unfinished?: string[];
 }
 
 export interface PpMigrationInput {
@@ -141,7 +143,7 @@ export interface PpMigrationInput {
   details: Map<string, PpMigrationDetail>;
   /** The Magento list and the codes its attribute set names hold; null when Magento was not read. */
   /** `labels: false`: the technique labels were not read, so nothing is compared. */
-  magento: { records: PpListRecord[]; setCodes: string[] | null; labels?: boolean } | null;
+  magento: { records: PpListRecord[]; setCodes: string[] | null; labels?: boolean; copySets?: string[] | null } | null;
   /** The record snapshot the diff reads, from the shared list snapshot. */
   snapshot: (record: PpListRecord) => ScanPpDraftResponse;
   /** Validado page ids left unread by the page cap. */
@@ -170,7 +172,8 @@ export function ppMigrationList(input: PpMigrationInput): PpMigrationList {
     const detail = row.pageId ? input.details.get(row.pageId) : undefined;
     const base = { pageId: row.pageId ?? '', code: code || (row.code ?? ''), name: row.name ?? '', shortOptions: row.options ?? null,
       pending: [] as string[], suggested: null, newProblem: null as string | null, diff: null as PpMigrationDiff | null,
-      copiedTo: input.magento && code ? ppCopiedTo(input.magento.records, code) : [] };
+      copiedTo: input.magento && code ? ppCopiedTo(input.magento.records, code) : [],
+      unfinished: input.magento && code ? ppCopyLeftoverSets(input.magento.records, input.magento.copySets, code).map(name => ppListCode(name) ?? name) : [] };
     let magento: PpMigrationRow['magento'] = { status: 'unread', text: 'Not read' };
     if (input.magento && code) {
       // The same match and protection check the copy uses, so the list and the copy agree.
@@ -199,7 +202,7 @@ export function ppMigrationList(input: PpMigrationInput): PpMigrationList {
     return done('ready', '');
   });
   // Codes go only to ready rows that Part 2 could copy: exactly one Magento record, not protected.
-  const copyable = rows.filter(row => row.state === 'ready' && row.magento.status === 'one' && !row.copiedTo.length);
+  const copyable = rows.filter(row => row.state === 'ready' && row.magento.status === 'one' && !row.copiedTo.length && !row.unfinished?.length);
   // Record codes are checked with the same ppListMatch the copy uses, so a code it would call taken is never offered.
   const records = input.magento?.records ?? [];
   const used = [...codeCount.keys(), ...(input.magento?.setCodes ?? [])];
@@ -218,6 +221,7 @@ export function ppMigrationList(input: PpMigrationInput): PpMigrationList {
 }
 
 const ppCopiedText = (row: PpMigrationRow): string => `Already copied -> ${row.copiedTo.join(', ')}`;
+const ppUnfinishedText = (row: PpMigrationRow): string => `Unfinished copy -> ${row.unfinished!.join(', ')}`;
 
 /** Why a ready row gets no suggested code. */
 export function ppNoCodeReason(row: PpMigrationRow, magentoRead: boolean): string {
@@ -225,6 +229,7 @@ export function ppNoCodeReason(row: PpMigrationRow, magentoRead: boolean): strin
   if (!magentoRead) return 'No code (Magento not read)';
   if (row.magento.status === 'protected') return PROTECTED_REASON;
   if (row.copiedTo.length) return ppCopiedText(row);
+  if (row.unfinished?.length) return ppUnfinishedText(row);
   if (row.magento.status !== 'one') return 'No code (needs 1 record)';
   return row.suggested ? '' : `No free code up to ${PP_MIGRATION_CODE_MAX}`;
 }
@@ -237,6 +242,7 @@ export function ppSendBlock(row: PpMigrationRow): string {
   if (row.state !== 'ready') return 'Not ready';
   if (row.magento.status === 'protected') return 'Protected';
   if (row.copiedTo.length) return ppCopiedText(row);
+  if (row.unfinished?.length) return ppUnfinishedText(row);
   if (row.magento.status !== 'one') return 'Needs 1 record';
   return row.suggested ? '' : 'No code';
 }
