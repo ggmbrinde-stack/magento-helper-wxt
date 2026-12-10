@@ -154,6 +154,17 @@ export function PpPreview() {
     else if (response.cleanup === 'closed' || response.status === 'cancelled') setHelper(previous =>
       !previous.requestId || previous.requestId === response.requestId ? { status: 'idle' } : previous);
   };
+  // The background names a kept unsaved helper form, so the view asks again after any reply that can
+  // leave one (Apply, Save, a preview refused as busy) instead of assuming the helper is idle.
+  const syncHelper = async (): Promise<void> => {
+    const version = helperGeneration.current;
+    try {
+      const state = await chrome.runtime.sendMessage({ type: 'GET_PP_FRESH_FORM_STATE' }) as PpFreshFormState;
+      if (mounted.current && version === helperGeneration.current && state && ['idle', 'reading', 'cleanup-failed', 'unsaved-form'].includes(state.status)) {
+        helperRequest.current = state.requestId; setHelper(state);
+      }
+    } catch { /* the next read or Stop checks the helper again */ }
+  };
   const cancelPreview = (job: PreviewRequest): Promise<PpFreshFormResponse | null> => {
     if (!job.cancellation) {
       job.cancellation = chrome.runtime.sendMessage({ type: 'CANCEL_PP_FRESH_FORM', requestId: job.id }).then((response: PpFreshFormResponse) => {
@@ -197,7 +208,7 @@ export function PpPreview() {
     mounted.current = true;
     const version = helperGeneration.current;
     void chrome.runtime.sendMessage({ type: 'GET_PP_FRESH_FORM_STATE' }).then(state => {
-      if (mounted.current && version === helperGeneration.current && state && ['idle', 'reading', 'cleanup-failed'].includes(state.status)) {
+      if (mounted.current && version === helperGeneration.current && state && ['idle', 'reading', 'cleanup-failed', 'unsaved-form'].includes(state.status)) {
         helperRequest.current = state.requestId; setHelper(state);
       }
     }).catch(() => { if (mounted.current) setNotice('Helper status unknown. A new read still checks the helper.'); });
@@ -248,11 +259,7 @@ export function PpPreview() {
         const response = await chrome.runtime.sendMessage({ type: 'CANCEL_PP_FRESH_FORM', requestId: helper.requestId });
         rememberCleanup(response, helper.requestId);
         if (mounted.current) setNotice(response?.reason ?? 'Check helper cleanup status.');
-        const version = helperGeneration.current;
-        const state = await chrome.runtime.sendMessage({ type: 'GET_PP_FRESH_FORM_STATE' });
-        if (mounted.current && version === helperGeneration.current && state && ['idle', 'reading', 'cleanup-failed'].includes(state.status)) {
-          helperRequest.current = state.requestId; setHelper(state);
-        }
+        await syncHelper();
       }
       catch { setNotice('Helper cleanup not confirmed. Check the helper tab.'); }
       finally { if (mounted.current) setBusy(false); }
@@ -322,6 +329,8 @@ export function PpPreview() {
         setNotice('Magento snapshot did not match the target. Rejected; check the entity ID and tab.'); return;
       }
       if (response.cleanup !== 'failed') setHelper({ status: 'idle' });
+      // A busy refusal can mean a kept unsaved form: show it, so Stop can close it in this view.
+      if (response.status === 'busy') void syncHelper();
       const named = response.snapshot ? protectedPpInSnapshot(response.snapshot) : null;
       if (named) { setResult(null); setNotice(ppListRefusal(named)); return; }
       completed = true;
@@ -523,6 +532,7 @@ export function PpPreview() {
         setApplyState({ phase: 'done', error: 'The apply response was invalid. Check the Magento form before saving anything.' }); return;
       }
       setApplyState({ phase: 'done', response });
+      if (response.keptOpen || response.status === 'busy') void syncHelper();
       if (['applied', 'partial'].includes(response.status)) openStep(4);
       // What the change handled decides what Save writes, so it is captured before the read-back
       // re-bases the plan. A removal keeps its own list, and an order keeps every row it sent:
@@ -625,6 +635,8 @@ export function PpPreview() {
       if (response.status === 'saved' && response.keptOpen === false) {
         setApplyState({ phase: 'idle' }); setRemoveIds([]); setRemoved([]); setAppliedRows([]);
       }
+      // A save clears the kept form, or keeps it after a refusal: the helper state follows.
+      void syncHelper();
     } catch { if (mounted.current) setSaveState({ phase: 'done', error: 'The save request failed. Check the Magento record before pressing Save again.' }); }
   };
   const desired = result?.desired, form = result?.current;
@@ -835,6 +847,7 @@ export function PpPreview() {
         <span class={'db-pill db-pill--' + helperTone}>Helper {helper.status}</span></div>
       {previewBlocked ? <p class="db-hint">Next: {previewBlocked}</p> : null}
       {helper.status === 'cleanup-failed' ? <p role="alert">Helper tab {helper.leftoverTabId} could not be closed. Retry Stop, or close it manually.</p> : null}
+      {helper.status === 'unsaved-form' ? <p role="alert">Helper tab {helper.keptTabId} still holds an unsaved form. No preview reads it. Stop closes it without saving.</p> : null}
       <p class="db-note" role="status" aria-live="polite">{notice}</p>
     </section>
     </> : <>

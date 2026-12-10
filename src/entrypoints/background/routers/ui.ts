@@ -12,7 +12,7 @@ import type { LaneRouter, ScanPpDraftResponse } from '../../../core/messages';
 
 import { selectAssociatedSkus } from '../../../page/features/assoc-bulk/page';
 import { isPpPreviewSender, isPpDraftScanResponse, ppPreviewTab, PP_PREVIEW_TAB_URLS } from '../ppPreview';
-import { readFreshForm, cancelFreshForm, freshFormState, checkPpConnection, applyPpPlan, savePpForm } from '../ppFreshForm';
+import { readFreshForm, cancelFreshForm, helperState, checkPpConnection, applyPpPlan, savePpForm } from '../ppFreshForm';
 import { readPpList } from '../ppList';
 import { copyPpBatch, finishPpCopy, ppCopyBatchStatus } from '../ppCopy';
 import {
@@ -75,7 +75,7 @@ export const handleUiMessage: LaneRouter = (message, ctx) => {
     if (!isPpPreviewSender(ctx)) {
       ctx.sendResponse({ source: 'fresh-magento-form-load', requestId: '', entityId: '', status: 'unavailable',
         cleanup: 'not-created', reason: 'Open PP Preview in the extension dashboard.' });
-    } else if (message.type === 'GET_PP_FRESH_FORM_STATE') ctx.sendResponse(freshFormState(ctx.senderTabId));
+    } else if (message.type === 'GET_PP_FRESH_FORM_STATE') void helperState(ctx.senderTabId).then(ctx.sendResponse);
     else if (message.type === 'APPLY_PP_PLAN') void applyPpPlan(message.requestId, message.entityId, ctx.senderTabId,
       message.referenceSource, message.selection, message.rows,
       message.mode === 'remove' ? 'remove' : message.mode === 'order' ? 'order' : message.mode === 'rebuild' ? 'rebuild' : 'add',

@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 // @ts-expect-error - jsdom ships no types and is only used by DOM tests.
 import { JSDOM } from 'jsdom';
 import { pressPpSave, readPpItemPairs, readPpSaveOutcome, ppItemPair, ppSortCapture } from '../src/page/features/pp-scan/save';
-import { isPpHelperEditUrl, savePpForm, PP_WRITES_OFF_REASON, PP_FORM_NOT_LOADED } from '../src/entrypoints/background/ppFreshForm';
+import { isPpHelperEditUrl, savePpForm, helperState, PP_WRITES_OFF_REASON, PP_FORM_NOT_LOADED } from '../src/entrypoints/background/ppFreshForm';
 import { activatePpOptionsTab, scanCurrentPpDraft } from '../src/page/features/pp-scan/page';
 import { placePpItemRows } from '../src/page/features/pp-scan/apply';
 import { ppSavedVerification } from '../src/dashboard/sections/ui/ppPreviewModel';
@@ -379,4 +379,45 @@ test('the background Save brings the helper to the front, waits for the fields, 
     assert.equal(fake.calls.some(call => ['activate', 'place', 'press', 'scan'].includes(call)), false, 'nothing was clicked or read further');
     assert.deepEqual(fake.calls.slice(-2), ['front 3', 'window 2'], 'the dashboard comes back to the front');
   } finally { fake.restore(); }
+});
+
+// Reviewer N3 (2026-12-10): a state read while Save is on the save address must not drop the marker,
+// and a save Magento rejects (back on edit/<id> with the posted values) keeps the form named.
+test('the background Save keeps a rejected form named, also when the state is read mid-save', async () => {
+  const globals = globalThis as any, previous = globals.chrome;
+  const empty = { state: 'available', rows: [], truncated: false, identifierGaps: 0, skippedPositions: [] };
+  let stored: any = { tabId: 5, entityId: '42', requestId: 'apply-n3' }, url = helperUrl, midSave: any;
+  globals.chrome = {
+    storage: { session: { get: async () => (stored ? { ppFilledHelperTab: stored } : {}),
+      set: async (value: any) => { stored = value.ppFilledHelperTab; }, remove: async () => { stored = undefined; } } },
+    tabs: { get: async () => ({ id: 5, url, status: 'complete' }), update: async (id: number) => ({ id, windowId: 2 }), remove: async () => assert.fail('never closed') },
+    windows: { update: async () => ({}) },
+    scripting: { executeScript: async (options: any) => {
+      if (options.func === readPpCopyFields) return [{ frameId: 0, result: { ok: true, reason: '' } }];
+      if (options.func === placePpItemRows) return [{ frameId: 0, result: { total: 0, ordered: 0 } }];
+      if (options.func === scanCurrentPpDraft) return [{ frameId: 0, result: { version: 1, status: 'ok', entityId: '42', providerEntityId: '42',
+        routePath: '/x', general: { option_title: 'PP 430' }, locations: empty, items: empty, warnings: [] } }];
+      if (options.func === pressPpSave) { url = helperUrl.replace('/edit/', '/save/'); return [{ frameId: 0, result: { clicked: true, label: 'Save', reason: '' } }]; }
+      if (options.func === readPpSaveOutcome) {
+        midSave = await helperState(9);
+        url = helperUrl;
+        return [{ frameId: 0, result: { success: [], errors: ['Synthetic Magento rejection'] } }];
+      }
+      return [{ frameId: 0, result: null }];
+    } },
+  };
+  try {
+    // Earlier tests in this bundle leave tab 5 in memory: a read on another address forgets it first.
+    const kept = stored; stored = undefined; url = 'https://bestofgifts.pt/admin_fixture/sales/order/';
+    assert.deepEqual(await helperState(9), { status: 'idle' });
+    stored = kept; url = helperUrl;
+    const response = await savePpForm('save-n3', '42', 5, [], undefined, 'append', { ppCode: '430', confirm: true }, true);
+    assert.equal(response.status, 'rejected'); assert.equal(response.keptOpen, true);
+    assert.deepEqual(midSave, { status: 'unsaved-form', requestId: 'apply-n3', keptTabId: 5 }, 'the save address does not drop the marker');
+    assert.deepEqual(stored, { tabId: 5, entityId: '42', requestId: 'apply-n3' });
+    assert.deepEqual(await helperState(9), { status: 'unsaved-form', requestId: 'apply-n3', keptTabId: 5 });
+    // Once no Save runs, the same tab on another address is forgotten (N1 still holds).
+    url = helperUrl.replace('/edit/', '/save/');
+    assert.deepEqual(await helperState(9), { status: 'idle' });
+  } finally { globals.chrome = previous; }
 });

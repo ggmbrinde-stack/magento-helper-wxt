@@ -102,7 +102,7 @@ function fixture(connectionResult?: any, mode: 'form' | 'list' = 'form') {
   const pending: { message: any; resolve: (value: any) => void; reject: (reason: Error) => void }[] = [], messages: any[] = [];
   globals.chrome = { runtime: { sendMessage: (message: any) => {
     messages.push(message);
-    if (message.type === 'GET_PP_FRESH_FORM_STATE') return Promise.resolve({ status: 'idle' });
+    if (message.type === 'GET_PP_FRESH_FORM_STATE') return Promise.resolve(globals.__helperState ?? { status: 'idle' });
     if (message.type === 'READ_PP_COPY_BATCH') return Promise.resolve(globals.__copyReply ?? { source: 'magento-pp-copy-batch', requestId: '', status: 'none', reason: '', rows: [] });
     if (message.type === 'CHECK_PP_CONNECTION' && connectionResult !== 'pending') return Promise.resolve(connectionResult ?? { status: 'ready', reason: 'Connection ready', tabs: [{ tabId: 88, selectionToken: 'a'.repeat(64), host: 'bestofgifts.pt', kind: message.referenceSource === 'options-grid' ? 'options-grid' : 'edit', loading: false }] });
     return new Promise((resolve, reject) => pending.push({ message, resolve, reject }));
@@ -1147,4 +1147,30 @@ test('form path: a fresh form whose title names PP601 is refused and nothing can
     assert.doesNotMatch(f.root.textContent!, /Fresh native title|Desired: Notion|Show raw Magento snapshot/);
     await f.resolve('CANCEL_PP_FRESH_FORM', cancelled(request.requestId)); f.noWrites();
   } finally { f.close(); }
+});
+
+// Reviewer R1 (2026-12-10): a preview refused because a helper tab still holds an unsaved form must
+// leave Stop usable in the same view, with the request id of the Apply that filled it.
+test('a preview refused by a kept unsaved form shows it and Stop closes it in the same view', async () => {
+  const f = fixture(), globals = globalThis as any;
+  try {
+    await f.prepare(); f.click('Preview selected PP'); await f.resolve('FETCH_PP_PREVIEW_CATALOG', desired());
+    const request = f.pending.find(p => p.message.type === 'READ_PP_FRESH_FORM')!.message;
+    globals.__helperState = { status: 'unsaved-form', requestId: 'kept-apply', keptTabId: 77 };
+    await f.resolve('READ_PP_FRESH_FORM', { source: 'fresh-magento-form-load', requestId: request.requestId, entityId: '966', status: 'busy', cleanup: 'not-created',
+      reason: 'Helper tab 77 still holds an unsaved form. Press Stop to close it without saving.' });
+    await f.flush();
+    assert.match(f.root.textContent!, /Helper tab 77 still holds an unsaved form\. No preview reads it/);
+    assert.equal(f.button('Stop preview / close helper tab').disabled, false, 'Stop is usable');
+    assert.equal(f.previewDisabled(), true, 'no new preview while the form is kept');
+    f.click('Stop preview / close helper tab');
+    const stop = f.pending.filter(p => p.message.type === 'CANCEL_PP_FRESH_FORM').at(-1)!;
+    assert.deepEqual(stop.message, { type: 'CANCEL_PP_FRESH_FORM', requestId: 'kept-apply' });
+    globals.__helperState = { status: 'idle' };
+    await f.resolve('CANCEL_PP_FRESH_FORM', { ...cancelled('kept-apply'), reason: 'Helper tab 77 closed without saving.' }, f.pending.filter(p => p.message.type === 'CANCEL_PP_FRESH_FORM').length - 1);
+    await f.flush();
+    assert.doesNotMatch(f.root.textContent!, /still holds an unsaved form/);
+    assert.equal(f.button('Stop preview / close helper tab').disabled, true);
+    f.noWrites();
+  } finally { delete globals.__helperState; f.close(); }
 });

@@ -40,22 +40,27 @@ let leftover: ReadJob | null = null;
  * stopped between apply and save, so this marker is also kept in session storage.
  */
 let applyTab: number | undefined;
+/** Which record and Apply request filled it, so a reloaded dashboard can name it and Stop can close it. */
+let applyMeta: { entityId: string; requestId: string } = { entityId: '', requestId: '' };
+/** The helper tab a Save is pressing in right now. */
+let savingTab: number | undefined;
 const FILLED_TAB_KEY = 'ppFilledHelperTab';
-interface FilledTab { tabId: number; entityId: string }
+interface FilledTab { tabId: number; entityId: string; requestId?: string }
 const tabOpen = (tabId: number): Promise<boolean> => chrome.tabs.get(tabId).then(() => true, () => false);
 const readFilledTab = async (): Promise<FilledTab | null> => {
   try {
     const stored = await chrome.storage.session.get(FILLED_TAB_KEY);
     const value = stored?.[FILLED_TAB_KEY] as Partial<FilledTab> | undefined;
     return value && Number.isSafeInteger(value.tabId) && typeof value.entityId === 'string'
-      ? { tabId: value.tabId as number, entityId: value.entityId } : null;
+      ? { tabId: value.tabId as number, entityId: value.entityId, requestId: typeof value.requestId === 'string' ? value.requestId : '' } : null;
   } catch { return null; }
 };
-const setApplyTab = async (tabId: number | undefined, entityId = ''): Promise<void> => {
+const setApplyTab = async (tabId: number | undefined, entityId = '', requestId = ''): Promise<void> => {
   applyTab = tabId;
+  applyMeta = tabId === undefined ? { entityId: '', requestId: '' } : { entityId, requestId };
   try {
     if (tabId === undefined) await chrome.storage.session.remove(FILLED_TAB_KEY);
-    else await chrome.storage.session.set({ [FILLED_TAB_KEY]: { tabId, entityId } });
+    else await chrome.storage.session.set({ [FILLED_TAB_KEY]: { tabId, entityId, requestId } });
   } catch { /* the in-memory marker still covers this worker */ }
 };
 /** The filled helper tab, if it is still open. A closed tab is forgotten. */
@@ -69,8 +74,24 @@ const filledTab = async (): Promise<number | undefined> => {
   if (!stored) return undefined;
   if (!(await tabOpen(stored.tabId))) { await setApplyTab(undefined); return undefined; }
   applyTab = stored.tabId;
+  applyMeta = { entityId: stored.entityId, requestId: stored.requestId ?? '' };
   return applyTab;
 };
+/** The open helper tab that holds an unsaved filled form, with the record and request that filled it. */
+const keptHelper = async (): Promise<{ tabId: number; entityId: string; requestId: string } | null> => {
+  const tabId = await filledTab();
+  if (tabId === undefined) return null;
+  // A tab that left the helper form (saved by hand, or browsed elsewhere) no longer holds it, so the
+  // marker is dropped and Stop can never close the user's own page.
+  // A Save in flight moves the tab to the save or grid address on purpose, so it is not judged then (N3).
+  let url: string | undefined;
+  try { url = (await chrome.tabs.get(tabId)).url; } catch { url = undefined; }
+  if (tabId !== savingTab && !isPpHelperEditUrl(url, applyMeta.entityId)) { await setApplyTab(undefined); return null; }
+  // A marker stored before requests were kept still gets an id Stop can name.
+  return { tabId, entityId: applyMeta.entityId, requestId: applyMeta.requestId || 'kept-' + tabId };
+};
+const keptReason = (tabId: number): string =>
+  `Helper tab ${tabId} still holds an unsaved form. Press Stop to close it without saving (or Save it from the dashboard view that applied it) before another preview.`;
 /** A leftover helper only blocks another job while its tab is still open. */
 const blockingLeftover = async (): Promise<ReadJob | null> => {
   if (!leftover) return null;
@@ -172,6 +193,14 @@ export function freshFormState(owner: number | undefined): PpFreshFormState {
   if (leftover) return { status: 'cleanup-failed', requestId: leftover.id, leftoverTabId: leftover.tabId };
   if (active && active.owner === owner) return { status: 'reading', requestId: active.id };
   return { status: 'idle' };
+}
+
+/** The state a dashboard sees, also after a reload: a kept unsaved helper form is named, never hidden. */
+export async function helperState(owner: number | undefined): Promise<PpFreshFormState> {
+  const now = freshFormState(owner);
+  if (now.status !== 'idle' || active) return now;
+  const kept = await keptHelper();
+  return kept ? { status: 'unsaved-form', requestId: kept.requestId, keptTabId: kept.tabId } : now;
 }
 
 function safeReadiness(value: unknown): PpReadinessCheckpoint | undefined {
@@ -285,6 +314,9 @@ async function run(job: ReadJob): Promise<PpFreshFormResponse> {
       return reply(job.id, job.entityId, 'invalid', issueReason(issue));
     }
     if (job.cancelled) return reply(job.id, job.entityId, 'cancelled', 'Preview cancelled before opening a helper tab.');
+    // An unsaved filled form is never read as the record, nor reused, by the next preview or PP.
+    const kept = await keptHelper();
+    if (kept) return reply(job.id, job.entityId, 'busy', keptReason(kept.tabId));
     const wanted = new URL(target), safePath = ppRoutePathFromUrl(target)!;
     reference = { kind: job.referenceSource };
     let nativeUrl: string;
@@ -848,7 +880,7 @@ export async function applyPpPlan(id: unknown, entityId: unknown, owner: number 
   job.done = applied as unknown as Promise<PpFreshFormResponse>;
   active = job;
   const response = await applied;
-  if (response.keptOpen && response.tabId !== undefined) await setApplyTab(response.tabId, entityId);
+  if (response.keptOpen && response.tabId !== undefined) await setApplyTab(response.tabId, entityId, id);
   if (job.fronted) await backToOwner(owner);
   return response;
 }
@@ -965,7 +997,15 @@ export async function savePpForm(requestId: unknown, entityId: unknown, tabId: u
   writesEnabled: boolean = PP_WRITES_ENABLED): Promise<SavePpFormResponse> {
   // Each Save keeps its own mark, so a Save refused while an Apply runs never touches the Apply's focus.
   const moved = { fronted: false };
-  const response = await saveFilledForm(requestId, entityId, tabId, rows, owner, arrangement, gate, writesEnabled, moved);
+  const tab = Number.isSafeInteger(tabId) ? tabId as number : undefined;
+  savingTab = tab;
+  let response: SavePpFormResponse;
+  try { response = await saveFilledForm(requestId, entityId, tabId, rows, owner, arrangement, gate, writesEnabled, moved); }
+  finally { if (savingTab === tab) savingTab = undefined; }
+  // Magento rejected the save and shows the posted values again: that tab still holds the unsaved form.
+  if (response.status === 'rejected' && response.keptOpen && response.tabId !== undefined && response.tabId === tab) {
+    await setApplyTab(tab, applyMeta.entityId || response.entityId, applyMeta.requestId);
+  }
   if (moved.fronted) await backToOwner(owner);
   return response;
 }
@@ -998,7 +1038,7 @@ async function saveFilledForm(requestId: unknown, entityId: unknown, tabId: unkn
   if (filled === undefined) return refused('invalid',
     'No filled helper form is recorded in this browser session, so there is nothing to save. Preview, apply the plan, then save.');
   if (filled !== tabId) return { ...refused('invalid',
-    `The filled form is in helper tab ${filled}, not in the tab this dashboard asked to save. Reload the dashboard and save that tab, or apply the plan again.`),
+    `The filled form is in helper tab ${filled}, not in the tab this dashboard asked to save. Press Stop to close it without saving, then preview and apply again.`),
     keptOpen: true, tabId: filled };
   const stopped = await blockingLeftover();
   if (active || stopped) return refused('busy', 'Another helper job is still running. Wait for it before saving.');
@@ -1227,9 +1267,11 @@ export async function checkPpConnection(entityId: unknown, referenceSource: unkn
     const gridPath = wanted.pathname.replace(/\/edit\/attributesetcustomoptions_id\/\d+\/$/, '/index/');
     const sourceTarget = referenceSource === 'options-grid' ? wanted.origin + gridPath : target;
     const tabs = await bounded(chrome.tabs.query({ url: [...HOSTS].map(host => `https://${host}/*`) }), 5000);
+    // The helper tab holding an unsaved filled form is never offered as a source.
+    const kept = await keptHelper();
     let mismatched = false;
     for (const tab of tabs) {
-      if (!Number.isSafeInteger(tab.id) || tab.id! < 0 || typeof tab.url !== 'string') continue;
+      if (!Number.isSafeInteger(tab.id) || tab.id! < 0 || typeof tab.url !== 'string' || tab.id === kept?.tabId) continue;
       const url = new URL(tab.url);
       const route = referenceSource === 'options-grid'
         ? /^\/[a-z0-9_-]+\/toogas_attributesetcustomoptions\/attributesetcustomoptions\/index(?:\/key\/[A-Za-z0-9_-]{1,256})?\/?$/i.test(url.pathname)
@@ -1288,6 +1330,16 @@ export function readFreshForm(id: unknown, entityId: unknown, owner: number | un
 export async function cancelFreshForm(id: unknown, owner: number | undefined): Promise<PpFreshFormResponse> {
   const job = leftover ?? active;
   if (!job || job.id !== id || (job !== leftover && job.owner !== owner)) {
+    // Stop on a kept unsaved form (named by helperState, also after a reload) closes it without saving.
+    const kept = job ? null : await keptHelper();
+    if (kept && kept.requestId === id) {
+      try { await chrome.tabs.remove(kept.tabId); } catch {
+        if (await tabOpen(kept.tabId)) return { ...reply(id, kept.entityId, 'cleanup-failed', `Helper tab ${kept.tabId} could not be closed. Close it yourself; nothing was saved.`),
+          cleanup: 'failed', leftoverTabId: kept.tabId };
+      }
+      await setApplyTab(undefined);
+      return { ...reply(id, kept.entityId, 'cancelled', `Helper tab ${kept.tabId} closed without saving.`), cleanup: 'closed' };
+    }
     if (typeof id === 'string' && /^[a-z0-9-]{1,80}$/i.test(id)) {
       if (stoppedBeforeStart.size >= 100) stoppedBeforeStart.delete(stoppedBeforeStart.keys().next().value!);
       stoppedBeforeStart.set(id, owner);

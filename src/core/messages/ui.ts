@@ -292,9 +292,13 @@ export interface PpFreshFormResponse {
   reference?: { kind: PpReferenceSource; grid?: PpGridCoverage };
 }
 export interface PpFreshFormState {
-  status: 'idle' | 'reading' | 'cleanup-failed';
+  /** `unsaved-form`: a helper tab still holds a form Apply filled and nobody saved (also after a dashboard reload). */
+  status: 'idle' | 'reading' | 'cleanup-failed' | 'unsaved-form';
+  /** For `unsaved-form`, the Apply request that filled it: CANCEL_PP_FRESH_FORM with this id closes it without saving. */
   requestId?: string;
   leftoverTabId?: number;
+  /** For `unsaved-form`, the helper tab that holds the unsaved form. */
+  keptTabId?: number;
 }
 
 /** One planned addition, already resolved to an exact face and Magento catalogue id. */

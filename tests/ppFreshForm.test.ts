@@ -1,10 +1,11 @@
 import test, { type TestContext } from 'node:test';
 import assert from 'node:assert/strict';
 import { runInNewContext } from 'node:vm';
-import { freshFormUrl, freshFormIssue, isNativePpReference, readFreshForm, cancelFreshForm, freshFormState, ppLaneFailure, ppApplyStatus, applyPpPlan, savePpForm, PP_WRITES_OFF_REASON, PP_FORM_NOT_LOADED } from '../src/entrypoints/background/ppFreshForm';
+import { freshFormUrl, freshFormIssue, isNativePpReference, readFreshForm, cancelFreshForm, freshFormState, helperState, ppLaneFailure, ppApplyStatus, applyPpPlan, savePpForm, PP_WRITES_OFF_REASON, PP_FORM_NOT_LOADED } from '../src/entrypoints/background/ppFreshForm';
 import { PP_WRITES_ENABLED } from '../src/shared/flags';
 import { applyPpPlanRows, placePpItemRows } from '../src/page/features/pp-scan/apply';
 import { removePpItemRows } from '../src/page/features/pp-scan/remove';
+import { pressPpSave } from '../src/page/features/pp-scan/save';
 import { activatePpOptionsTab } from '../src/page/features/pp-scan/page';
 import { ppTabSelectionToken } from '../src/entrypoints/background/ppPreview';
 import { handleUiMessage } from '../src/entrypoints/background/routers/ui';
@@ -514,4 +515,55 @@ test('a Save refused while an Apply runs moves no focus and does not stop the Ap
   assert.deepEqual(f.focus.slice(-2), ['tab 3', 'window 9'], 'the Apply still brought the dashboard back');
   f.closeHelper();
   assert.equal((await savePpForm('forget-w1', '966', 77, [], undefined, 'append', { ppCode: '430', confirm: true }, true)).status, 'invalid');
+});
+
+// Follow-up 2026-12-10: after a dashboard reload the kept unsaved helper was shown as idle, Stop could
+// not close it, and a later preview read that unsaved form as the record.
+test('background: a kept unsaved helper form is named after a reload, never read by a preview, and Stop closes it', async t => {
+  const f = fixture(t);
+  const send = (message: any, senderTabId = 5): Promise<any> => new Promise(resolve => handleUiMessage(message,
+    { senderUrl: 'chrome-extension://fixture/dashboard.html', senderFrameId: 0, senderTabId, sendResponse: resolve } as any));
+  const applied = await settleLong(t, applyPpPlan('kept-apply', '966', 3, 'exact-record', undefined, applyRows, 'add', { ppCode: '430', confirm: true }, true));
+  assert.equal(applied.keptOpen, true); assert.equal(applied.tabId, 77);
+  // A reloaded (or another) dashboard asks the router: the unsaved form is named, with the id Stop needs.
+  assert.deepEqual(await send({ type: 'GET_PP_FRESH_FORM_STATE' }), { status: 'unsaved-form', requestId: 'kept-apply', keptTabId: 77 });
+  // The next preview, or the next PP of a batch, never reads or reuses it.
+  const created = f.created.length, injected = f.injected.length;
+  const read = await settle(t, readFreshForm('next-pp', '966', 5));
+  assert.equal(read.status, 'busy'); assert.match(read.reason, /Helper tab 77 still holds an unsaved form/);
+  assert.equal(read.snapshot, undefined);
+  assert.equal(f.created.length, created, 'no new helper tab'); assert.equal(f.injected.length, injected, 'nothing read from the kept form');
+  // Stop with another request id leaves it alone; Stop with the named id closes it without saving.
+  assert.equal((await cancelFreshForm('other-id', 5)).status, 'unavailable');
+  assert.deepEqual(f.removed, []);
+  const stopped = await send({ type: 'CANCEL_PP_FRESH_FORM', requestId: 'kept-apply' });
+  assert.equal(stopped.status, 'cancelled'); assert.equal(stopped.cleanup, 'closed'); assert.match(stopped.reason, /closed without saving/);
+  assert.deepEqual(f.removed, [77]);
+  assert.equal(f.injected.some(options => options.func === pressPpSave), false, 'nothing was saved');
+  assert.deepEqual(await send({ type: 'GET_PP_FRESH_FORM_STATE' }), { status: 'idle' });
+});
+
+test('background: Stop on a kept unsaved form that will not close reports it and keeps it named', async t => {
+  const f = fixture(t, { removeFail: true });
+  const applied = await settleLong(t, applyPpPlan('kept-stuck', '966', 3, 'exact-record', undefined, applyRows, 'add', { ppCode: '430', confirm: true }, true));
+  assert.equal(applied.keptOpen, true);
+  const stopped = await cancelFreshForm('kept-stuck', 3);
+  assert.equal(stopped.status, 'cleanup-failed'); assert.equal(stopped.leftoverTabId, 77); assert.match(stopped.reason, /nothing was saved/);
+  assert.equal((await helperState(3)).status, 'unsaved-form');
+  // Clean up for later tests: the tab goes away and the next state call forgets it.
+  f.closeHelper();
+  assert.deepEqual(await helperState(3), { status: 'idle' });
+});
+
+// Reviewer N1 (2026-12-10): a kept tab that left the helper form is the user's page now, so the marker
+// is dropped and Stop never closes it.
+test('background: a kept helper tab that browsed away is forgotten, never closed by Stop', async t => {
+  const f = fixture(t);
+  const applied = await settleLong(t, applyPpPlan('kept-moved', '966', 3, 'exact-record', undefined, applyRows, 'add', { ppCode: '430', confirm: true }, true));
+  assert.equal(applied.keptOpen, true);
+  const tabs = (globals.chrome as any).tabs, get = tabs.get;
+  tabs.get = async (id: number) => ({ ...(await get(id)), url: base + '/sales/order/index/' });
+  assert.deepEqual(await helperState(3), { status: 'idle' });
+  assert.equal((await cancelFreshForm('kept-moved', 3)).status, 'unavailable');
+  assert.deepEqual(f.removed, []);
 });
