@@ -2,7 +2,8 @@ import type { PpListRecord, ScanPpDraftResponse } from '../../../core/messages';
 import type { PpCatalogDefinition, PpCatalogIndexRow, PpMigrationDetail } from '../../../shared/ppCatalog';
 import { PROTECTED_PP_CODE_LIST, ppBusinessCode } from '../../../page/features/pp-scan/protected';
 import { ppListMatch, ppListProtected } from '../../../entrypoints/background/ppList';
-import { ppLocationTables, ppOptionRows, ppUnclaimedRows, ppUpdatePlan } from './ppPreviewModel';
+import { ppCopiedTo } from '../../../entrypoints/background/ppCopyPlan';
+import { ppLocationTables, ppOptionRows, ppTitleWithoutCode, ppUnclaimedRows, ppUpdatePlan } from './ppPreviewModel';
 
 /**
  * Migration list (part 1, read only). A v2 page is ready when its Estado is Validado and its
@@ -129,6 +130,8 @@ export interface PpMigrationRow {
   suggested: string | null;
   newProblem: string | null;
   diff: PpMigrationDiff | null;
+  /** New codes of copies already made from this code (set names ending in "(PP<code>)"). */
+  copiedTo: string[];
 }
 
 export interface PpMigrationInput {
@@ -137,7 +140,8 @@ export interface PpMigrationInput {
   /** The New column reads, by page id, for the Validado pages. */
   details: Map<string, PpMigrationDetail>;
   /** The Magento list and the codes its attribute set names hold; null when Magento was not read. */
-  magento: { records: PpListRecord[]; setCodes: string[] | null } | null;
+  /** `labels: false`: the technique labels were not read, so nothing is compared. */
+  magento: { records: PpListRecord[]; setCodes: string[] | null; labels?: boolean } | null;
   /** The record snapshot the diff reads, from the shared list snapshot. */
   snapshot: (record: PpListRecord) => ScanPpDraftResponse;
   /** Validado page ids left unread by the page cap. */
@@ -165,7 +169,8 @@ export function ppMigrationList(input: PpMigrationInput): PpMigrationList {
     const code = ppBusinessCode(row.code ?? '') ?? '';
     const detail = row.pageId ? input.details.get(row.pageId) : undefined;
     const base = { pageId: row.pageId ?? '', code: code || (row.code ?? ''), name: row.name ?? '', shortOptions: row.options ?? null,
-      pending: [] as string[], suggested: null, newProblem: null as string | null, diff: null as PpMigrationDiff | null };
+      pending: [] as string[], suggested: null, newProblem: null as string | null, diff: null as PpMigrationDiff | null,
+      copiedTo: input.magento && code ? ppCopiedTo(input.magento.records, code) : [] };
     let magento: PpMigrationRow['magento'] = { status: 'unread', text: 'Not read' };
     if (input.magento && code) {
       // The same match and protection check the copy uses, so the list and the copy agree.
@@ -179,7 +184,7 @@ export function ppMigrationList(input: PpMigrationInput): PpMigrationList {
     const definition = detail?.status === 'found' && detail.newLines ? ppMigrationDefinition(row, detail.newLines) : null;
     const table = detail?.status === 'found' ? ppMigrationNewTable(definition) : { rows: [], problem: null };
     const newProblem = table.problem ?? (detail?.partial ? 'Part of the New column could not be read.' : null);
-    const diff = definition && !table.problem && magento.status === 'one' ? ppMigrationDiff(definition, input.snapshot(magento.record!)) : null;
+    const diff = definition && !table.problem && magento.status === 'one' && input.magento?.labels !== false ? ppMigrationDiff(definition, input.snapshot(magento.record!)) : null;
     const done = (state: PpMigrationState, reason: string, pending: string[] = []): PpMigrationRow =>
       ({ ...base, state, reason, pending, magento, newProblem, diff });
     if (!code) return done('check', 'No usable code');
@@ -194,7 +199,7 @@ export function ppMigrationList(input: PpMigrationInput): PpMigrationList {
     return done('ready', '');
   });
   // Codes go only to ready rows that Part 2 could copy: exactly one Magento record, not protected.
-  const copyable = rows.filter(row => row.state === 'ready' && row.magento.status === 'one');
+  const copyable = rows.filter(row => row.state === 'ready' && row.magento.status === 'one' && !row.copiedTo.length);
   // Record codes are checked with the same ppListMatch the copy uses, so a code it would call taken is never offered.
   const records = input.magento?.records ?? [];
   const used = [...codeCount.keys(), ...(input.magento?.setCodes ?? [])];
@@ -205,16 +210,43 @@ export function ppMigrationList(input: PpMigrationInput): PpMigrationList {
   for (const row of rows) if (row.state !== 'ready') {
     reasons.set(row.reason, (reasons.get(row.reason) ?? 0) + 1);
   }
-  rows.sort((a, b) => Number(a.code) - Number(b.code) || a.pageId.localeCompare(b.pageId));
+  // A code that is not digits sorts last; Infinity - Infinity is NaN, which falls through to the page id.
+  const order = (code: string): number => /^\d+$/.test(code) ? Number(code) : Infinity;
+  rows.sort((a, b) => order(a.code) - order(b.code) || a.pageId.localeCompare(b.pageId));
   return { rows, validado: validado.length, ready: rows.filter(row => row.state === 'ready').length,
     notReady: [...reasons].map(([reason, count]) => ({ reason, count })) };
 }
+
+const ppCopiedText = (row: PpMigrationRow): string => `Already copied -> ${row.copiedTo.join(', ')}`;
 
 /** Why a ready row gets no suggested code. */
 export function ppNoCodeReason(row: PpMigrationRow, magentoRead: boolean): string {
   if (row.state !== 'ready') return '';
   if (!magentoRead) return 'No code (Magento not read)';
   if (row.magento.status === 'protected') return PROTECTED_REASON;
+  if (row.copiedTo.length) return ppCopiedText(row);
   if (row.magento.status !== 'one') return 'No code (needs 1 record)';
   return row.suggested ? '' : `No free code up to ${PP_MIGRATION_CODE_MAX}`;
+}
+
+/** A row for the copy card: old code, suggested new code, title from the v2 page title without its code. */
+export interface PpMigrationSend { sourceCode: string; targetCode: string; title: string }
+
+/** Why a row cannot be sent to the copy card, in a few words; empty when it can. */
+export function ppSendBlock(row: PpMigrationRow): string {
+  if (row.state !== 'ready') return 'Not ready';
+  if (row.magento.status === 'protected') return 'Protected';
+  if (row.copiedTo.length) return ppCopiedText(row);
+  if (row.magento.status !== 'one') return 'Needs 1 record';
+  return row.suggested ? '' : 'No code';
+}
+
+/** The picked rows that can be sent, in list order, one per old code. */
+export function ppMigrationSendRows(rows: PpMigrationRow[], picked: ReadonlySet<string>): PpMigrationSend[] {
+  const out: PpMigrationSend[] = [];
+  for (const row of rows) {
+    if (!picked.has(row.pageId) || ppSendBlock(row) || out.some(item => item.sourceCode === row.code)) continue;
+    out.push({ sourceCode: row.code, targetCode: row.suggested!, title: ppTitleWithoutCode(row.name, row.code).trim() });
+  }
+  return out;
 }

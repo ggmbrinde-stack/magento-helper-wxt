@@ -6,7 +6,7 @@ import type { PpCatalogIndexRow, PpMigrationDetail } from '../src/shared/ppCatal
 import { ppListSnapshot } from '../src/entrypoints/background/ppList';
 import { PpMigration } from '../src/dashboard/sections/ui/PpMigration';
 import {
-  PP_MIGRATION_CODE_START, PP_MIGRATION_PAGE_CAP, ppMigrationDefinition, ppMigrationDiff, ppMigrationList, ppMigrationNewTable, ppNoCodeReason, ppPendencias, ppSuggestCodes,
+  PP_MIGRATION_CODE_START, PP_MIGRATION_PAGE_CAP, ppMigrationDefinition, ppMigrationSendRows, ppSendBlock, ppMigrationDiff, ppMigrationList, ppMigrationNewTable, ppNoCodeReason, ppPendencias, ppSuggestCodes,
 } from '../src/dashboard/sections/ui/ppMigrationModel';
 
 const NONE = 'Sem pendências técnicas: opções New confirmadas pelo responsável.';
@@ -141,7 +141,8 @@ test('migration list: ready filter, reasons, Magento match, codes only for copya
   assert.deepEqual([broken.rows[0]!.state, broken.rows[0]!.newProblem, broken.rows[0]!.diff], ['ready', 'The New column has no "Face / local" table.', null], 'a table it cannot parse is said, not guessed');
 });
 
-async function card(t: { after: (fn: () => void) => void }, answer: (message: { type: string; pageId?: string }) => unknown) {
+async function card(t: { after: (fn: () => void) => void }, answer: (message: { type: string; pageId?: string }) => unknown,
+  onSend?: (rows: Array<{ sourceCode: string; targetCode: string; title: string }>) => void) {
   // @ts-expect-error - untyped transitive dependency
   const { JSDOM } = await import('jsdom');
   const dom = new JSDOM('<!doctype html><body><div id="root"></div></body>', { url: 'https://fixture.test/dashboard.html' });
@@ -157,9 +158,10 @@ async function card(t: { after: (fn: () => void) => void }, answer: (message: { 
   t.after(() => { render(null, root); options.requestAnimationFrame = raf; for (const key of Object.keys(saved)) globals[key] = saved[key]; dom.window.close(); });
   const flush = async (n = 10) => { for (let i = 0; i < n; i++) await new Promise(resolve => setTimeout(resolve, 0)); };
   const until = async (done: () => boolean) => { const end = Date.now() + 2000; while (!done() && Date.now() < end) await flush(1); assert.ok(done(), 'condition not reached in time'); };
-  render(h(PpMigration, {}), root); await flush();
+  const redraw = async (sendNote = '') => { render(h(PpMigration, { onSend, sendNote }), root); await flush(); };
+  await redraw();
   const button = (name: string) => [...root.querySelectorAll('button')].find((item: any) => item.textContent.startsWith(name)) as any;
-  return { root, sent, until, button, text: () => root.textContent as string };
+  return { root, sent, until, button, redraw, text: () => root.textContent as string };
 }
 
 const indexPage = (rows: PpCatalogIndexRow[]) => ({ status: 'page', rows, hasMore: false, nextCursor: null, checkedAt: '2026-12-09T10:00:00.000Z', reason: 'ok' });
@@ -205,6 +207,39 @@ test('migration card: at most 200 page reads per run, the lowest codes first; ca
   assert.match(ui.text(), /Only 5000 attribute sets read; Copy re-checks the set name\./);
 });
 
+test('migration send: only ready rows with one record and a code can be picked; the rest say why', () => {
+  const index = [page(1, '558'), page(2, '29'), page(3, '30'), page(9, '429')];
+  const details = new Map([[id(1), detail(1)], [id(2), detail(2)], [id(3), detail(3, { pendencias: ['Confirmar A4'] })], [id(9), detail(9)]]);
+  const list = ppMigrationList({ index, details, magento: { records: [record('558', '700')], setCodes: [] }, snapshot });
+  assert.deepEqual(list.rows.map(row => [row.code, ppSendBlock(row)]), [['29', 'Needs 1 record'], ['30', 'Not ready'], ['429', 'Protected'], ['558', '']]);
+  assert.deepEqual(ppMigrationSendRows(list.rows, new Set([id(1), id(2), id(3), id(9)])), [{ sourceCode: '558', targetCode: '1000', title: 'AVENTAL' }],
+    'only the allowed row, with its suggested code and the v2 title without its code');
+  const offline = ppMigrationList({ index, details, magento: null, snapshot });
+  assert.equal(ppSendBlock(offline.rows.find(row => row.code === '558')!), 'Needs 1 record', 'no Magento read, nothing to send');
+});
+
+test('migration card: tick allowed rows and send them; nothing goes to the background', async t => {
+  const sent: Array<Array<{ sourceCode: string; targetCode: string; title: string }>> = [];
+  const ui = await card(t, message => message.type === 'FETCH_PP_CATALOG_INDEX_PAGE' ? indexPage([page(1, '558'), page(2, '30')])
+    : message.type === 'READ_PP_LIST' ? magentoList([record('558', '700')])
+    : detail(message.pageId === id(1) ? 1 : 2, message.pageId === id(1) ? {} : { pendencias: ['Confirmar A4'] }), rows => sent.push(rows));
+  ui.button('Read list').click();
+  await ui.until(() => /2 Validado/.test(ui.text()));
+  const boxes = [...ui.root.querySelectorAll('tbody input[type="checkbox"]')] as any[];
+  assert.deepEqual(boxes.map(box => box.getAttribute('aria-label')), ['Send PP558'], 'only the allowed row has a tick');
+  assert.match(ui.root.querySelectorAll('tbody tr')[0].textContent, /^Not ready/);
+  assert.equal(ui.button('Send 0 to Copy').disabled, true);
+  boxes[0].click(); await ui.until(() => !!ui.button('Send 1 to Copy'));
+  const before = ui.sent.length;
+  ui.button('Send 1 to Copy').click(); await ui.until(() => sent.length === 1);
+  assert.deepEqual(sent[0], [{ sourceCode: '558', targetCode: '1001', title: 'AVENTAL' }]);
+  assert.equal(ui.sent.length, before, 'sending is local: no message to the background');
+  assert.doesNotMatch(ui.text(), /Sent/, 'nothing is said until the copy card has the rows');
+  await ui.redraw('Sent to Copy PPs: 1 added.');
+  assert.match(ui.text(), /Sent to Copy PPs: 1 added\./);
+  assert.ok(ui.button('Send 0 to Copy'), 'the ticks clear after sending');
+});
+
 test('migration card: Notion not connected, Magento asleep and no Validado page each say so', async t => {
   const auth = await card(t, () => ({ status: 'auth', rows: [], hasMore: false, nextCursor: null, checkedAt: '2026-12-09T10:00:00.000Z', reason: 'Configure the existing Notion integration in Settings.' }));
   auth.button('Read list').click();
@@ -224,4 +259,25 @@ test('migration card: Notion not connected, Magento asleep and no Validado page 
   const empty = await card(t, () => indexPage([page(1, '558', 'A rever')]));
   empty.button('Read list').click();
   await empty.until(() => /No Validado pages\./.test(empty.text()));
+});
+
+// r3: a PP already copied (S1), labels not read (N1), codes that are not digits sort last (N2).
+test('migration list (S1): a PP already copied shows where to, with no code and no tick', () => {
+  const copy: PpListRecord = { ...record('1000', '900'), label: 'AS>PP1000_AVENTAL (PP558)' };
+  const list = ppMigrationList({ index: [page(1, '558'), page(2, '559')], details: new Map([[id(1), detail(1)], [id(2), detail(2)]]),
+    magento: { records: [record('558', '700'), record('559', '701'), copy], setCodes: [] }, snapshot });
+  const [a, b] = list.rows;
+  assert.deepEqual([a!.code, a!.copiedTo, a!.suggested, ppSendBlock(a!), ppNoCodeReason(a!, true)], ['558', ['1000'], null, 'Already copied -> 1000', 'Already copied -> 1000']);
+  assert.deepEqual([b!.code, b!.copiedTo, b!.suggested, ppSendBlock(b!)], ['559', [], '1001', ''], 'the next PP still gets the next free code');
+  assert.deepEqual(ppMigrationSendRows(list.rows, new Set([id(1), id(2)])).map(row => row.sourceCode), ['559']);
+});
+
+test('migration list (N1, N2): no comparison without the labels; codes that are not digits sort last', () => {
+  const index = [page(1, '558'), page(2, ''), page(3, '30')];
+  const details = new Map([[id(1), detail(1)], [id(2), detail(2)], [id(3), detail(3)]]);
+  const unread = ppMigrationList({ index, details, magento: { records: [record('558', '700')], setCodes: [], labels: false }, snapshot });
+  assert.equal(unread.rows.find(row => row.code === '558')!.diff, null);
+  const read = ppMigrationList({ index, details, magento: { records: [record('558', '700')], setCodes: [] }, snapshot });
+  assert.ok(read.rows.find(row => row.code === '558')!.diff);
+  assert.deepEqual(read.rows.map(row => row.code), ['30', '558', '']);
 });

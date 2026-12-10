@@ -10,7 +10,7 @@ import type { PpOrderDiagnostics } from '../../../page/features/pp-scan/apply';
 import { attributeSetConsistency, catalogProblems, loadPpIndex, ppApplyPlannedOrder, ppCatalogueReason, ppCatalogueStatus, ppCell, PP_NEUTRAL_NOTICE, PP_NOT_LOADED, ppDropRemovedRows, ppExtraCopies, ppFaceRows, ppMergeReadBack, ppLanguage, ppNotionLists, ppOptionRows, ppOrderCheck, ppPartialMatches, ppSearchMode, ppSearchRows, PP_SEARCH_CAP, ppRemovedVerification, ppReviewLabel, ppSaveRows, ppSavedVerification, ppSnapshotSummary, ppUpdatePlan, ppWithLocationWarnings, PP_STORE_LANGUAGES, type PpIndexLoad, ppVerdict, ppTitleWithoutCode, ppUnclaimedRows, NO_MAGENTO_FACE, LIST_READ_WARNING, ppListFresh, ppConfirmGate, ppConfirmedChanged, ppSummarize, type PpVerdictInput } from './ppPreviewModel';
 import { PpBatchWork, ppBatchCounts, ppPreviewBatchResult, PP_BATCH_RUN_CAP, ppAttentionResult, type PpBatchResult, type PpBatchStatus, type PpBatchSummary, type PpBatchRun } from './PpBatchWork';
 import { ppPlanFaces } from './ppReconcileModel';
-import { PpCopyBatch } from './PpCopyBatch';
+import { PpCopyBatch, type PpCopyIncoming } from './PpCopyBatch';
 import { PpMigration } from './PpMigration';
 
 // Apply, Save, Remove and Order are switched off in this build; Preview keeps working.
@@ -68,6 +68,8 @@ export function PpPreview() {
   const [index, setIndex] = useState<PpIndexLoad>(PP_NOT_LOADED);
   const [loading, setLoading] = useState(false), [filter, setFilter] = useState('');
   const [checked, setChecked] = useState<string[]>([]), [activeId, setActiveId] = useState('');
+  // Rows the Migration list hands to the copy card; the copy card checks and confirms them itself.
+  const [sentRows, setSentRows] = useState<PpCopyIncoming | null>(null), [taken, setTaken] = useState<{ id: number; note: string } | null>(null);
   const [entityId, setEntityId] = useState(''), [paired, setPaired] = useState(false);
   const [referenceSource, setReferenceSource] = useState<PpReferenceSource>('options-grid');
   const [connection, setConnection] = useState<PpConnectionResponse | null>(null);
@@ -1042,8 +1044,9 @@ export function PpPreview() {
       </> : null}
       <p class="db-note">Catalogue ids are raw Magento values; labels are display only.</p>
     </details></section> : null}
-    <PpMigration />
-    <PpCopyBatch onPreview={previewCode} ticked={index.rows.filter(row => row.pageId && checked.includes(row.pageId)).map(row => ppBusinessCode(row.code ?? '')).filter((code): code is string => !!code)} />
+    <PpMigration onSend={rows => setSentRows(previous => ({ id: (previous?.id ?? 0) + 1, rows }))}
+      sendNote={!sentRows ? '' : taken?.id === sentRows.id ? `Sent to Copy PPs: ${taken.note}` : 'Waiting: Copy PPs is busy.'} />
+    <PpCopyBatch incoming={sentRows} onReceived={(id, note) => setTaken({ id, note })} onPreview={previewCode} ticked={index.rows.filter(row => row.pageId && checked.includes(row.pageId)).map(row => ppBusinessCode(row.code ?? '')).filter((code): code is string => !!code)} />
     <section class="db-card">
       <div class="db-card-head"><h2>Diagnostics and details</h2><span class="db-badge">Read-only</span></div>
       <details class="db-disclosure"><summary>Catalogue</summary>

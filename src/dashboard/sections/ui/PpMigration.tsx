@@ -4,14 +4,17 @@ import type { PpListResponse } from '../../../core/messages';
 import { PpMigrationDetailSchema, type PpCatalogIndexRow, type PpMigrationDetail } from '../../../shared/ppCatalog';
 import { isPpListResponse, ppListSnapshot } from '../../../entrypoints/background/ppList';
 import { loadPpIndex, ppTitleWithoutCode } from './ppPreviewModel';
-import { PP_MIGRATION_CODE_START, PP_MIGRATION_PAGE_CAP, PP_MIGRATION_READY_STATUS, ppMigrationList, ppNoCodeReason, type PpMigrationList, type PpMigrationRow } from './ppMigrationModel';
+import {
+  PP_MIGRATION_CODE_START, PP_MIGRATION_PAGE_CAP, PP_MIGRATION_READY_STATUS, ppMigrationList, ppMigrationSendRows, ppNoCodeReason, ppSendBlock,
+  type PpMigrationList, type PpMigrationRow, type PpMigrationSend,
+} from './ppMigrationModel';
 
 type Phase = { kind: 'idle' } | { kind: 'loading'; text: string } | { kind: 'error'; text: string } | { kind: 'done' };
 
 interface Loaded {
   list: PpMigrationList;
   notionAt: string | undefined;
-  magento: { readAt: number; host: string | undefined; setCodes: boolean; setsCapped: boolean } | null;
+  magento: { readAt: number; host: string | undefined; setCodes: boolean; setsCapped: boolean; labels: boolean } | null;
   /** Validado pages left unread by the page cap. */
   unread: number;
   magentoReason: string;
@@ -24,9 +27,14 @@ const time = (value: string | number | undefined): string => value === undefined
  * click, nothing is written anywhere. Lists the Validado v2 pages, which are ready, the suggested
  * new codes and how each page's New table differs from its Magento record.
  */
-export function PpMigration() {
+/**
+ * `onSend`: hands the ticked rows to the copy card. It only fills rows there; the copy card's Check and
+ * confirmation start anything. `sendNote`: what the copy card did with the last send, or that it is waiting.
+ */
+export function PpMigration({ onSend, sendNote = '' }: { onSend?: (rows: PpMigrationSend[]) => void; sendNote?: string }) {
   const [phase, setPhase] = useState<Phase>({ kind: 'idle' });
   const [loaded, setLoaded] = useState<Loaded | null>(null);
+  const [picked, setPicked] = useState<ReadonlySet<string>>(new Set()), [showNote, setShowNote] = useState(false);
   const stop = useRef(false), mounted = useRef(true);
   useEffect(() => () => { mounted.current = false; stop.current = true; }, []);
   const stopped = (): boolean => stop.current || !mounted.current;
@@ -34,7 +42,7 @@ export function PpMigration() {
 
   const read = async (): Promise<void> => {
     stop.current = false;
-    setLoaded(null);
+    setLoaded(null); setPicked(new Set()); setShowNote(false);
     show({ kind: 'loading', text: 'Reading Notion...' });
     const index = await loadPpIndex(cursor => chrome.runtime.sendMessage({ type: 'FETCH_PP_CATALOG_INDEX_PAGE', ...(cursor ? { cursor } : {}) }),
       rows => show({ kind: 'loading', text: `Reading Notion... ${rows.length} pages` }), stopped);
@@ -70,11 +78,11 @@ export function PpMigration() {
 
     const entries = magentoOk?.catalogue?.entries ?? null, readAt = magentoOk?.readAt ?? Date.now();
     const result = ppMigrationList({ index: index.rows, details,
-      magento: magentoOk ? { records: magentoOk.records ?? [], setCodes: magentoOk.catalogue?.setCodes ?? null } : null,
+      magento: magentoOk ? { records: magentoOk.records ?? [], setCodes: magentoOk.catalogue?.setCodes ?? null, labels: !!entries } : null,
       snapshot: record => ppListSnapshot(record, entries, readAt), unread });
     if (!mounted.current) return;
     setLoaded({ list: result, notionAt: index.checkedAt, unread: unread.size,
-      magento: magentoOk ? { readAt: magentoOk.readAt ?? readAt, host: magentoOk.host, setCodes: !!magentoOk.catalogue?.setCodes,
+      magento: magentoOk ? { readAt: magentoOk.readAt ?? readAt, host: magentoOk.host, setCodes: !!magentoOk.catalogue?.setCodes, labels: !!entries,
         setsCapped: magentoOk.catalogue?.setCodesCapped === true } : null,
       magentoReason: magentoOk ? '' : list?.reason ?? 'Open a Magento admin tab, then read again.' });
     show({ kind: 'done' });
@@ -91,12 +99,22 @@ export function PpMigration() {
       </div>
       {phase.kind === 'loading' ? <p class="db-note" role="status">{phase.text}</p> : null}
       {phase.kind === 'error' ? <p class="db-warn" role="alert">{phase.text}</p> : null}
-      {loaded ? <MigrationResult loaded={loaded} /> : null}
+      {loaded ? <MigrationResult loaded={loaded} send={onSend ? {
+        picked, sentNote: showNote ? sendNote : '',
+        toggle: (pageId: string) => { setShowNote(false); setPicked(previous => { const next = new Set(previous); if (!next.delete(pageId)) next.add(pageId); return next; }); },
+        send: () => {
+          const rows = ppMigrationSendRows(loaded.list.rows, picked);
+          if (!rows.length) return;
+          onSend(rows); setPicked(new Set()); setShowNote(true);
+        },
+      } : undefined} /> : null}
     </section>
   );
 }
 
-function MigrationResult({ loaded }: { loaded: Loaded }) {
+interface SendControls { picked: ReadonlySet<string>; sentNote: string; toggle: (pageId: string) => void; send: () => void }
+
+function MigrationResult({ loaded, send }: { loaded: Loaded; send?: SendControls }) {
   const { list, magento } = loaded;
   if (!list.validado) return <p class="db-empty">No Validado pages.</p>;
   return (
@@ -111,22 +129,29 @@ function MigrationResult({ loaded }: { loaded: Loaded }) {
       {loaded.unread ? <p class="db-warn">{`${loaded.unread} page(s) not read (limit ${PP_MIGRATION_PAGE_CAP} per run).`}</p> : null}
       {magento?.setsCapped ? <p class="db-warn">Only 5000 attribute sets read; Copy re-checks the set name.</p> : null}
       {magento && !magento.setCodes ? <p class="db-warn">Attribute sets not read; Copy re-checks the set name.</p> : null}
+      {send ? <div class="db-actions">
+        <button class="db-btn" type="button" disabled={!ppMigrationSendRows(list.rows, send.picked).length} onClick={send.send}>
+          {`Send ${ppMigrationSendRows(list.rows, send.picked).length} to Copy`}</button>
+        {send.sentNote ? <span class="db-note" role="status">{send.sentNote}</span> : null}
+      </div> : null}
       <div class="db-table-wrap">
         <table class="db-table">
-          <thead><tr><th>Old PP</th><th>Notion</th><th>Magento</th><th>New code</th><th>Changes</th></tr></thead>
-          <tbody>{list.rows.map(row => <MigrationRow key={row.pageId} row={row} magentoRead={!!magento} />)}</tbody>
+          <thead><tr>{send ? <th>Send</th> : null}<th>Old PP</th><th>Notion</th><th>Magento</th><th>New code</th><th>Changes</th></tr></thead>
+          <tbody>{list.rows.map(row => <MigrationRow key={row.pageId} row={row} magentoRead={!!magento} labels={!!magento?.labels} send={send} />)}</tbody>
         </table>
       </div>
     </>
   );
 }
 
-function MigrationRow({ row, magentoRead }: { row: PpMigrationRow; magentoRead: boolean }) {
-  const title = ppTitleWithoutCode(row.name, row.code);
+function MigrationRow({ row, magentoRead, labels, send }: { row: PpMigrationRow; magentoRead: boolean; labels: boolean; send?: SendControls }) {
+  const title = ppTitleWithoutCode(row.name, row.code), blocked = ppSendBlock(row);
   const label = row.state === 'open' ? `${row.pending.length} open point${row.pending.length === 1 ? '' : 's'}` : row.pending.length ? 'Show' : 'Options';
   const more = row.pending.length || row.shortOptions?.length;
   return (
     <tr>
+      {send ? <td>{blocked ? <span class="db-hint">{blocked}</span>
+        : <input type="checkbox" aria-label={`Send PP${row.code}`} checked={send.picked.has(row.pageId)} onChange={() => send.toggle(row.pageId)} />}</td> : null}
       <td><strong>{`PP${row.code}`}</strong>{title ? <div class="db-hint">{title}</div> : null}</td>
       <td>
         {row.state === 'ready' ? <span class="db-pill db-pill--ok">Ready</span>
@@ -142,15 +167,15 @@ function MigrationRow({ row, magentoRead }: { row: PpMigrationRow; magentoRead: 
       </td>
       <td>{row.magento.text}</td>
       <td>{row.suggested ? <strong class="db-mono">{row.suggested}</strong> : <span class="db-hint">{ppNoCodeReason(row, magentoRead) || '-'}</span>}</td>
-      <td><MigrationDiff row={row} /></td>
+      <td><MigrationDiff row={row} labels={labels} /></td>
     </tr>
   );
 }
 
-function MigrationDiff({ row }: { row: PpMigrationRow }) {
+function MigrationDiff({ row, labels }: { row: PpMigrationRow; labels: boolean }) {
   if (row.newProblem) return <details class="db-disclosure"><summary class="db-warn">Table issue</summary><div class="db-hint">{row.newProblem}</div></details>;
   const diff = row.diff;
-  if (!diff) return <span class="db-hint">{row.magento.status === 'one' ? 'Not compared' : '-'}</span>;
+  if (!diff) return <span class="db-hint">{row.magento.status !== 'one' ? '-' : labels ? 'Not compared' : 'Not compared (labels not read)'}</span>;
   if (!diff.added && !diff.removed && !diff.review) return <span>{`Same (${diff.same})`}</span>;
   return (
     <details class="db-disclosure">

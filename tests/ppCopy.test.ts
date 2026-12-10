@@ -6,9 +6,9 @@ import assert from 'node:assert/strict';
 import type { PpCopyPlan, PpListResponse } from '../src/core/messages';
 import type { PpListPage } from '../src/entrypoints/background/ppList';
 import { readPpListInPage } from '../src/entrypoints/background/ppList';
-import { PP_COPY_BATCH_CAP, ppCopyBatchLost, ppCopyBatchPlan, ppCopyLeftovers, ppCopyMessageId, ppCopyNewRecord, ppCopyPlan, ppCopyPrefill, ppCopyReadBack, ppCopySamePlan, ppCopySetIds } from '../src/entrypoints/background/ppCopyPlan';
+import { PP_COPY_BATCH_CAP, PP_COPY_OFF_REASON, PP_TITLE_CODE_PROBLEM, ppCopiedTo, ppCopyBatchLost, ppCopyBatchPlan, ppCopyFromCode, ppCopyLeftovers, ppCopyMessageId, ppCopyNewRecord, ppCopyPlan, ppCopyPrefill, ppCopyReadBack, ppCopySamePlan, ppCopySetIds, ppTitleHasCode } from '../src/entrypoints/background/ppCopyPlan';
 import { copyPpBatch, runPpCopy, ppCopyBatchSettled, ppCopyBatchStatus, ppCopyTiming, startPpCopyBatch } from '../src/entrypoints/background/ppCopy';
-import { PpCopyBatch, ppCopyBatchTiming } from '../src/dashboard/sections/ui/PpCopyBatch';
+import { PpCopyBatch, ppCopyBatchTiming, ppCopyMerge, ppCopyMergeNote, ppCopyWithTicks } from '../src/dashboard/sections/ui/PpCopyBatch';
 import { h, options, render } from 'preact';
 import { PP_COPY_ENABLED } from '../src/shared/flags';
 import { fillPpCopyForm, fillPpSetForm, followPpListAction, goPpSetAdd } from '../src/page/features/pp-scan/copy';
@@ -27,7 +27,7 @@ const planFor = (items: unknown[] = [source(), listItem(42, 'AS>PP0042_Pen')]): 
 test('copy plan: one record with one set, a free target, usable titles', () => {
   const { plan, problems } = ppCopyPlan(listOf([source(), listItem(42, 'AS>PP0042_Pen')]), 'PP 661', '945', TITLE);
   assert.deepEqual(problems, []);
-  assert.equal(plan!.setName, 'AS>PP0945_Caneca nova'); assert.equal(plan!.optionTitle, 'PP_Caneca nova');
+  assert.equal(plan!.setName, 'AS>PP0945_Caneca nova (PP661)'); assert.equal(plan!.optionTitle, 'PP_Caneca nova');
   assert.equal(plan!.baseSetId, '658'); assert.equal(plan!.sourceRecordId, '661'); assert.equal(plan!.sourceLabel, 'AS>PP0661_Caneca');
   assert.equal(ppCopySamePlan(plan!, planFor()), true);
   assert.equal(ppCopySamePlan(plan!, { ...plan!, title: 'other' }), false);
@@ -85,7 +85,7 @@ test('read back: pass and fail per field; leftovers say what exists', () => {
   assert.deepEqual(wrong.filter(check => !check.pass).map(check => check.field), ['Attribute set id']);
   const renamed = ppCopyReadBack(listOf([source(), { ...saved, translations: '{"option_title":{"1":"PP_Caneca nova"}}' }]).records!, plan, '968', '1110', src);
   assert.deepEqual(renamed.filter(check => !check.pass).map(check => check.field), ['Translations (kept from the source)']);
-  assert.match(ppCopyLeftovers({ setId: '1110', recordId: '968' }, plan), /attribute set 1110 .* record 968 was created .* Nothing was undone/);
+  assert.match(ppCopyLeftovers({ setId: '1110', recordId: '968' }, plan), /attribute set 1110 .* record 968 was created; check whether it is still linked to the source set 658.* Nothing was undone/);
   assert.match(ppCopyLeftovers({}, plan), /Nothing was created/);
   assert.match(ppCopyLeftovers({ setId: '1110' }, plan, { duplicate: true, copyId: '969' }), /a copy of PP661 may have been created as record 969/);
 });
@@ -157,7 +157,7 @@ test('copy run: an unclear Duplicate stops and names the set already created', a
   const result = await runPpCopy('r5', planFor(items), true);
   assert.equal(result.status, 'failed');
   assert.deepEqual(result.created, { setId: '1110' });
-  assert.match(result.reason, /step "duplicate": 2 new records/); assert.match(result.reason, /attribute set 1110 \(AS>PP0945_Caneca nova\) was created/);
+  assert.match(result.reason, /step "duplicate": 2 new records/); assert.match(result.reason, /attribute set 1110 \(AS>PP0945_Caneca nova \(PP661\)\) was created/);
   assert.match(result.reason, /a copy of PP661 may have been created/);
   assert.equal(calls.includes('save@main'), false);
 });
@@ -168,7 +168,7 @@ test('copy run: set, Duplicate, relink and Save, then a passing read back', asyn
   const gridAt = `${ADMIN}/toogas_attributesetcustomoptions/attributesetcustomoptions/index/key/${FAKE_KEY}/`;
   const { calls, helper } = admin(t, items, {
     goSetAdd: ({ go }) => { go(`${ADMIN}/catalog/product_set/add/key/${FAKE_KEY}/`); return { ok: true, reason: 'add' }; },
-    fillSet: ({ go, args }) => { assert.deepEqual({ ...args, readyWait: 0 }, { setName: 'AS>PP0945_Caneca nova', baseSetId: '658', baseSetName: 'AS>PP0661_Caneca', targetCode: '945', readyWait: 0 });
+    fillSet: ({ go, args }) => { assert.deepEqual({ ...args, readyWait: 0 }, { setName: 'AS>PP0945_Caneca nova (PP661)', baseSetId: '658', baseSetName: 'AS>PP0661_Caneca', targetCode: '945', readyWait: 0 });
       go(`${ADMIN}/catalog/product_set/edit/id/1110/key/${FAKE_KEY}/`); return { ok: true, reason: '' }; },
     follow: ({ go, items: rows, args }) => {
       if (args.action === 'duplicate') { assert.equal(args.entityId, '661'); rows.push(listItem(968, 'AS>PP0661_Caneca', { attribute_set_id: ['658'], option_title: 'PP_Caneca - Copy', translations: LABELS })); go(gridAt); }
@@ -297,7 +297,7 @@ test('leftovers: a pressed set Save whose page never settles says the set may ex
   admin(t, items, { goSetAdd: toSetAdd, fillSet: () => ({ ok: true, reason: '' }) });
   const result = await runPpCopy('l1', planFor(items), true);
   assert.equal(result.status, 'failed');
-  assert.match(result.reason, /a new attribute set \(AS>PP0945_Caneca nova\) may have been created/);
+  assert.match(result.reason, /a new attribute set \(AS>PP0945_Caneca nova \(PP661\)\) may have been created/);
   assert.doesNotMatch(result.reason, /Nothing was created/);
 });
 
@@ -808,10 +808,13 @@ async function panel(t: { after: (fn: () => void) => void }, answer: (type: stri
     input.value = value; input.dispatchEvent(new dom.window.Event('input', { bubbles: true }));
   };
   const button = (name: string) => [...root.querySelectorAll('button')].find((item: any) => item.textContent.startsWith(name)) as any;
-  const show = async (ticked: string[]) => { render(h(PpCopyBatch, { onPreview: () => '', ticked }), root); await flush(); };
+  const received: Array<[number, string]> = [];
+  const show = async (ticked: string[], incoming?: { id: number; rows: Array<{ sourceCode: string; targetCode: string; title: string }> }, extra: { enabled?: boolean } = {}) => {
+    render(h(PpCopyBatch, { onPreview: () => '', ticked, ...extra, ...(incoming ? { incoming, onReceived: (id: number, note: string) => { received.push([id, note]); } } : {}) }), root); await flush();
+  };
   // For the progress poll, which runs on its own timer: wait for the condition, bounded, never a fixed sleep.
   const until = async (done: () => boolean, ms = 2000) => { const end = Date.now() + ms; while (!done() && Date.now() < end) await flush(1); await flush(); assert.ok(done(), 'condition not reached in time'); };
-  return { root, sent, flush, field, type, button, show, until, text: () => root.textContent as string };
+  return { root, sent, received, flush, field, type, button, show, until, text: () => root.textContent as string };
 }
 
 test('batch panel: a reopened dashboard follows the running batch, and a lost status marks the row unknown (N1, N2)', async t => {
@@ -862,7 +865,7 @@ async function typedPanel(t: { after: (fn: () => void) => void }, ticked: string
 
 test('batch panel: a typed row with no tick passes the same check, with no Notion read', async t => {
   const ui = await typedPanel(t, []);
-  assert.match(ui.text(), /No rows yet\. Add one above/);
+  assert.match(ui.text(), /No rows yet\. Add one, tick PPs in the catalogue list, or send from the Migration list\./);
   await ui.addRow('PP 70', '946');
   assert.equal(ui.root.querySelectorAll('tbody tr').length, 1);
   assert.equal((ui.root.querySelector('input[aria-label="New code for PP70"]') as any).value, '946');
@@ -915,7 +918,7 @@ test('copy card: its own card marked "Changes Magento", steps top down, no separ
   assert.equal(card.querySelector('.db-card-head .db-badge').textContent, 'Changes Magento');
   assert.deepEqual([...card.querySelectorAll('h3')].map((item: any) => item.textContent), ['1. Add a row', '2. Rows (0 of at most 10)', '3. Check the rows']);
   assert.deepEqual([...card.querySelectorAll('label.db-field > span')].map((item: any) => item.textContent), ['Old PP code', 'New PP code', 'New title']);
-  assert.match(ui.text(), /No rows yet\. Add one above/);
+  assert.match(ui.text(), /No rows yet\. Add one, tick PPs in the catalogue list, or send from the Migration list\./);
   assert.deepEqual([...card.querySelectorAll('label.mhx-field--code > span')].map((item: any) => item.textContent), ['Old PP code', 'New PP code']);
   const css = readFileSync('src/ui/toolkit.css', 'utf8');
   assert.match(css, /label\.mhx-field--code input \{\s*width: 9ch;/);
@@ -932,7 +935,7 @@ test('copy card: one typed row with its title is a single copy, planned exactly 
   assert.equal(ui.field(`New title for PP661`).value, TITLE);
   await ui.check();
   assert.match(ui.text(), /4\. Confirm and copy/);
-  assert.match(ui.text(), /PP661 to PP945: set AS>PP0945_Caneca nova \(Based On 658\), copy of record 661, title PP_Caneca nova\./);
+  assert.match(ui.text(), /PP661 to PP945: set AS>PP0945_Caneca nova \(PP661\) \(Based On 658\), copy of record 661, title PP_Caneca nova\./);
   assert.equal(ui.button('Copy 1 PP').disabled, true); // until the list is confirmed
   // The same plan, through the background batch, runs the unchanged single copy end to end.
   const items = [source(), listItem(42, 'AS>PP0042_Pen')];
@@ -967,4 +970,193 @@ test('copy card: a tick changed while the rows are being checked waits, then res
   assert.equal(ui.root.querySelectorAll('tbody tr').length, 2);
   assert.equal(ui.field('New code for PP661').value, '945');
   assert.doesNotMatch(ui.text(), /4\. Confirm and copy/); // the answer was for one row, so it is not offered
+});
+
+// Part 2: rows sent from the Migration list only fill the copy card; its Check and confirmation stay the only gate.
+const sentRow = (sourceCode: string, targetCode: string, title = `Sent ${targetCode}`) => ({ sourceCode, targetCode, title });
+
+test('migration send: rows are added once per old code, a repeat updates the row, the cap still holds', () => {
+  const first = ppCopyMerge([{ sourceCode: '70', targetCode: '', title: '' }], [sentRow('661', '1000'), sentRow('70', '1001')]);
+  assert.deepEqual(first.rows, [
+    { sourceCode: '70', targetCode: '1001', title: 'Sent 1001', typed: true, from: 'migration' },
+    { sourceCode: '661', targetCode: '1000', title: 'Sent 1000', typed: true, from: 'migration' }]);
+  assert.deepEqual([first.added, first.updated, first.skipped], [1, 1, 0]);
+  assert.equal(ppCopyMergeNote(first), '1 added; 1 updated.');
+  const full = Array.from({ length: PP_COPY_BATCH_CAP - 1 }, (_, at) => ({ sourceCode: String(at + 1), targetCode: '', title: '', typed: true }));
+  const capped = ppCopyMerge(full, [sentRow('500', '1000'), sentRow('501', '1001'), sentRow('502', '1002')]);
+  assert.equal(capped.rows.length, PP_COPY_BATCH_CAP);
+  assert.deepEqual([capped.added, capped.skipped], [1, 2]);
+  assert.equal(ppCopyMergeNote(capped), `1 added; 2 not added: at most ${PP_COPY_BATCH_CAP} rows.`);
+});
+
+test('migration send: the copy card shows the sent rows marked, merges a repeat, and sends nothing to the background', async t => {
+  const ui = await panel(t, () => listOf(batchItems()));
+  await ui.show([]);
+  await ui.show([], { id: 1, rows: [sentRow('661', '945', 'Caneca nova')] });
+  assert.equal(ui.root.querySelectorAll('tbody tr').length, 1);
+  assert.match(ui.text(), /PP661from Migration list/);
+  assert.equal(ui.field('New code for PP661').value, '945');
+  assert.equal(ui.field('New title for PP661').value, 'Caneca nova');
+  assert.match(ui.text(), /From the Migration list: 1 added\./);
+  assert.deepEqual(ui.received, [[1, '1 added.']]);
+  await ui.show([], { id: 1, rows: [sentRow('661', '999')] });
+  assert.equal(ui.field('New code for PP661').value, '945', 'the same send is applied once');
+  await ui.show([], { id: 2, rows: [sentRow('661', '946', 'Caneca nova'), sentRow('70', '947')] });
+  assert.equal(ui.root.querySelectorAll('tbody tr').length, 2, 'no duplicate of PP661');
+  assert.equal(ui.field('New code for PP661').value, '946');
+  assert.match(ui.text(), /From the Migration list: 1 added; 1 updated\./);
+  assert.ok(ui.button('Remove PP70'), 'a sent row can be removed like a typed one');
+  assert.deepEqual(ui.sent, ['READ_PP_COPY_BATCH'], 'sending reads nothing and starts nothing');
+});
+
+test('migration send: over the cap the card says so and adds no more rows', async t => {
+  const ui = await panel(t, () => listOf(batchItems()));
+  await ui.show([], { id: 1, rows: Array.from({ length: PP_COPY_BATCH_CAP + 2 }, (_, at) => sentRow(String(100 + at), String(1000 + at))) });
+  assert.equal(ui.root.querySelectorAll('tbody tr').length, PP_COPY_BATCH_CAP);
+  assert.match(ui.text(), new RegExp(`From the Migration list: ${PP_COPY_BATCH_CAP} added; 2 not added: at most ${PP_COPY_BATCH_CAP} rows\\.`));
+});
+
+test('migration send: an edited code still goes through the copy pre-check, and only the confirmed Copy reaches the background', async t => {
+  const ui = await panel(t, type => type === 'READ_PP_LIST' ? listOf(batchItems())
+    : type === 'COPY_PP_BATCH' ? { source: 'magento-pp-copy-batch', status: 'done', requestId: 'x', reason: 'All rows were copied.', rows: [] } : null);
+  await ui.show([], { id: 1, rows: [sentRow('661', '945', 'Caneca nova')] });
+  ui.type('New code for PP661', '70'); await ui.flush();
+  ui.button('Check the rows').click(); await ui.flush();
+  assert.match(ui.text(), /Blocked: fix the rows/);
+  assert.equal(ui.button('Copy '), undefined);
+  ui.type('New code for PP661', '945'); await ui.flush();
+  ui.button('Check the rows').click(); await ui.flush();
+  assert.match(ui.text(), /PP661 to PP945: set AS>PP0945_Caneca nova/);
+  assert.equal(ui.sent.includes('COPY_PP_BATCH'), false, 'nothing starts before the confirmed Copy');
+  if (!PP_COPY_ENABLED) return;
+  assert.equal(ui.button('Copy 1 PP').disabled, true);
+  const confirm = ui.root.querySelector('label.db-pair input');
+  confirm.click(); await ui.flush();
+  ui.button('Copy 1 PP').click(); await ui.flush();
+  assert.equal(ui.sent.filter(type => type === 'COPY_PP_BATCH').length, 1);
+});
+
+// Review fixes P1-P4 for Part 2.
+test('migration send (P1): a title that still carries a code is flagged and blocks Check until edited', async t => {
+  const ui = await panel(t, () => listOf(batchItems()));
+  await ui.show([], { id: 1, rows: [sentRow('661', '945', 'PP661 - Caneca')] });
+  assert.match(ui.text(), new RegExp(PP_TITLE_CODE_PROBLEM.replace('.', '\\.')));
+  assert.equal(ui.button('Check the rows').disabled, true);
+  ui.type('New title for PP661', 'Caneca nova'); await ui.flush();
+  assert.equal(ui.text().includes(PP_TITLE_CODE_PROBLEM), false);
+  assert.equal(ui.button('Check the rows').disabled, false);
+  ui.button('Check the rows').click(); await ui.flush();
+  assert.match(ui.text(), /PP661 to PP945: set AS>PP0945_Caneca nova/);
+});
+
+test('migration send (P2, P4): a tick and a send that waited for a Check both apply, and "sent" is said only then', async t => {
+  let release: (value: unknown) => void = () => {};
+  const ui = await panel(t, type => type === 'READ_PP_LIST' ? new Promise(resolve => { release = resolve; }) : null);
+  await ui.show(['661']);
+  ui.type('New code for PP661', '945'); await ui.flush();
+  ui.button('Check the rows').click(); await ui.flush();
+  await ui.show(['661', '70'], { id: 1, rows: [sentRow('80', '947')] }); // both during the read
+  assert.equal(ui.root.querySelectorAll('tbody tr').length, 1);
+  assert.deepEqual(ui.received, [], 'nothing is reported as sent while the rows wait');
+  release(listOf(batchItems())); await ui.flush();
+  assert.deepEqual([...ui.root.querySelectorAll('tbody tr')].map((row: any) => row.querySelector('td').textContent),
+    ['PP661 (ticked)', 'PP70 (ticked)', 'PP80from Migration list'], 'the waiting tick is not lost');
+  assert.equal(ui.field('New code for PP661').value, '945');
+  assert.deepEqual(ui.received, [[1, '1 added.']]);
+});
+
+test('migration send (P3): a sent row on a ticked PP stays when the tick is removed', async t => {
+  assert.deepEqual(ppCopyWithTicks([{ sourceCode: '661', targetCode: '945', title: 'X', typed: true, from: 'migration' }], ['661', '70']),
+    [{ sourceCode: '70', targetCode: '', title: '' }, { sourceCode: '661', targetCode: '945', title: 'X', typed: true, from: 'migration' }], 'no second row for a sent code');
+  const ui = await panel(t, () => listOf(batchItems()));
+  await ui.show(['661']);
+  await ui.show(['661'], { id: 1, rows: [sentRow('661', '945', 'Caneca nova')] });
+  assert.equal(ui.root.querySelectorAll('tbody tr').length, 1);
+  await ui.show([], { id: 1, rows: [sentRow('661', '945', 'Caneca nova')] });
+  assert.equal(ui.root.querySelectorAll('tbody tr').length, 1);
+  assert.equal(ui.field('New code for PP661').value, '945');
+  assert.equal(ui.field('New title for PP661').value, 'Caneca nova');
+  assert.match(ui.text(), /from Migration list/);
+});
+
+// r3: the old code in the new set name (S1), the title rule on filled titles (S2) and refined (S3), the off branch (T1), wording (W1).
+test('set name (S1): the new set name carries the old code, and a copy is found from it', () => {
+  assert.equal(ppCopyPlan(listOf(batchItems()), '70', '1000', 'Pen azul').plan!.setName, 'AS>PP1000_Pen azul (PP70)');
+  for (const [label, code] of [['AS>PP1000_Caneca (PP42)', '42'], ['AS>PP1000_Caneca (PP0042)', '42'], ['AS>PP1000_Caneca nova (PP661)', '661'],
+    ['AS>PP0042_Caneca', null], ['Caneca (PP42)', null], ['AS>PP1000_Caneca (PP42) x', null], ['AS>PP1000_(PP42)', null], ['', null]] as const)
+    assert.equal(ppCopyFromCode(label), code, label);
+  const records = listOf([...batchItems(), listItem(970, 'AS>PP1000_Caneca nova (PP661)', { attribute_set_id: ['1970'], option_title: 'PP_Caneca nova' })]).records!;
+  assert.deepEqual(ppCopiedTo(records, '661'), ['1000']);
+  assert.deepEqual(ppCopiedTo(records, '70'), [], 'a copy made before the suffix (or none) is not counted');
+});
+
+test('copy pre-check (S1): a second copy of the same old code is refused; older copies without the suffix do not block', () => {
+  const copied = listOf([...batchItems(), listItem(970, 'AS>PP1000_Caneca nova (PP661)', { attribute_set_id: ['1970'], option_title: 'PP_Caneca nova' })]);
+  const again = ppCopyPlan(copied, '661', '1003', 'Caneca nova');
+  assert.equal(again.plan, undefined);
+  assert.ok(again.problems.includes('Refused: PP661 was already copied to PP1000.'), again.problems.join(' | '));
+  assert.ok(ppCopyBatchPlan(copied, rowsOf(['661', '1003'])).problems[0]!.some(problem => /already copied to PP1000/.test(problem)), 'the batch (and so the background) refuses too');
+  const old = listOf([...batchItems(), listItem(971, 'AS>PP1001_Caneca nova', { attribute_set_id: ['1971'], option_title: 'PP_Caneca nova' })]);
+  assert.ok(ppCopyPlan(old, '661', '1003', 'Caneca nova').plan, 'a test copy without the suffix is fine as it is');
+});
+
+test('title rule (S3): normal titles pass, titles that still carry a code are flagged', () => {
+  for (const title of ['Caneca_PP_3', 'PP42 - Caneca', 'PP_42', 'pp 42', '42 - Caneca', '42', '42-Caneca', '0042_Caneca', 'Caneca PP42', 'PP-42 Caneca', '42: Caneca'])
+    assert.equal(ppTitleHasCode(title), true, `flag: ${title}`);
+  for (const title of ['2 cores', '500 ml Garrafa', '4 faces', 'Copo 2 cores', '10 cm Pen', 'Caneca 350ml', '3D Caneca', 'APPLE 4', 'Pen 70', '2,5 cm Caneca', 'Caneca', ''])
+    assert.equal(ppTitleHasCode(title), false, `pass: ${title}`);
+  assert.equal(ppTitleHasCode('42 Caneca', '42'), true, 'the row\'s own old code before a word is a code');
+  assert.equal(ppTitleHasCode('42 Caneca', '661'), false);
+  assert.ok(ppCopyPlan(listOf(batchItems()), '661', '945', 'PP661 Caneca').problems.includes(PP_TITLE_CODE_PROBLEM), 'the shared plan applies the rule, so the background does too');
+});
+
+test('copy card (S2): a title filled from Magento during Check is held to the same rule and blocks Copy', async t => {
+  const coded = [listItem(661, 'AS>PP0661_Caneca', { attribute_set_id: ['658'], option_title: 'PP_0042_Caneca' }), pen(70, '70')];
+  const ui = await panel(t, () => listOf(coded));
+  await ui.show(['661']);
+  ui.type('New code for PP661', '945'); await ui.flush();
+  assert.equal(ui.button('Check the rows').disabled, false, 'the empty title is not flagged before Check');
+  ui.button('Check the rows').click(); await ui.flush();
+  assert.equal(ui.field('New title for PP661').value, '0042_Caneca');
+  assert.match(ui.text(), /Blocked: fix the rows/);
+  assert.ok(ui.text().includes(PP_TITLE_CODE_PROBLEM));
+  assert.equal(ui.button('Copy '), undefined);
+});
+
+test('switched off (T1): the background and the card refuse whatever the flag constant says', async t => {
+  const globals = globalThis as Record<string, unknown>, old = globals.chrome;
+  let touched = 0;
+  globals.chrome = new Proxy({}, { get: () => { touched++; return undefined; } });
+  const off = await copyPpBatch('off1', batchPlans(['661', '945']), true, undefined, false);
+  globals.chrome = old;
+  assert.deepEqual([off.status, off.reason, off.rows], ['off', PP_COPY_OFF_REASON, []]);
+  assert.equal(touched, 0, 'no tab or list call when off');
+  const ui = await panel(t, () => listOf(batchItems()));
+  await ui.show(['661'], undefined, { enabled: false });
+  ui.type('New code for PP661', '945'); await ui.flush();
+  ui.button('Check the rows').click(); await ui.flush();
+  assert.match(ui.text(), /Every row passed/);
+  assert.ok(ui.text().includes(PP_COPY_OFF_REASON));
+  assert.equal(ui.root.querySelector('label.db-pair input').disabled, true);
+  assert.equal(ui.button('Copy 1 PP').disabled, true);
+  assert.equal(ui.sent.includes('COPY_PP_BATCH'), false);
+});
+
+test('batch run (W1): a first row refused before any write says nothing was changed', async t => {
+  listTab(t, batchItems());
+  const copy = (async (id: string) => ({ source: 'magento-pp-copy', requestId: id, status: 'refused', reason: 'Open the PP Options Grid. Nothing was changed.', steps: [], created: {} })) as typeof runPpCopy;
+  await startPpCopyBatch('w1', batchPlans(['661', '945'], ['70', '946']), true, undefined, copy);
+  await ppCopyBatchSettled();
+  assert.match(ppCopyBatchStatus().reason, /Stopped at row 1 of 2 \(PP661 to PP945\)\. 1 row\(s\) after it were not started\. Nothing was changed in Magento\.$/);
+});
+
+test('batch run (W1): a first row that failed before any write, with "Nothing was created in Magento", still says nothing was changed', async t => {
+  listTab(t, batchItems());
+  const stop = (reason: string) => (async (id: string) => ({ source: 'magento-pp-copy', requestId: id, status: 'failed', reason, steps: [], created: {} })) as typeof runPpCopy;
+  await startPpCopyBatch('w2', batchPlans(['661', '945']), true, undefined, stop('Stopped at step "set": Open the Options Grid. Nothing was created in Magento.'));
+  await ppCopyBatchSettled();
+  assert.match(ppCopyBatchStatus().reason, /Nothing was changed in Magento\.$/);
+  await startPpCopyBatch('w3', batchPlans(['661', '945']), true, undefined, stop('Stopped at step "set": timeout. In Magento: a new attribute set (X) may have been created. Nothing was undone.'));
+  await ppCopyBatchSettled();
+  assert.match(ppCopyBatchStatus().reason, /Nothing was undone\.$/, 'a possible write is never called nothing');
 });

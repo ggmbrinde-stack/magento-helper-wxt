@@ -222,12 +222,12 @@ const batchCopy = (value: CopyPpBatchResponse): CopyPpBatchResponse => JSON.pars
 export function ppCopyBatchStatus(): CopyPpBatchResponse {
   return batch ? batchCopy(batch) : { source: 'magento-pp-copy-batch', requestId: '', status: 'none', reason: 'No batch copy has run since the extension started.', rows: [] };
 }
-/** Resolves when the running batch has finished; for tests. */
+/** Test only: resolves when the running batch has finished. */
 export const ppCopyBatchSettled = (): Promise<void> => batchJob;
 
-/** The batch entry: the flag first, before any tab call. */
-export async function copyPpBatch(requestId: string, plans: unknown, confirm: unknown, owner?: number): Promise<CopyPpBatchResponse> {
-  if (!PP_COPY_ENABLED) return { source: 'magento-pp-copy-batch', requestId, status: 'off', reason: PP_COPY_OFF_REASON, rows: [] };
+/** The batch entry: the flag first, before any tab call. `enabled` is PP_COPY_ENABLED; tests pass false to cover the off branch. */
+export async function copyPpBatch(requestId: string, plans: unknown, confirm: unknown, owner?: number, enabled: boolean = PP_COPY_ENABLED): Promise<CopyPpBatchResponse> {
+  if (!enabled) return { source: 'magento-pp-copy-batch', requestId, status: 'off', reason: PP_COPY_OFF_REASON, rows: [] };
   return startPpCopyBatch(requestId, plans, confirm, owner);
 }
 
@@ -283,7 +283,9 @@ async function runBatchRows(current: CopyPpBatchResponse, list: PpCopyPlan[], ow
     if (result.status !== 'done') {
       row.state = 'failed'; current.status = 'failed';
       const left = list.length - i - 1;
-      current.reason = `Stopped at row ${i + 1} of ${list.length} (PP${plan.sourceCode} to PP${plan.targetCode}).${left ? ` ${left} row(s) after it were not started.` : ''} Nothing was undone.`;
+      // The first row with no created id and no "may have been created" wrote nothing; a created id always names what was written.
+      const untouched = i === 0 && !row.created.setId && !row.created.recordId && !/may have been created/i.test(result.reason);
+      current.reason = `Stopped at row ${i + 1} of ${list.length} (PP${plan.sourceCode} to PP${plan.targetCode}).${left ? ` ${left} row(s) after it were not started.` : ''} ${untouched ? 'Nothing was changed in Magento.' : 'Nothing was undone.'}`;
       return;
     }
     row.state = 'done';

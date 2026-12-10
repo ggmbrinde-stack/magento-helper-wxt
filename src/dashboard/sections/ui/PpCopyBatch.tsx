@@ -4,10 +4,42 @@ import type { CopyPpBatchResponse, PpCopyPlan, PpListResponse } from '../../../c
 import { PP_COPY_ENABLED } from '../../../shared/flags';
 import { isPpListResponse, ppListMatch } from '../../../entrypoints/background/ppList';
 import { ppBusinessCode } from '../../../page/features/pp-scan/protected';
-import { PP_COPY_BATCH_CAP, PP_COPY_OFF_REASON, ppCopyBatchCapReason, ppCopyBatchLost, ppCopyBatchPlan, ppCopyPrefill } from '../../../entrypoints/background/ppCopyPlan';
+import {
+  PP_COPY_BATCH_CAP, PP_COPY_OFF_REASON, PP_TITLE_CODE_PROBLEM, ppCopyBatchCapReason, ppCopyBatchLost, ppCopyBatchPlan, ppCopyPrefill, ppTitleHasCode,
+} from '../../../entrypoints/background/ppCopyPlan';
 
-/** `typed`: added by typing its code (it may exist only in Magento); otherwise it comes from a tick. */
-type Row = { sourceCode: string; targetCode: string; title: string; typed?: boolean };
+/** `typed`: added by typing its code (it may exist only in Magento); otherwise it comes from a tick. `from`: sent from the Migration list. */
+export type PpCopyRow = { sourceCode: string; targetCode: string; title: string; typed?: boolean; from?: 'migration' };
+type Row = PpCopyRow;
+/** Rows sent from the Migration list; `id` changes on every send. */
+export interface PpCopyIncoming { id: number; rows: Array<{ sourceCode: string; targetCode: string; title: string }> }
+
+/**
+ * Merges sent rows: a row for the same old code takes the sent code and title, a new code becomes a
+ * removable row, and rows over the cap are not added. Nothing is checked or started here.
+ */
+export function ppCopyMerge(rows: PpCopyRow[], sent: PpCopyIncoming['rows'], cap: number = PP_COPY_BATCH_CAP): { rows: PpCopyRow[]; added: number; updated: number; skipped: number } {
+  const next = [...rows];
+  let added = 0, updated = 0, skipped = 0;
+  for (const item of sent) {
+    const at = next.findIndex(row => row.sourceCode === item.sourceCode);
+    if (at >= 0) { next[at] = { ...next[at]!, targetCode: item.targetCode, title: item.title, typed: true, from: 'migration' }; updated++; }
+    else if (next.length < cap) { next.push({ ...item, typed: true, from: 'migration' }); added++; }
+    else skipped++;
+  }
+  return { rows: next, added, updated, skipped };
+}
+export const ppCopyMergeNote = (merged: { added: number; updated: number; skipped: number }, cap: number = PP_COPY_BATCH_CAP): string =>
+  [merged.added ? `${merged.added} added` : '', merged.updated ? `${merged.updated} updated` : '',
+    merged.skipped ? `${merged.skipped} not added: at most ${cap} rows` : ''].filter(Boolean).join('; ') + '.';
+
+/** The ticked rows first (keeping what was typed in them), then typed and sent rows. A code with a sent row gets no second, ticked row. */
+export function ppCopyWithTicks(rows: PpCopyRow[], ticked: string[]): PpCopyRow[] {
+  const sent = new Set(rows.filter(row => row.from === 'migration').map(row => row.sourceCode));
+  return [...ticked.filter(code => !sent.has(code)).map(code => rows.find(row => !row.typed && row.sourceCode === code) ?? { sourceCode: code, targetCode: '', title: '' }),
+    ...rows.filter(row => row.typed)];
+}
+
 /** The gap between progress reads; tests shorten it. */
 export const ppCopyBatchTiming = { poll: 1000 };
 const isBatch = (value: unknown): value is CopyPpBatchResponse =>
@@ -15,19 +47,25 @@ const isBatch = (value: unknown): value is CopyPpBatchResponse =>
 const pps = (n: number): string => `${n} PP${n === 1 ? '' : 's'}`;
 
 /**
- * Copy PPs to new codes, top down: add rows (typed codes, no Notion needed, plus the PPs ticked in the
- * catalogue list), check every row, one confirmation, then the background runs the single copy for
+ * Copy PPs to new codes, top down: add rows (typed codes, no Notion needed, the PPs ticked in the
+ * catalogue list, and rows sent from the Migration list), check every row, one confirmation, then the background runs the single copy for
  * each row in turn and stops at the first failure. One row is a single copy. While PP_COPY_ENABLED is
  * off this shows the plan only, with a disabled Copy button.
  */
-export function PpCopyBatch({ ticked, onPreview }: { ticked: string[]; onPreview: (code: string) => string }) {
+/**
+ * `onReceived`: called once the sent rows are really in the table, with the note to show where they came from.
+ * `enabled`: PP_COPY_ENABLED; tests pass false to cover the switched-off card whatever the flag is.
+ */
+export function PpCopyBatch({ ticked, onPreview, incoming, onReceived, enabled = PP_COPY_ENABLED }: {
+  ticked: string[]; onPreview: (code: string) => string; incoming?: PpCopyIncoming | null; onReceived?: (id: number, note: string) => void; enabled?: boolean;
+}) {
   const [rows, setRows] = useState<Row[]>([]);
   const [list, setList] = useState<PpListResponse | null>(null);
   const [plans, setPlans] = useState<PpCopyPlan[] | null>(null), [problems, setProblems] = useState<string[][]>([]);
   const [confirmed, setConfirmed] = useState(false), [busy, setBusy] = useState(false);
   const [batch, setBatch] = useState<CopyPpBatchResponse | null>(null), [note, setNote] = useState('');
   const [addFrom, setAddFrom] = useState(''), [addTo, setAddTo] = useState(''), [addTitle, setAddTitle] = useState('');
-  const mounted = useRef(true), polling = useRef(false), applied = useRef<string | null>(null);
+  const mounted = useRef(true), polling = useRef(false), applied = useRef<string | null>(null), received = useRef(0);
   // A reopened or reloaded dashboard shows the batch that is running (or the last one) and follows it.
   useEffect(() => {
     void (async () => {
@@ -39,18 +77,25 @@ export function PpCopyBatch({ ticked, onPreview }: { ticked: string[]; onPreview
     })();
     return () => { mounted.current = false; };
   }, []);
-  // The ticks decide the ticked rows (keeping what was typed in them); typed rows stay until removed.
-  // A tick changed while a Check or title fill is reading waits until it ends, so its answer never
-  // lands on rows that changed under it.
+  const running = batch?.status === 'running', over = rows.length > PP_COPY_BATCH_CAP, locked = busy || running;
+  const coded = rows.some(row => ppTitleHasCode(row.title, row.sourceCode));
+  // The ticks decide the ticked rows (keeping what was typed in them); typed and sent rows stay until removed.
+  // A tick changed while a Check or title fill is reading waits until it ends, so its answer never lands on
+  // rows that changed under it. Rows sent from the Migration list also wait while a batch runs. Both apply in
+  // one functional update, so neither overwrites the other. They only fill rows: the Check and the
+  // confirmation below stay the only way to start a copy.
   const tickKey = ticked.join(',');
   useEffect(() => {
-    if (busy || tickKey === applied.current) return;
-    applied.current = tickKey;
-    setRows(previous => [...ticked.map(code => previous.find(row => !row.typed && row.sourceCode === code) ?? { sourceCode: code, targetCode: '', title: '' }),
-      ...previous.filter(row => row.typed)]);
+    const tick = !busy && tickKey !== applied.current, send = incoming && !locked && incoming.id !== received.current ? incoming : null;
+    if (!tick && !send) return;
+    if (tick) applied.current = tickKey;
+    if (send) received.current = send.id;
+    const apply = (previous: Row[]) => { const ticks = tick ? ppCopyWithTicks(previous, ticked) : previous; return send ? ppCopyMerge(ticks, send.rows) : { rows: ticks, added: 0, updated: 0, skipped: 0 }; };
+    setRows(previous => apply(previous).rows);
     setPlans(null); setConfirmed(false); setProblems([]); setNote('');
-  }, [tickKey, busy]);
-  const running = batch?.status === 'running', over = rows.length > PP_COPY_BATCH_CAP, locked = busy || running;
+    // The counts for the note come from the committed rows, which only this effect changes here.
+    if (send) { const note = ppCopyMergeNote(apply(rows)); setNote(`From the Migration list: ${note}`); onReceived?.(send.id, note); }
+  }, [tickKey, busy, locked, incoming?.id]);
   const reset = (): void => { setPlans(null); setConfirmed(false); setProblems([]); };
   const edit = (i: number, key: 'targetCode' | 'title') => (event: Event): void => {
     const value = (event.currentTarget as HTMLInputElement).value;
@@ -86,7 +131,7 @@ export function PpCopyBatch({ ticked, onPreview }: { ticked: string[]; onPreview
     finally { setBusy(false); }
   };
   const check = async (): Promise<void> => {
-    if (locked || !rows.length || over) return;
+    if (locked || !rows.length || over || coded) return;
     setBusy(true); reset(); setBatch(null); setNote('Checking every row against a fresh Magento list.');
     try {
       const reply = await readList();
@@ -124,7 +169,7 @@ export function PpCopyBatch({ ticked, onPreview }: { ticked: string[]; onPreview
     }
   };
   const copy = async (): Promise<void> => {
-    if (!plans || !confirmed || locked || over || !PP_COPY_ENABLED) return;
+    if (!plans || !confirmed || locked || over || !enabled) return;
     const requestId = `copy-batch-${Date.now()}`;
     setBusy(true); setNote(`Checking ${pps(plans.length)} again, then copying one after another. Keep the Options Grid tab open.`);
     try {
@@ -139,22 +184,23 @@ export function PpCopyBatch({ ticked, onPreview }: { ticked: string[]; onPreview
   const at = batch?.rows.findIndex(row => row.state === 'running') ?? -1;
   return <section class="db-card">
     <div class="db-card-head"><h2>Copy PPs to new codes</h2><span class="db-badge db-warn">Changes Magento</span></div>
-    <p class="db-note">For each row: a new attribute set Based On the source set, Magento's Duplicate of the source record, then the copy gets only the new set and title and Magento's Save. Translations are copied as they are. One row is a single copy; several rows run one after another. Every row is checked first; a failure stops the rest and nothing is undone.{PP_COPY_ENABLED ? '' : ' ' + PP_COPY_OFF_REASON}</p>
+    <p class="db-note">For each row: a new attribute set Based On the source set, Magento's Duplicate of the source record, then the copy gets only the new set and title and Magento's Save. Translations are copied as they are. One row is a single copy; several rows run one after another. Every row is checked first; a failure stops the rest and nothing is undone.{enabled ? '' : ' ' + PP_COPY_OFF_REASON}</p>
 
     <h3>1. Add a row</h3>
     <label class="db-field mhx-field--code"><span>Old PP code</span><input inputMode="numeric" maxLength={6} value={addFrom} disabled={locked} onInput={event => setAddFrom(event.currentTarget.value)} /></label>
     <label class="db-field mhx-field--code"><span>New PP code</span><input inputMode="numeric" maxLength={6} value={addTo} disabled={locked} onInput={event => setAddTo(event.currentTarget.value)} /></label>
     <label class="db-field"><span>New title</span><em>Without PP_. Leave it empty to use the source title.</em><input maxLength={200} value={addTitle} disabled={locked} onInput={event => setAddTitle(event.currentTarget.value)} /></label>
     <div class="db-actions"><button type="button" class="db-btn" disabled={locked || !addFrom.trim()} onClick={add}>Add row</button></div>
-    <p class="db-note">PPs ticked in the catalogue list are added as rows too.</p>
+    <p class="db-note">Rows also come from catalogue ticks and the Migration list.</p>
 
     <h3>2. Rows ({rows.length} of at most {PP_COPY_BATCH_CAP})</h3>
-    {!rows.length ? <p class="db-note">No rows yet. Add one above, or tick PPs in the catalogue list.</p> : <div class="db-table-wrap"><table class="db-table">
+    {!rows.length ? <p class="db-note">No rows yet. Add one, tick PPs in the catalogue list, or send from the Migration list.</p> : <div class="db-table-wrap"><table class="db-table">
       <thead><tr><th scope="col">Old PP code</th><th scope="col">New PP code</th><th scope="col">New title</th><th scope="col">Row</th></tr></thead>
       <tbody>{rows.map((row, i) => <tr key={`${i}-${row.sourceCode}`}>
-        <td>PP{row.sourceCode}{row.typed ? '' : ' (ticked)'}</td>
+        <td>PP{row.sourceCode}{row.typed ? '' : ' (ticked)'}{row.from === 'migration' ? <div class="db-hint">from Migration list</div> : null}</td>
         <td><label class="db-field mhx-field--code"><input aria-label={`New code for PP${row.sourceCode}`} inputMode="numeric" maxLength={6} value={row.targetCode} disabled={locked} onInput={edit(i, 'targetCode')} /></label></td>
         <td><label class="db-field"><input aria-label={`New title for PP${row.sourceCode}`} maxLength={200} value={row.title} disabled={locked} onInput={edit(i, 'title')} /></label>
+          {ppTitleHasCode(row.title, row.sourceCode) ? <p class="db-warn" role="alert">{PP_TITLE_CODE_PROBLEM}</p> : null}
           {problems[i]?.length ? <ul class="db-warn" role="alert">{problems[i]!.map((problem, k) => <li key={k}>{problem}</li>)}</ul> : null}</td>
         <td><div class="db-actions">
           <button type="button" class="db-btn" disabled={locked} onClick={() => void fillTitle(i)}>Fill the title from the source</button>
@@ -165,15 +211,15 @@ export function PpCopyBatch({ ticked, onPreview }: { ticked: string[]; onPreview
     {over ? <p class="db-warn" role="alert">{ppCopyBatchCapReason(rows.length)} Untick some PPs or remove typed rows.</p> : null}
 
     <h3>3. Check the rows</h3>
-    <div class="db-actions"><button type="button" class="db-btn" disabled={locked || !rows.length || over} onClick={() => void check()}>Check the rows</button></div>
+    <div class="db-actions"><button type="button" class="db-btn" disabled={locked || !rows.length || over || coded} onClick={() => void check()}>Check the rows</button></div>
     {note ? <p class="db-note" role="status">{note}</p> : null}
 
     {plans && !batch ? <div>
       <h3>4. Confirm and copy</h3>
       <p class="db-note">From the Magento list on {list?.host ?? 'the admin host'}, in this order:</p>
       <ol>{plans.map((plan, i) => <li key={`${i}-${plan.sourceCode}`}>PP{plan.sourceCode} to <strong>PP{plan.targetCode}</strong>: set <strong>{plan.setName}</strong> (Based On {plan.baseSetId}), copy of record {plan.sourceRecordId}, title <strong>{plan.optionTitle}</strong>.</li>)}</ol>
-      <label class="db-pair"><input type="checkbox" checked={confirmed} disabled={busy || !PP_COPY_ENABLED} onChange={event => setConfirmed(event.currentTarget.checked)} /> I checked this whole list.</label>
-      <div class="db-actions"><button type="button" class="db-btn db-btn--primary" disabled={!PP_COPY_ENABLED || !confirmed || busy} onClick={() => void copy()}>{`Copy ${pps(plans.length)}`}</button></div>
+      <label class="db-pair"><input type="checkbox" checked={confirmed} disabled={busy || !enabled} onChange={event => setConfirmed(event.currentTarget.checked)} /> I checked this whole list.</label>
+      <div class="db-actions"><button type="button" class="db-btn db-btn--primary" disabled={!enabled || !confirmed || busy} onClick={() => void copy()}>{`Copy ${pps(plans.length)}`}</button></div>
     </div> : null}
 
     {batch && batch.rows.length ? <div class={batch.status === 'done' || running ? 'db-note' : 'db-warn'} role={batch.status === 'done' || running ? 'status' : 'alert'}>

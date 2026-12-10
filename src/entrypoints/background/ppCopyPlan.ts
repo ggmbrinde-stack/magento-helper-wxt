@@ -18,7 +18,38 @@ const text = (value: unknown): string => typeof value === 'string' ? value : typ
 /** The title to prefill: the source title without `PP_`. */
 export const ppCopyPrefill = (record: PpListRecord): string => text(record.fields.option_title).replace(/^PP_/, '').trim();
 
-export const ppCopySetName = (targetCode: string, title: string): string => `AS>PP${targetCode.padStart(4, '0')}_${title}`;
+/**
+ * The new set name: `AS>PP<new code, 4 digits>_<title> (PP<old code>)`, e.g. `AS>PP1000_Caneca (PP42)`. The
+ * leading `AS>PP<4 digits>` still gives the new code; the suffix records which PP it was copied from. The
+ * title is at most 200 characters, so the name stays within 219.
+ */
+export const ppCopySetName = (targetCode: string, title: string, sourceCode: string): string =>
+  `AS>PP${targetCode.padStart(4, '0')}_${title} (PP${sourceCode})`;
+
+/** The old code a copy's set name ends with: `AS>PP1000_Caneca (PP42)` gives `42`; any other name gives null. */
+export function ppCopyFromCode(label: unknown): string | null {
+  const match = typeof label === 'string' ? /^AS>PP\d{4}_.* \(PP(\d{1,4})\)$/.exec(label) : null;
+  const code = match ? String(Number(match[1])) : null;
+  return code && code !== '0' ? code : null;
+}
+
+/** The new codes of the copies already made from `code`: records whose set name ends in "(PP<code>)". */
+export function ppCopiedTo(records: readonly PpListRecord[], code: string): string[] {
+  return [...new Set(records.filter(record => ppCopyFromCode(record.label) === code).map(record => record.code ?? `record ${record.entityId}`))];
+}
+
+/**
+ * A title that still carries a PP code: `PP` plus digits anywhere ("PP42 - Caneca", "PP_42", "Caneca_PP_3"),
+ * a leading number alone or before a separator ("42", "42 - Caneca", "0042_Caneca"), or the row's own old
+ * code before a word ("42 Caneca" for PP42). A leading number before a word ("2 cores", "500 ml Garrafa") is fine.
+ */
+export function ppTitleHasCode(title: string, oldCode?: string | null): boolean {
+  if (/(?:^|[^a-z])PP[\s_-]*\d/i.test(title)) return true;
+  if (/^\s*\d+\s*(?:$|[-–—_:|])/.test(title)) return true;
+  const lead = /^\s*(\d+)/.exec(title);
+  return !!lead && !!oldCode && Number(lead[1]) === Number(oldCode);
+}
+export const PP_TITLE_CODE_PROBLEM = 'Title has a code. Remove it.';
 
 /**
  * Every check that must pass before anything is written: the list read is ok, the source has one
@@ -39,6 +70,7 @@ export function ppCopyPlan(list: PpListResponse | null, sourceCode: unknown, tar
   else if (title.length > 200) problems.push('The new title is longer than 200 characters.');
   else if (protectedPpCodeIn(title)) problems.push('Refused: the new title names a protected PP.');
   else if (/^PP_/i.test(title)) problems.push('Enter the title without "PP_": it is added for you.');
+  else if (ppTitleHasCode(title, source)) problems.push(PP_TITLE_CODE_PROBLEM);
   if (!list || list.status !== 'ok' || !list.records) {
     problems.push(list ? `The Magento list is not usable (${list.status}): ${list.reason}` : 'Read the Magento list first.');
     return { problems };
@@ -52,6 +84,8 @@ export function ppCopyPlan(list: PpListResponse | null, sourceCode: unknown, tar
     const hit = ppListProtected(record);
     if (hit) problems.push(`Refused: the source record names protected PP${hit}.`);
     if (ppCopySetIds(record.fields.attribute_set_id).length !== 1) problems.push(`Record ${record.entityId} links ${ppCopySetIds(record.fields.attribute_set_id).length} attribute sets. Copy needs exactly one.`);
+    const copied = ppCopiedTo(list.records, source);
+    if (copied.length) problems.push(`Refused: PP${source} was already copied to PP${copied.join(', PP')}.`);
   }
   const taken = ppListMatch(list.records, target);
   if (taken.status !== 'none') problems.push(`PP${target} already has a Magento record (${taken.records.map(item => item.entityId).join(', ')}). Pick a free code.`);
@@ -59,7 +93,7 @@ export function ppCopyPlan(list: PpListResponse | null, sourceCode: unknown, tar
   return { problems, plan: {
     sourceCode: source, targetCode: target, sourceRecordId: record.entityId, sourceLabel: record.label,
     sourceTitle: text(record.fields.option_title), baseSetId: ppCopySetIds(record.fields.attribute_set_id)[0]!,
-    setName: ppCopySetName(target, title), optionTitle: `PP_${title}`, title,
+    setName: ppCopySetName(target, title, source), optionTitle: `PP_${title}`, title,
   } };
 }
 
@@ -156,7 +190,7 @@ export function ppCopyLeftovers(created: CopyPpResponse['created'], plan: PpCopy
   if (created.setId) parts.push(`attribute set ${created.setId} (${plan.setName}) was created`);
   // A pressed Save or a followed Duplicate may have written even when its answer was lost.
   else if (tried.set) parts.push(`a new attribute set (${plan.setName}) may have been created: look for it in Stores > Attribute Set`);
-  if (created.recordId) parts.push(`record ${created.recordId} was created and may still be linked to the source set ${plan.baseSetId}, so the source's products can show its options twice until you relink or remove it`);
+  if (created.recordId) parts.push(`record ${created.recordId} was created; check whether it is still linked to the source set ${plan.baseSetId}, because then the source's products show its options twice until you relink or remove it`);
   else if (tried.duplicate) parts.push(`a copy of PP${plan.sourceCode} may have been created${tried.copyId ? ` as record ${tried.copyId}` : ''}: check the Options Grid for a record titled "${plan.sourceTitle} - Copy", still linked to the source set ${plan.baseSetId}`);
   return parts.length ? ` In Magento: ${parts.join('; ')}. Nothing was undone.` : ' Nothing was created in Magento.';
 }
