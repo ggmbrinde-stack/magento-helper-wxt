@@ -1,24 +1,15 @@
 import { h, Fragment } from 'preact';
 import { useEffect, useRef, useState } from 'preact/hooks';
-import type { PpListResponse } from '../../../core/messages';
-import { PpMigrationDetailSchema, type PpCatalogIndexRow, type PpMigrationDetail } from '../../../shared/ppCatalog';
-import { isPpListResponse, ppListSnapshot } from '../../../entrypoints/background/ppList';
-import { loadPpIndex, ppTitleWithoutCode } from './ppPreviewModel';
+import { ppTitleWithoutCode } from './ppPreviewModel';
 import {
-  PP_MIGRATION_CODE_START, PP_MIGRATION_PAGE_CAP, PP_MIGRATION_READY_STATUS, ppMigrationList, ppMigrationSendRows, ppNoCodeReason, ppSendBlock,
-  type PpMigrationList, type PpMigrationRow, type PpMigrationSend,
+  PP_MIGRATION_CODE_START, PP_MIGRATION_PAGE_CAP, ppMigrationSendRows, ppNoCodeReason, ppSendBlock,
+  type PpMigrationRow, type PpMigrationSend,
 } from './ppMigrationModel';
+import { loadPpMigration, type PpMigrationLoaded } from './ppMigrationLoad';
 
 type Phase = { kind: 'idle' } | { kind: 'loading'; text: string } | { kind: 'error'; text: string } | { kind: 'done' };
 
-interface Loaded {
-  list: PpMigrationList;
-  notionAt: string | undefined;
-  magento: { readAt: number; host: string | undefined; setCodes: boolean; setsCapped: boolean; labels: boolean } | null;
-  /** Validado pages left unread by the page cap. */
-  unread: number;
-  magentoReason: string;
-}
+type Loaded = PpMigrationLoaded;
 
 const time = (value: string | number | undefined): string => value === undefined ? '' : new Date(value).toLocaleTimeString();
 
@@ -43,50 +34,10 @@ export function PpMigration({ onSend, sendNote = '' }: { onSend?: (rows: PpMigra
   const read = async (): Promise<void> => {
     stop.current = false;
     setLoaded(null); setPicked(new Set()); setShowNote(false);
-    show({ kind: 'loading', text: 'Reading Notion...' });
-    const index = await loadPpIndex(cursor => chrome.runtime.sendMessage({ type: 'FETCH_PP_CATALOG_INDEX_PAGE', ...(cursor ? { cursor } : {}) }),
-      rows => show({ kind: 'loading', text: `Reading Notion... ${rows.length} pages` }), stopped);
-    if (stopped()) return show({ kind: 'idle' });
-    if (index.coverage !== 'complete') return show({ kind: 'error', text: index.reason });
-
-    show({ kind: 'loading', text: 'Reading Magento...' });
-    let list: PpListResponse | null = null;
-    try { const raw: unknown = await chrome.runtime.sendMessage({ type: 'READ_PP_LIST', catalogue: true }); list = isPpListResponse(raw) ? raw : null; } catch { list = null; }
-    if (stopped()) return show({ kind: 'idle' });
-    const magentoOk = list?.status === 'ok' && list.records ? list : null;
-
-    // Lowest old codes first, so a capped run always reads the same pages.
-    const validado = index.rows.filter((row): row is PpCatalogIndexRow & { pageId: string } => row.reviewStatus === PP_MIGRATION_READY_STATUS && !!row.pageId)
-      .sort((a, b) => (Number(a.code) || Infinity) - (Number(b.code) || Infinity) || a.pageId.localeCompare(b.pageId));
-    const pages = validado.slice(0, PP_MIGRATION_PAGE_CAP);
-    const unread = new Set(validado.slice(PP_MIGRATION_PAGE_CAP).map(row => row.pageId));
-    const details = new Map<string, PpMigrationDetail>();
-    for (const [at, row] of pages.entries()) {
-      if (stopped()) return show({ kind: 'idle' });
-      show({ kind: 'loading', text: `Reading pages ${at + 1} of ${pages.length}...` });
-      let detail: PpMigrationDetail | null = null;
-      try {
-        const parsed = PpMigrationDetailSchema.safeParse(await chrome.runtime.sendMessage({ type: 'FETCH_PP_MIGRATION_DETAIL', pageId: row.pageId }));
-        detail = parsed.success ? parsed.data : null;
-      } catch { detail = null; }
-      details.set(row.pageId, detail ?? { status: 'unavailable', pageId: row.pageId, checkedAt: new Date().toISOString(),
-        reason: 'The reply could not be read.', newLines: null, pendencias: null, partial: false });
-      // Without a token or access every page fails the same way; stop and say so once.
-      if (detail && (detail.status === 'auth' || detail.status === 'access')) return show({ kind: 'error', text: detail.reason });
-    }
-    if (stopped()) return show({ kind: 'idle' });
-
-    const entries = magentoOk?.catalogue?.entries ?? null, readAt = magentoOk?.readAt ?? Date.now();
-    const result = ppMigrationList({ index: index.rows, details,
-      magento: magentoOk ? { records: magentoOk.records ?? [], setCodes: magentoOk.catalogue?.setCodes ?? null, labels: !!entries,
-        copySets: magentoOk.catalogue?.copySets ?? null } : null,
-      snapshot: record => ppListSnapshot(record, entries, readAt), unread });
+    const result = await loadPpMigration(text => show({ kind: 'loading', text }), stopped);
     if (!mounted.current) return;
-    setLoaded({ list: result, notionAt: index.checkedAt, unread: unread.size,
-      magento: magentoOk ? { readAt: magentoOk.readAt ?? readAt, host: magentoOk.host, setCodes: !!magentoOk.catalogue?.setCodes, labels: !!entries,
-        setsCapped: magentoOk.catalogue?.setCodesCapped === true } : null,
-      magentoReason: magentoOk ? '' : list?.reason ?? 'Open a Magento admin tab, then read again.' });
-    show({ kind: 'done' });
+    if (result.kind === 'done') setLoaded(result.loaded);
+    show(result.kind === 'done' ? { kind: 'done' } : result);
   };
 
   const busy = phase.kind === 'loading';
@@ -123,7 +74,7 @@ function MigrationResult({ loaded, send }: { loaded: Loaded; send?: SendControls
       <details class="db-disclosure">
         <summary>{`${list.validado} Validado · ${list.ready} ready · ${list.validado - list.ready} not ready`}</summary>
         {list.notReady.length ? <ul class="db-hint">{list.notReady.map(item => <li key={item.reason}>{`${item.reason}: ${item.count}`}</li>)}</ul> : null}
-        <p class="db-hint">{`Notion read at ${time(loaded.notionAt)}`}{magento ? ` · Magento read at ${time(magento.readAt)}${magento.host ? ` (${magento.host})` : ''}` : ''}</p>
+        <p class="db-hint">{`Notion read at ${time(loaded.notionAt)} (${loaded.read} page(s) read, ${loaded.cached} unchanged)`}{magento ? ` · Magento read at ${time(magento.readAt)}${magento.host ? ` (${magento.host})` : ''}` : ''}</p>
         <p class="db-hint">Nothing is written to Magento or Notion. Codes go to ready PPs with one Magento record.</p>
       </details>
       {magento ? null : <p class="db-warn">{`Magento not read: ${loaded.magentoReason}`}</p>}

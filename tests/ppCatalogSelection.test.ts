@@ -103,6 +103,7 @@ function fixture(connectionResult?: any, mode: 'form' | 'list' = 'form') {
   globals.chrome = { runtime: { sendMessage: (message: any) => {
     messages.push(message);
     if (message.type === 'GET_PP_FRESH_FORM_STATE') return Promise.resolve(globals.__helperState ?? { status: 'idle' });
+    if (message.type === 'READ_PP_BATCH') return Promise.resolve(globals.__runReply ?? { source: 'pp-batch', requestId: '', status: 'none', reason: '', rows: [] });
     if (message.type === 'READ_PP_COPY_BATCH') return Promise.resolve(globals.__copyReply ?? { source: 'magento-pp-copy-batch', requestId: '', status: 'none', reason: '', rows: [] });
     if (message.type === 'CHECK_PP_CONNECTION' && connectionResult !== 'pending') return Promise.resolve(connectionResult ?? { status: 'ready', reason: 'Connection ready', tabs: [{ tabId: 88, selectionToken: 'a'.repeat(64), host: 'bestofgifts.pt', kind: message.referenceSource === 'options-grid' ? 'options-grid' : 'edit', loading: false }] });
     return new Promise((resolve, reject) => pending.push({ message, resolve, reject }));
@@ -748,7 +749,7 @@ test('the Review column shows the mapped label, and the stale notice depends on 
   } finally { f.close(); }
 });
 
-test('the page shows four numbered steps in flow order, with Technical details closed at the end', async () => {
+test('the page shows Run, then the four numbered steps in a closed Details, with Technical details closed at the end', async () => {
   const f = fixture();
   try {
     const steps = Array.from(f.root.querySelectorAll<HTMLDetailsElement>('details.db-stepblock'));
@@ -756,7 +757,11 @@ test('the page shows four numbered steps in flow order, with Technical details c
     assert.deepEqual(steps.map(d => d.open), [true, false, false, false], 'only step 1 is open at first');
     const tech = f.root.querySelector<HTMLDetailsElement>('details.db-tech')!;
     assert.equal(tech.open, false); assert.equal(tech.querySelector('summary')!.textContent, 'Technical details');
-    assert.equal(tech.previousElementSibling, steps[3], 'Technical details come after the four steps');
+    // Run comes first; the four steps sit, unchanged, in a closed Details section before Technical details.
+    const details = tech.previousElementSibling as HTMLDetailsElement;
+    assert.equal(details.querySelector('summary')!.textContent, 'Details'); assert.equal(details.open, false);
+    assert.ok(steps.every(step => step.parentElement === details), 'the four steps are inside Details');
+    assert.equal(details.previousElementSibling!.querySelector('h2')!.textContent, 'Run', 'the Run card is right before Details');
     await f.prepare();
     assert.deepEqual(Array.from(f.root.querySelectorAll<HTMLDetailsElement>('details.db-stepblock')).map(d => d.open), [false, false, true, false], 'a pick opens step 3');
   } finally { f.close(); }

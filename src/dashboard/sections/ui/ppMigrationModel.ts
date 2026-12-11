@@ -192,7 +192,9 @@ export function ppMigrationList(input: PpMigrationInput): PpMigrationList {
       ({ ...base, state, reason, pending, magento, newProblem, diff });
     if (!code) return done('check', 'No usable code');
     if ((codeCount.get(code) ?? 0) > 1) return done('check', 'Code on two pages');
-    if (!detail) return done('check', input.unread?.has(row.pageId ?? '') ? 'Over page limit' : 'Page not read');
+    // With Magento read, a page without one usable record is not opened (it cannot run anyway).
+    if (!detail) return done('check', input.unread?.has(row.pageId ?? '') ? 'Over page limit'
+      : input.magento && magento.status !== 'one' ? `Not read: ${magento.text}` : 'Page not read');
     // The full error stays available as a detail line.
     if (detail.status !== 'found') return done('check', 'Read failed', [detail.reason]);
     const pending = ppPendencias(detail.pendencias);

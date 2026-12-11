@@ -35,6 +35,8 @@ export const PpCatalogIndexRowSchema = z.object({
   reviewStatus: z.string().nullable(),
   /** "Opções de personalização" (short names); null when unreadable, absent from older replies. */
   options: z.array(z.string()).nullable().optional(),
+  /** Notion's last_edited_time, so an unchanged page body is not read again; absent from older replies. */
+  lastEditedAt: z.string().nullable().optional(),
 });
 export type PpCatalogIndexRow = z.infer<typeof PpCatalogIndexRowSchema>;
 export const PpCatalogIndexPageSchema = z.object({

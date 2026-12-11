@@ -1,7 +1,7 @@
 import test, { type TestContext } from 'node:test';
 import assert from 'node:assert/strict';
 import { runInNewContext } from 'node:vm';
-import { freshFormUrl, freshFormIssue, isNativePpReference, readFreshForm, cancelFreshForm, freshFormState, helperState, ppLaneFailure, ppApplyStatus, applyPpPlan, savePpForm, PP_WRITES_OFF_REASON, PP_FORM_NOT_LOADED } from '../src/entrypoints/background/ppFreshForm';
+import { freshFormUrl, freshFormIssue, isNativePpReference, readFreshForm, cancelFreshForm, freshFormState, helperState, ppLaneFailure, ppApplyStatus, applyPpPlan, savePpForm, updatePpCopyForm, PP_WRITES_OFF_REASON, PP_FORM_NOT_LOADED } from '../src/entrypoints/background/ppFreshForm';
 import { PP_WRITES_ENABLED } from '../src/shared/flags';
 import { applyPpPlanRows, placePpItemRows } from '../src/page/features/pp-scan/apply';
 import { removePpItemRows } from '../src/page/features/pp-scan/remove';
@@ -377,6 +377,34 @@ test('background Apply refuses a helper form it cannot read for its PP code', as
   assert.match(response.reason, /could not be read to check its PP code/);
   assert.deepEqual(f.removed, [77]);
   assert.equal(f.injected.some(options => changers.has(options.func)), false);
+});
+
+// A Run's update step on the copy's form, in the helper tab the Run opened (tab 77, record 966).
+test('Run update: PP429 and PP601 are refused before the form is read; nothing is injected', async t => {
+  const f = fixture(t);
+  // N1: its own write switch comes first, as in Apply and Save.
+  assert.deepEqual(await updatePpCopyForm('run-u0', 77, '966', '430', applyRows, [], () => assert.fail('never checked'), false), { ok: false, reason: PP_WRITES_OFF_REASON });
+  for (const [code, entity] of [['429', '966'], ['601', '966'], ['430', '429'], ['430', '601']]) {
+    const answer = await updatePpCopyForm('run-u1', 77, entity!, code!, applyRows, [], () => assert.fail('never checked'), true);
+    assert.equal(answer.ok, false);
+    assert.match(answer.reason, /PP429 is UNCERTAIN|PP601 is protected|protected PP record/);
+  }
+  assert.equal(f.injected.length, 0);
+});
+
+test('Run update: a form that does not hold what was confirmed is left unchanged; a form naming PP601 is refused', async t => {
+  const f = fixture(t);
+  const seen: boolean[] = [];
+  const answer = await settle(t, updatePpCopyForm('run-u2', 77, '966', '430', applyRows, applyRows, (_form, after) => { seen.push(after); return 'The form of PP1000 does not hold the options you confirmed.'; }, true));
+  assert.deepEqual(answer, { ok: false, reason: 'The form of PP1000 does not hold the options you confirmed. Nothing was changed.' });
+  assert.deepEqual(seen, [false], 'checked once, before any change');
+  assert.equal(f.injected.some(options => changers.has(options.func)), false, 'nothing was removed or added');
+  f.nativeData.general.option_title = 'AS>PP0601_CANETAS';
+  const named = await settle(t, updatePpCopyForm('run-u3', 77, '966', '430', applyRows, [], () => assert.fail('never checked'), true));
+  assert.equal(named.ok, false);
+  assert.match(named.reason, /PP601/);
+  assert.equal(f.injected.some(options => changers.has(options.func)), false);
+  assert.deepEqual(f.removed, [], 'the Run, not this step, closes its own tab');
 });
 
 // The PP Apply/Save lane is switched off for this release. With the switch off the handler answers

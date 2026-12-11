@@ -474,3 +474,51 @@ export interface CopyPpBatchResponse {
   reason: string;
   rows: PpCopyBatchRow[];
 }
+
+/**
+ * One PP of a Run: copy it to its new code (or use the copy a past Run left), then remove and add rows
+ * on the copy's form and press one Save. The background checks every field again before it acts.
+ */
+export interface PpBatchPlan {
+  /** The copy the user confirmed. */
+  copy: PpCopyPlan;
+  /** A copy an earlier Run made and did not update: no copy runs, only the update and the Save. */
+  copied?: { recordId: string };
+  /** The Notion page, its title and its New and Pendências lines as read when the user confirmed. */
+  pageId: string;
+  name: string;
+  newLines: string[];
+  pendencias: string[];
+  /** Rows the copy keeps, rows to add (in Notion order) and rows to remove. */
+  keep: PpApplyPlanRow[];
+  add: PpApplyPlanRow[];
+  remove: PpApplyPlanRow[];
+}
+/** Run the confirmed PPs one after another, after one confirmation of the whole list. */
+export interface RunPpBatchRequest { type: 'RUN_PP_BATCH'; requestId: string; plans: PpBatchPlan[]; confirm: boolean }
+/** The current or last Run, for its progress and its end summary. */
+export interface ReadPpBatchRequest { type: 'READ_PP_BATCH' }
+/** Stop the Run once the PP it is on has finished. */
+export interface StopPpBatchRequest { type: 'STOP_PP_BATCH'; requestId: string }
+export interface PpBatchRow {
+  sourceCode: string;
+  targetCode: string;
+  state: 'ready' | 'running' | 'done' | 'skipped' | 'error';
+  /** The step running now, or where the row ended. */
+  step: 'check' | 'copy' | 'update' | 'save' | '';
+  /** What happened, in plain words. */
+  detail: string;
+  /** What this row left in Magento, in plain words (for an Error: what is left to check or finish). */
+  left: string;
+  created: { setId?: string; recordId?: string };
+  /** The copy is stuck on the source set (the copy card's "Finish this copy"). */
+  rescue?: PpCopyRescue;
+  shopWarning?: string;
+}
+export interface PpBatchResponse {
+  source: 'pp-batch';
+  requestId: string;
+  status: 'off' | 'none' | 'refused' | 'running' | 'stopped' | 'done';
+  reason: string;
+  rows: PpBatchRow[];
+}

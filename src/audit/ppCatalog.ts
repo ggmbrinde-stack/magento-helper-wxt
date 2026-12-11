@@ -26,6 +26,19 @@ function cellText(value: unknown): string | null {
   return parts.every(part => typeof part === 'string') ? parts.join('; ') : null;
 }
 
+/**
+ * Page body reads keep to about 2.5 requests a second, under Notion's average limit of 3 a second
+ * (the Migration list read about 250 a minute, REA 2026-12-10). Every body read takes the next slot.
+ */
+const NOTION_GAP_MS = 400;
+let nextNotionSlot = 0;
+async function paced<T>(call: () => Promise<T>): Promise<T> {
+  const now = Date.now(), at = Math.max(now, nextNotionSlot);
+  nextNotionSlot = at + NOTION_GAP_MS;
+  if (at > now) await new Promise(resolve => setTimeout(resolve, at - now));
+  return call();
+}
+
 /** Summaries only. The dashboard schedules bounded pages after an explicit click. */
 export async function loadPpCatalogIndexPage(cursor?: unknown): Promise<PpCatalogIndexPage> {
   const failure = (status: PpCatalogIndexPage['status'], reason: string): PpCatalogIndexPage =>
@@ -47,7 +60,8 @@ export async function loadPpCatalogIndexPage(cursor?: unknown): Promise<PpCatalo
       const reviewName = record(review[review.type === 'status' ? 'status' : 'select']).name;
       return { pageId: typeof row.id === 'string' && /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(row.id) ? row.id : null,
         code: text(record(props['Código PP']).rich_text), name: text(record(props.PP).title),
-        reviewStatus: typeof reviewName === 'string' ? reviewName : null, options: labels(props['Opções de personalização']) };
+        reviewStatus: typeof reviewName === 'string' ? reviewName : null, options: labels(props['Opções de personalização']),
+        lastEditedAt: typeof row.last_edited_time === 'string' ? row.last_edited_time : null };
     }), hasMore: page.hasMore, nextCursor: page.nextCursor, checkedAt: new Date().toISOString(),
     reason: 'Summary page read. Uniqueness and completeness depend on the remaining pages.' };
   } catch (error) {
@@ -125,6 +139,34 @@ async function readBody(token: string, pageId: string): Promise<{ lines: string[
   };
   await visit(pageId, 0);
   return { lines, partial };
+}
+
+/** A Run's fresh check of one page: its Estado and page id, in one paced request. Read only. */
+export interface PpReviewState {
+  status: 'found' | 'not-found' | 'multiple' | 'auth' | 'access' | 'network';
+  pageId: string | null;
+  reviewStatus: string | null;
+  reason: string;
+}
+export async function loadPpReviewState(code: unknown): Promise<PpReviewState> {
+  const out = (status: PpReviewState['status'], reason: string, pageId: string | null = null, reviewStatus: string | null = null): PpReviewState =>
+    ({ status, pageId, reviewStatus, reason });
+  if (typeof code !== 'string' || !code.trim() || code.length > 128) return out('not-found', 'The PP code is empty.');
+  try {
+    const { notionToken } = await loadSettings();
+    if (!notionToken) return out('auth', 'Configure the Notion integration in Settings.');
+    const page = await paced(() => queryDatabasePage(notionToken, PP_CATALOG_DATABASE, { property: 'Código PP', rich_text: { equals: code } }, 2));
+    if (page.results.length > 1 || page.hasMore) return out('multiple', `Two Notion pages have the code ${code}.`);
+    const row = record(page.results[0]);
+    if (typeof row.id !== 'string') return out('not-found', `No Notion page has the code ${code}.`);
+    const review = record(record(row.properties).Estado);
+    const name = record(review[review.type === 'status' ? 'status' : 'select']).name;
+    return out('found', '', row.id, typeof name === 'string' ? name : null);
+  } catch (error) {
+    if (error instanceof NotionApiError && error.status === 401) return out('auth', 'Notion sign-in failed. Check Settings.');
+    if (error instanceof NotionApiError && (error.status === 403 || error.status === 404)) return out('access', 'The integration cannot read PP Catalog V2.');
+    return out('network', 'Notion could not be read.');
+  }
 }
 
 /** User-triggered reference lookup. Uses the existing worker-only credential path. */
@@ -217,7 +259,7 @@ export async function loadPpMigrationDetail(pageId: unknown): Promise<PpMigratio
       let cursor: string | undefined;
       do {
         if (requests >= MIGRATION_REQUESTS) return { blocks, complete: false };
-        const page = await listBlockChildrenPage(notionToken, blockId, cursor);
+        const page = await paced(() => listBlockChildrenPage(notionToken, blockId, cursor));
         requests++;
         blocks.push(...page.results.map(record));
         if (!page.hasMore) return { blocks, complete: true };

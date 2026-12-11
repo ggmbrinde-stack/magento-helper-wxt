@@ -14,6 +14,7 @@ import {
 import { fillPpCopyForm, readPpCopyFields, fillPpSetForm, followPpListAction, goPpSetAdd, type PpCopyPageStep } from '../../page/features/pp-scan/copy';
 import { pressPpSave, readPpSaveOutcome, type PpSaveOutcome, type PpSavePress } from '../../page/features/pp-scan/save';
 import { readPpReadiness } from '../../page/features/pp-scan/readiness';
+import { PP_RUN_BUSY, ppRunBusy } from './ppRunLock';
 
 const GRID_ROUTE = /\/toogas_attributesetcustomoptions\/attributesetcustomoptions\/index(?:\/|$)/;
 // Duplicate answers with a redirect to the copy's own edit page (live r3 run, 2026-12-09).
@@ -246,6 +247,7 @@ export async function runPpCopy(requestId: string, plan: unknown, confirm: unkno
     ({ source: 'magento-pp-copy', requestId, status, reason, steps, created, ...extra });
   if (confirm !== true) return out('refused', 'Copy needs your confirmation on the summary screen. Nothing was changed.');
   if (!isPlan(plan)) return out('refused', 'The copy plan is not complete. Check it again. Nothing was changed.');
+  if (ppRunBusy(requestId)) return out('refused', PP_RUN_BUSY);
   if (running) return out('refused', 'Another copy is running. Wait for it to finish. Nothing was changed.');
   running = true;
   const mark = (step: PpCopyStep['step'], state: PpCopyStep['state'], detail: string): void => {
@@ -380,6 +382,30 @@ export async function runPpCopy(requestId: string, plan: unknown, confirm: unkno
 }
 
 /**
+ * A Run's update step: open record `recordId` (a copy, set `label`) through its own Edit link from the
+ * user's Options Grid, in a helper tab in front, and wait for its form and fields. Read only: nothing
+ * is filled or pressed here. The caller owns the tab; on a failure it is already closed.
+ */
+export async function openPpEditHelper(host: string, recordId: string, label: string, owner?: number): Promise<{ tabId?: number; reason: string }> {
+  let helper: number | undefined;
+  try {
+    const gridUrl = await gridTab(host);
+    if (!gridUrl) return { reason: `Open the PP Options Grid on ${host} in Magento, then run again.` };
+    helper = await openHelper(gridUrl);
+    const h = helperTools(helper, new URL(gridUrl).origin, host);
+    await h.settle(null, GRID_ROUTE);
+    page(await h.run(followPpListAction, [{ action: 'edit' as const, entityId: recordId, label, pageSize: PP_LIST_PAGE_SIZE, maxPages: PP_LIST_MAX_PAGES }]),
+      `Record ${recordId} could not be opened.`);
+    await h.waitForm(recordId);
+    await h.waitFields(recordId);
+    return { tabId: helper, reason: '' };
+  } catch (error) {
+    await closeHelper(helper, owner);
+    return { reason: error instanceof CopyStop ? error.message : `Record ${recordId} could not be opened.` };
+  }
+}
+
+/**
  * "Finish this copy": only the Save step of a stopped copy, for that exact record. Gates: the flag, the
  * user's confirmation, one copy at a time, a full rescue, then a fresh list proving the record is still
  * the untouched copy on the source set (ppCopyFinishCheck) and, in its form, that the new set is offered
@@ -391,6 +417,7 @@ export async function finishPpCopy(requestId: string, rescue: unknown, confirm: 
   if (!enabled) return out('off', PP_COPY_OFF_REASON);
   if (confirm !== true) return out('refused', 'Finishing the copy needs your confirmation. Nothing was changed.');
   if (!isPpCopyRescue(rescue)) return out('refused', 'The copy to finish is not complete. Nothing was changed.');
+  if (ppRunBusy(requestId)) return out('refused', PP_RUN_BUSY);
   if (running || batch?.status === 'running') return out('refused', 'Another copy is running. Wait for it to finish. Nothing was changed.');
   const held = (batch?.rows ?? []).flatMap(row => row.rescue ? [row.rescue] : []);
   if (held.length && !held.some(item => ppCopySameRescue(item, rescue)))
@@ -459,6 +486,7 @@ export async function startPpCopyBatch(requestId: string, plans: unknown, confir
   if (confirm !== true) return out('refused', 'The batch needs your confirmation of the whole list. Nothing was changed.');
   if (!Array.isArray(plans) || !plans.length || !plans.every(isPlan)) return out('refused', 'The batch list is not complete. Check it again. Nothing was changed.');
   if (plans.length > PP_COPY_BATCH_CAP) return out('refused', ppCopyBatchCapReason(plans.length));
+  if (ppRunBusy(requestId)) return out('refused', PP_RUN_BUSY);
   if (running || batch?.status === 'running') return out('refused', 'Another copy is running. Wait for it to finish. Nothing was changed.');
   const list = plans as PpCopyPlan[];
   // Locked before the list read, so a second press cannot pass while the first is checking.

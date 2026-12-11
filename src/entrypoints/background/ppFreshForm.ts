@@ -11,6 +11,7 @@ import { ppBusinessCode, protectedPpInSnapshot, protectedPpRefusal, protectedPpR
 import { ppListRefusal } from './ppList';
 import { PP_WRITES_ENABLED } from '../../shared/flags';
 import { PP_ADMIN_HOSTS as HOSTS } from '../../shared/ppHosts';
+import { PP_RUN_BUSY, ppRunBusy } from './ppRunLock';
 
 export const PP_WRITES_OFF_REASON = 'PP Apply/Save is switched off in this version (preview only). Nothing was changed in Magento.';
 
@@ -857,6 +858,7 @@ export async function applyPpPlan(id: unknown, entityId: unknown, owner: number 
   // The lane switch comes first: with it off, nothing else is checked and no tab is touched.
   // The router never passes `writesEnabled`; only tests force it on.
   if (writesEnabled !== true) return refused('invalid', PP_WRITES_OFF_REASON);
+  if (ppRunBusy(id)) return refused('busy', PP_RUN_BUSY);
   if (typeof id !== 'string' || !/^[a-z0-9-]{1,80}$/i.test(id) || typeof entityId !== 'string' || !/^[1-9]\d{0,15}$/.test(entityId) ||
     (referenceSource !== 'options-grid' && referenceSource !== 'exact-record') ||
     (selection !== undefined && !validSelection(selection)) || !validPlanRows(rows)) {
@@ -966,6 +968,74 @@ async function readStoredPp(tabId: number, url: string, entityId: string): Promi
   return { reason: 'the record was not ready to read within 30 seconds' };
 }
 
+/**
+ * A Run's update on one copy, in the helper tab the Run opened (its form and fields are ready): remove
+ * the rows, add the rows, number them, then read the form again. `check` says what is wrong with a form
+ * read before (false) or after (true) the change; any answer stops the update. Nothing is saved here:
+ * on success the tab is recorded as the filled form, so the Save lane accepts exactly this tab.
+ */
+export async function updatePpCopyForm(requestId: string, tabId: number, entityId: string, ppCode: string,
+  add: PpApplyPlanRow[], remove: PpApplyPlanRow[], check: (form: ScanPpDraftResponse, after: boolean) => string,
+  writesEnabled: boolean = PP_WRITES_ENABLED): Promise<{ ok: boolean; reason: string }> {
+  const fail = (reason: string): { ok: boolean; reason: string } => ({ ok: false, reason });
+  // The lane switch comes first, as in Apply and Save.
+  if (writesEnabled !== true) return fail(PP_WRITES_OFF_REASON);
+  if (protectedPpRequest(ppCode, entityId)) return fail(protectedPpRequest(ppCode, entityId)!);
+  if (active || await blockingLeftover() || await filledTab() !== undefined) return fail('Another helper job or an unsaved helper form is open. Nothing was changed.');
+  const job: ReadJob = { id: requestId, entityId, owner: undefined, cancelled: false, referenceSource: 'exact-record', done: undefined!, tabId, ppCode };
+  active = job;
+  // Every planned row answered, each with the wanted outcome.
+  const all = (report: unknown, outcome: string, count: number): boolean => {
+    const results = report && typeof report === 'object' ? (report as { results?: unknown }).results : undefined;
+    return Array.isArray(results) && results.length === count && results.every(result => (result as { outcome?: unknown })?.outcome === outcome);
+  };
+  try {
+    const form = await readHelperForm(job);
+    if (!form) return fail('The copy\'s form could not be read. Nothing was changed.');
+    const hit = protectedPpInSnapshot(form);
+    if (hit) return fail(protectedPpRefusal(hit, 'the Magento form title'));
+    const before = check(form, false);
+    if (before) return fail(`${before} Nothing was changed.`);
+    try { await chrome.scripting.executeScript({ target: { tabId, frameIds: [0] }, world: 'MAIN', func: activatePpOptionsTab }); } catch { /* the lanes open it too */ }
+    await waitMs(400);
+    if (remove.length) {
+      const [removed] = await bounded(chrome.scripting.executeScript({ target: { tabId, frameIds: [0] }, world: 'MAIN',
+        func: removePpItemRows, args: [remove, ppCode] }) as Promise<chrome.scripting.InjectionResult<unknown>[]>, 90_000, job);
+      if (!all(removed?.result, 'removed', remove.length)) return fail('Not every row could be removed from the form. Nothing was saved.');
+      await waitMs(600);
+    }
+    for (let at = 0; at < add.length; at += 3) {
+      const [added] = await bounded(chrome.scripting.executeScript({ target: { tabId, frameIds: [0] }, world: 'MAIN',
+        func: applyPpPlanRows, args: [add.slice(at, at + 3), ppCode] }) as Promise<chrome.scripting.InjectionResult<unknown>[]>, 90_000, job);
+      if (!all(added?.result, 'added', add.slice(at, at + 3).length)) return fail('Not every row could be added to the form. Nothing was saved.');
+    }
+    if (add.length) {
+      const [placed] = await bounded(chrome.scripting.executeScript({ target: { tabId, frameIds: [0] }, world: 'MAIN',
+        func: placePpItemRows, args: [add, true, null, 'append'] }) as Promise<chrome.scripting.InjectionResult<unknown>[]>, 90_000, job);
+      const report = placed?.result as Partial<PpPlacementReport> | undefined;
+      if (typeof report?.sortTotal !== 'number' || report.sortSet !== report.sortTotal) return fail('The Sort of the added rows could not be set. Nothing was saved.');
+    }
+    const after = await readHelperForm(job);
+    if (!after) return fail('The form could not be read after the change. Nothing was saved.');
+    const wrong = check(after, true);
+    if (wrong) return fail(`${wrong} Nothing was saved.`);
+    await setApplyTab(tabId, entityId, requestId);
+    return { ok: true, reason: `${remove.length} row(s) removed and ${add.length} added. Not saved yet.` };
+  } catch {
+    return fail('The form could not be changed safely. Nothing was saved.');
+  } finally {
+    if (active === job) active = null;
+  }
+}
+
+/** Close a Run's helper tab without saving, forget it as the filled form, and bring the dashboard back. */
+export async function discardHelperForm(tabId: number, owner?: number): Promise<void> {
+  try { await chrome.tabs.remove(tabId); } catch { /* already closed */ }
+  if (applyTab === tabId) await setApplyTab(undefined);
+  else if ((await readFilledTab())?.tabId === tabId) await setApplyTab(undefined);
+  await backToOwner(owner);
+}
+
 /** Read the open helper form as it is now. It never reloads the tab, so unsaved rows survive. */
 async function readHelperForm(job: ReadJob): Promise<ScanPpDraftResponse | undefined> {
   if (job.tabId === undefined) return undefined;
@@ -1019,6 +1089,7 @@ async function saveFilledForm(requestId: unknown, entityId: unknown, tabId: unkn
   // The lane switch comes first: with it off, nothing else is checked and no tab is touched.
   // The router never passes `writesEnabled`; only tests force it on.
   if (writesEnabled !== true) return refused('invalid', PP_WRITES_OFF_REASON);
+  if (ppRunBusy(requestId)) return refused('busy', PP_RUN_BUSY);
   let sortBefore: PpSortCapture | undefined;
   const withSort = (response: SavePpFormResponse, snapshot?: ScanPpDraftResponse): SavePpFormResponse => sortBefore
     ? { ...response, sortDiagnostic: { entityId: base.entityId, before: sortBefore,

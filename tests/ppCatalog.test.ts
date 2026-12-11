@@ -115,7 +115,7 @@ test('index reads only summary properties, preserves exact codes and missing fie
   assert.equal(result.status, 'page'); assert.equal(result.hasMore, true); assert.equal(result.nextCursor, 'next');
   assert.equal(result.rows[0]!.code, ' 0049 '); assert.equal(result.rows[0]!.reviewStatus, 'A rever');
   assert.equal(result.rows[1]!.code, null); assert.equal(result.rows[1]!.name, null);
-  assert.deepEqual(Object.keys(result.rows[0]!).sort(), ['code', 'name', 'options', 'pageId', 'reviewStatus']); // options: the migration list's short names
+  assert.deepEqual(Object.keys(result.rows[0]!).sort(), ['code', 'lastEditedAt', 'name', 'options', 'pageId', 'reviewStatus']); // options: the migration list's short names; lastEditedAt: its cache key
   assert.equal(calls.length, 2); assert.ok(calls.every(call => !call.url.includes('/blocks/')));
   assert.deepEqual(calls[1]!.body, { page_size: 100, start_cursor: 'requested-cursor' });
 });

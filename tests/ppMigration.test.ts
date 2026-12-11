@@ -170,7 +170,7 @@ const magentoList = (records: PpListRecord[]) => ({ source: 'magento-options-lis
 
 test('migration card: empty until clicked, then the counts, read times, ready rows with codes and the differences; nothing is written', async t => {
   const ui = await card(t, message => message.type === 'FETCH_PP_CATALOG_INDEX_PAGE' ? indexPage([page(1, '558'), page(2, '30'), page(3, '31', 'A rever')])
-    : message.type === 'READ_PP_LIST' ? magentoList([record('558', '700')])
+    : message.type === 'READ_PP_LIST' ? magentoList([record('558', '700'), record('30', '702')])
     : message.type === 'FETCH_PP_MIGRATION_DETAIL' ? detail(message.pageId === id(1) ? 1 : 2, message.pageId === id(1) ? {} : { pendencias: ['Confirmar A4'] })
     : assert.fail('unexpected ' + message.type));
   assert.equal(ui.sent.length, 0, 'nothing is read before the click');
@@ -184,7 +184,7 @@ test('migration card: empty until clicked, then the counts, read times, ready ro
   assert.match(ui.text(), /Notion read at .* · Magento read at .*\(bestofgifts\.pt\)/);
   const rows = [...ui.root.querySelectorAll('tbody tr')].map((row: any) => row.textContent as string);
   assert.equal(rows.length, 2);
-  assert.match(rows[0]!, /PP30.*Open points1 open point.*Confirmar A4.*Not in Magento/);
+  assert.match(rows[0]!, /PP30.*Open points1 open point.*Confirmar A4.*Record 702/);
   assert.match(rows[1]!, /PP558.*Ready.*Record 7001001\+4 -2 =0/, 'code 1000 is held by an attribute set');
   assert.ok(ui.root.querySelectorAll('tbody tr')[0].querySelector('details li'), 'the open point is folded in its row');
   assert.ok(ui.button('Read again'));
@@ -196,7 +196,7 @@ test('migration card: at most 200 page reads per run, the lowest codes first; ca
     ? { ...indexPage(index.slice((message as { cursor?: string }).cursor ? 100 * Number((message as { cursor?: string }).cursor) : 0).slice(0, 100)),
       hasMore: !(message as { cursor?: string }).cursor || Number((message as { cursor?: string }).cursor) < 2,
       nextCursor: (message as { cursor?: string }).cursor ? String(Number((message as { cursor?: string }).cursor) + 1) : '1' }
-    : message.type === 'READ_PP_LIST' ? { ...magentoList([]), catalogue: { ...magentoList([]).catalogue, setCodesCapped: true } }
+    : message.type === 'READ_PP_LIST' ? { ...magentoList(index.map((_, at) => record(String(at + 2), String(5000 + at)))), catalogue: { ...magentoList([]).catalogue, setCodesCapped: true } }
     : detail(Number(message.pageId!.slice(-12))));
   ui.button('Read list').click();
   await ui.until(() => /202 Validado/.test(ui.text()));
@@ -205,6 +205,31 @@ test('migration card: at most 200 page reads per run, the lowest codes first; ca
   assert.match(ui.text(), /Over page limit: 2/);
   assert.match(ui.text(), /PP203.*Check by hand.*Over page limit/, 'the highest codes are the ones left out');
   assert.match(ui.text(), /Only 5000 attribute sets read; Copy re-checks the set name\./);
+});
+
+test('migration card: a page with no single Magento record is not opened, and an unchanged page comes from the session cache', async t => {
+  const edited = (row: PpCatalogIndexRow, at: string): PpCatalogIndexRow => ({ ...row, lastEditedAt: at });
+  let at558 = '2026-12-10T09:00:00.000Z';
+  const ui = await card(t, message => message.type === 'FETCH_PP_CATALOG_INDEX_PAGE'
+    ? indexPage([edited(page(1, '558'), at558), edited(page(2, '29'), at558), edited(page(3, '30'), at558), edited(page(9, '429'), at558)])
+    : message.type === 'READ_PP_LIST' ? magentoList([record('558', '700'), record('30', '702'), record('30', '703'), record('429', '429')])
+    : detail(Number(message.pageId!.slice(-12))));
+  const store: Record<string, unknown> = {};
+  (globalThis as any).chrome.storage = { session: { get: async (key: string) => (key in store ? { [key]: store[key] } : {}), set: async (value: Record<string, unknown>) => { Object.assign(store, value); } } };
+  ui.button('Read list').click();
+  await ui.until(() => /4 Validado/.test(ui.text()));
+  assert.deepEqual(ui.sent, ['FETCH_PP_CATALOG_INDEX_PAGE', 'READ_PP_LIST', 'FETCH_PP_MIGRATION_DETAIL'], 'only PP558 is opened: 29 has no record, 30 has two, 429 is protected');
+  assert.match(ui.text(), /Not read: Not in Magento: 1/);
+  assert.match(ui.text(), /1 page\(s\) read, 0 unchanged/);
+  ui.sent.length = 0;
+  ui.button('Read again').click();
+  await ui.until(() => /0 page\(s\) read, 1 unchanged/.test(ui.text()));
+  assert.deepEqual(ui.sent, ['FETCH_PP_CATALOG_INDEX_PAGE', 'READ_PP_LIST'], 'the unchanged page is not read again');
+  at558 = '2026-12-10T10:00:00.000Z';
+  ui.sent.length = 0;
+  ui.button('Read again').click();
+  await ui.until(() => /1 page\(s\) read, 0 unchanged/.test(ui.text()));
+  assert.deepEqual(ui.sent, ['FETCH_PP_CATALOG_INDEX_PAGE', 'READ_PP_LIST', 'FETCH_PP_MIGRATION_DETAIL'], 'an edited page is read again');
 });
 
 test('migration send: only ready rows with one record and a code can be picked; the rest say why', () => {

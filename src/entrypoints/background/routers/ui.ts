@@ -15,6 +15,7 @@ import { isPpPreviewSender, isPpDraftScanResponse, ppPreviewTab, PP_PREVIEW_TAB_
 import { readFreshForm, cancelFreshForm, helperState, checkPpConnection, applyPpPlan, savePpForm } from '../ppFreshForm';
 import { readPpList } from '../ppList';
 import { copyPpBatch, finishPpCopy, ppCopyBatchStatus } from '../ppCopy';
+import { ppBatchStatus, runPpBatch, stopPpBatch } from '../ppBatch';
 import {
   activatePpOptionsTab,
   ppEntityIdFromUrl,
@@ -61,6 +62,15 @@ export const handleUiMessage: LaneRouter = (message, ctx) => {
     if (!isPpPreviewSender(ctx)) ctx.sendResponse({ source: 'magento-pp-copy-batch', requestId, status: 'refused', reason: 'Open PP Preview in the extension dashboard.', rows: [] });
     else if (message.type === 'READ_PP_COPY_BATCH') ctx.sendResponse(ppCopyBatchStatus());
     else void copyPpBatch(requestId, message.plans, message.confirm, ctx.senderTabId).then(ctx.sendResponse);
+    return true;
+  }
+
+  if (message?.type === 'RUN_PP_BATCH' || message?.type === 'READ_PP_BATCH' || message?.type === 'STOP_PP_BATCH') {
+    const requestId = typeof message.requestId === 'string' ? message.requestId.slice(0, 80) : '';
+    if (!isPpPreviewSender(ctx)) ctx.sendResponse({ source: 'pp-batch', requestId, status: 'refused', reason: 'Open PP Preview in the extension dashboard.', rows: [] });
+    else if (message.type === 'READ_PP_BATCH') ctx.sendResponse(ppBatchStatus());
+    else if (message.type === 'STOP_PP_BATCH') ctx.sendResponse(stopPpBatch(requestId));
+    else void runPpBatch(requestId, message.plans, message.confirm, ctx.senderTabId).then(ctx.sendResponse);
     return true;
   }
 

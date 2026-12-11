@@ -12,6 +12,7 @@ import { PpBatchWork, ppBatchCounts, ppPreviewBatchResult, PP_BATCH_RUN_CAP, ppA
 import { ppPlanFaces } from './ppReconcileModel';
 import { PpCopyBatch, type PpCopyIncoming } from './PpCopyBatch';
 import { PpMigration } from './PpMigration';
+import { PpRun } from './PpRun';
 
 // Apply, Save, Remove and Order are switched off in this build; Preview keeps working.
 const writesOff = !PP_WRITES_ENABLED;
@@ -724,6 +725,9 @@ export function PpPreview() {
   const tickedCount = checked.length;
   return <div class="db-stack">
     <p class="db-note">{writesOff ? PP_WRITES_OFF_NOTE : 'Previewing changes nothing. Apply and Save need your confirmation.'}</p>
+    <PpRun />
+    {/* Everything one by one: the Migration list, Copy PPs, Apply and Save. Moved here, unchanged. */}
+    <details class="db-disclosure"><summary>Details</summary>
     <Step n={1} title="Migration list" open={!!steps[1]} onToggle={value => toggleStep(1, value)}>
     <PpMigration onSend={rows => { focusStep(2); setSentRows(previous => ({ id: (previous?.id ?? 0) + 1, rows })); }}
       sendNote={!sentRows ? '' : taken?.id === sentRows.id ? `Sent to Copy PPs: ${taken.note}` : 'Waiting: Copy PPs is busy.'} />
@@ -1046,6 +1050,7 @@ export function PpPreview() {
           </div> : null}
       </div> : <p class="db-note">{writesOff ? 'Apply and Save are off in this version (preview only).' : 'Nothing to save yet. Apply a plan first.'}</p>}
     </Step>
+    </details>
     <details class="db-disclosure db-tech"><summary>Technical details</summary>
     {saveState.response?.sortDiagnostic ? <section class="db-card">
       <h2>Save Sort diagnostic</h2>

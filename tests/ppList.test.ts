@@ -11,6 +11,7 @@ import { ppFaceRows, ppOptionRows } from '../src/dashboard/sections/ui/ppPreview
 
 import './ppCopy.test';
 import './ppMigration.test';
+import './ppBatch.test';
 import { ADMIN, FAKE_KEY, LIVE_ADMIN_DOM, listItem, listRead, optionsJson, respond } from './ppListFixture';
 
 const okPage = (items: unknown[], total = items.length): PpListPage => ({ status: 200, contentType: 'application/json', redirected: false, json: { items, totalRecords: total } });
