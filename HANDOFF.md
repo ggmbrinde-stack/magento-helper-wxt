@@ -3,71 +3,66 @@
 Short verified state. Rules: [AGENTS.md](AGENTS.md). Commands and links:
 [docs/REFERENCE.md](docs/REFERENCE.md). The map of roles and tools: [SKILLS.md](SKILLS.md).
 Role handoffs: `coordination/handoffs/<role>.md` (ignored by Git). Older handoffs in `docs/shared/`
-are history.
+are history. Feature in progress, in full: `coordination/handoffs/feature-pp-batch.md`.
 
-## Current state (2026-12-07)
+## Current state (2026-12-14)
 
-- Checkout `C:\Users\User\Videos\GGM\repos\bog-studio`, branch `experimental`, HEAD `7e80101`
-  (= `origin/experimental`, nothing unpushed, no stashes).
-- `main` at `32323f3` (PR #2 merge). GitHub release **BOG Helper 0.2.2** (tag `0.2.2`) published
-  2026-12-04. `package.json` version `0.2.2` (the "Current version 0.2.1" line in `AGENTS.md` is stale).
-- PP Apply/Save is off (`PP_WRITES_ENABLED = false`); PP Preview is read-only.
-- `7e80101` (2026-12-05): PP Preview reads only the "New" location table of a Notion PP page,
-  media blocks no longer mark a page partial, the batch counts "previewed" codes, the picked row is
-  tracked by page id. Reviewed by the Reviewer session.
-- **Uncommitted, 17 entries, two groups:**
-  1. **Team system** (10): `AGENTS.md`, `SKILLS.md` (now the map), `.claude/team.json`,
-     `.claude/agents/{tickets,docs}.md` (new), one line in `coder/reviewer/release/rea.md`,
-     `.claude/skills/handoff/SKILL.md` (adds `/handoff role`). Finished and checked; waits for the
-     user's yes to commit.
-  2. **Updates section** (7): `package.json` (adds `test:updates`), `Dashboard.tsx`,
-     `dashboard.css`, `sections/ui/Updates.tsx`, `sections/ui/updatesModel.ts`,
-     `shell/useUpdates.ts`, `tests/updates.test.ts`. Dashboard update notice (step 2 of the
-     installer plan). Builds and tests pass; waits for the user's Chrome test, then a commit.
+- Branch `experimental`, HEAD `4050742` (= `origin/experimental`, nothing unpushed).
+- `main` at `32323f3`; tag `0.2.2` (release 2026-12-04); `package.json` version `0.2.2`.
+- Flags: `PP_COPY_ENABLED = true` (experimental only), `PP_WRITES_ENABLED = false`,
+  `WRITES_ENABLED = false`. Test builds patch `PP_WRITES_ENABLED` to true; never committed.
+- Pushed since 2026-12-07 (all CI green, checked): PP Migration list, Copy PP (single, batch,
+  rescue), tidy PP Preview, Apply/Save lane hardening (`1a04061`), helper tab after reload
+  (`b8972b9`), PP batch Run (`4050742`).
+- **Uncommitted, 20 entries, two groups:**
+  1. **PP batch "stable and fast" round** (13 modified): `src/audit/ppCatalog.ts`,
+     `src/core/messages/ui.ts`, `src/dashboard/sections/ui/{PpRun.tsx,ppRunModel.ts}`,
+     `src/entrypoints/background/{ppBatch,ppBatchPlan,ppCopy,ppFreshForm,ppList,ppRunLock}.ts`,
+     `routers/ui.ts`, `tests/{ppBatch,ppCopy}.test.ts`. Reviewer accepted (incl. fixes). Waits for
+     the live test on build r8, then the user's yes to commit via Release.
+  2. **Updates section** (7, not ours): `package.json` (`test:updates`), `Dashboard.tsx`,
+     `dashboard.css`, `Updates.tsx`, `updatesModel.ts`, `useUpdates.ts`, `tests/updates.test.ts`.
+     Status as of 2026-12-07: waits for the user's Chrome test and a Reviewer pass. Never stage it
+     with PP work.
 
 ## Verified
 
-2026-12-07, Node 22.23.5, this checkout with all 17 entries in place (all exit 0):
-`npm run typecheck`, `npm test` (18 suites, 0 failures, includes `test:updates`),
-`npm run check:ui`, `npm run check:notion`, `npm run build`.
-`.claude/team.json` parses (exit 0); `AGENTS.md` is 199 lines; no em dashes in the team files.
-CI green on `7e80101` (2026-12-05).
+- 2026-12-10/11, Node 22.23.5, by the Command Center on this checkout: typecheck, test:pp-selection,
+  pp-apply, pp-save, pp-preview, `npm test` (0 not ok), check:ui, check:notion, zip, all exit 0, for
+  each committed round. CI `validate` green on `1a04061`, `b8972b9`, `4050742`.
+- Stable round (group 1): QA 3 all exit 0 reported by Complex Coding 2026-12-12; Reviewer ran
+  typecheck, lanes, features, notion, ui and `npm test` (781 pass, 0 fail), exit 0. Last nit
+  (check-only stop): typecheck and test:pp-selection exit 0 (reported). Build r8 export: zip and
+  typecheck exit 0 (Command Center).
+- Live (REA, 2026-12-10): copy PP558 -> PP990 (record 977, set 1119), Remove 5, Add 3, two Saves;
+  only 977 changed; PP429/PP601 refused on every path with `1a04061` (r6).
 
 ## Not verified
 
-- Updates section in a real Chrome (menu, daily GitHub check, "Copiar comando", "Recarregar").
-  No Reviewer pass recorded for it yet (QA 2).
-- PP 42 preview in the user's Chrome with the `7e80101` build.
-- Authenticated Magento, live Notion reads from the extension, `install.cmd` against release 0.2.2.
-- A fresh Coding session naming only its block of `SKILLS.md`.
+- The batch Run on live Magento (never run). The stable round live. Translations, price and other
+  fields of added rows after a save. Shop sort order (PP990 has no products). Worker restart mid-Run.
+- Updates section in Chrome.
 
 ## Decisions
 
-- 2026-12-03: `experimental` for all work, `main` via PR + green `validate` + merge commit; tags
-  `n.n.n` without `v`; repository stays public; colleagues install with `install.cmd`.
-- 2026-12-04: PP Apply/Save is the one approved Magento write exception; switched off from 0.2.2
-  until PP429/PP601 entity ids are added and a live throwaway test passes.
-- 2026-12-05, PP sync direction (user): Notion is the source of truth and always wins. Only
-  `Estado = Validado` may sync; any other status is blocked with an alert. A PP only in Notion is
-  created in Magento. Review and confirm by batch.
-- 2026-12-05: team system (areas, Tickets and Documentation roles, the map, renewal after 3
-  compactions). Desktop sessions cannot start as a role file and connectors are not per session, so
-  the map is an instruction, not a hard limit.
-- PP429 uncertain (never replay); PP601 protected.
+- 2026-12-03 to 2026-12-04: as in AGENTS.md (branches, releases, PP Apply/Save exception).
+- 2026-12-09: Copy PP approved and on in experimental. 2026-12-10: "Finish this copy" approved.
+- 2026-12-10: batch = copy + remove + add + one Save per PP; one confirmation; stop and report on
+  any failure from the copy step on; only the pre-check skips; never undo or delete; max 5 per Run.
+- 2026-12-11: about 800 old PPs become about 400 new ones; merges only in Notion (future V3); the
+  Run copies the first old code by order to the next free code from 1000; old PPs never touched;
+  products later; only the user runs it, from experimental, stable-polished; no Magento DB backup
+  (the tool's proof and run log are the safety record); the "Chrome Agent (BOG)" shortcut may get
+  anti-throttling flags.
 
 ## Open decisions
 
-- PP sync design, waiting on the user: drop the Reconcile card (duplicate-and-reduce)?
-  `AS>PP0042` always equals Notion `42`? How a PP is created in Magento by hand? Magento-only PPs?
-  Option names equal or mapped? PP429/PP601 stay blocked? Test on the QA Magento first? Approval to
-  widen Magento writes (create records, remove rows, batch)?
-- Notion API version update (`2022-06-28`), QA 3, separate task.
-- Open PP findings: F4 (partial Apply recorded as Applied), F6 (Stop busy during Notion lookup),
-  F7 (unreachable check), N3 (8-request cap on converted pages).
-- CI attaching release assets; Magento/PP specialist; 17 npm vulnerabilities; stale Notion pages.
+- Notion write-back of the new code ("Migrado para PP1005"): needs its own plan.
+- V3 database: not yet created; the Run must read it before the real migration.
+- PP_COPY_ENABLED / PP batch for `main`: the user's separate yes at release.
 
 ## Next actions
 
-1. User: commit the team system (Command Center, with the user's yes).
-2. User: Chrome test of the Updates section and PP 42 preview; then Reviewer pass and commit.
-3. User: answer the PP sync questions; then the Command Center writes the sync plan (no code).
+1. User + REA: live batch test on 2 small v2 PPs with build r8 (user loads r8 and confirms each Run).
+2. Complex Coding: fix live findings; then Release commits group 1 (user's yes).
+3. Live test on 10 PPs, then raise `PP_BATCH_CAP` to 25 (user's yes); V3 reading when V3 exists.
