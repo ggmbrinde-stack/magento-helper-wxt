@@ -14,7 +14,7 @@ import {
 import { fillPpCopyForm, readPpCopyFields, fillPpSetForm, followPpListAction, goPpSetAdd, type PpCopyPageStep } from '../../page/features/pp-scan/copy';
 import { pressPpSave, readPpSaveOutcome, type PpSaveOutcome, type PpSavePress } from '../../page/features/pp-scan/save';
 import { readPpReadiness } from '../../page/features/pp-scan/readiness';
-import { PP_RUN_BUSY, ppRunBusy } from './ppRunLock';
+import { PP_RUN_BUSY, ppRunBusy, ppRunWindow, setPpRunWindow } from './ppRunLock';
 
 const GRID_ROUTE = /\/toogas_attributesetcustomoptions\/attributesetcustomoptions\/index(?:\/|$)/;
 // Duplicate answers with a redirect to the copy's own edit page (live r3 run, 2026-12-09).
@@ -203,7 +203,9 @@ async function gridTab(host: string): Promise<string | null> {
 
 /** In front, so Chrome does not throttle the page's scripts as it does in hidden tabs (23 s late live). */
 async function openHelper(gridUrl: string): Promise<number> {
-  const tab = await timed(chrome.tabs.create({ url: gridUrl, active: true }));
+  // During a Run the helper opens in the Run's window; a window the user closed falls back to the current one.
+  const tab = await timed(chrome.tabs.create({ url: gridUrl, active: true, ...ppRunWindow() }))
+    .catch(error => { if (!ppRunWindow().windowId) throw error; setPpRunWindow(undefined); return timed(chrome.tabs.create({ url: gridUrl, active: true })); });
   if (typeof tab.id !== 'number') throw new CopyStop('No helper tab could be opened.');
   // An active tab in a window behind another one is still hidden: raise its window too.
   try { if (typeof tab.windowId === 'number') await timed(chrome.windows.update(tab.windowId, { focused: true })); } catch { /* best effort */ }

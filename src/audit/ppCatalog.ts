@@ -2,7 +2,7 @@ import {
   getDatabase, loadSettings, queryDatabasePage, listBlockChildrenPage, NotionApiError,
 } from '../shared/notion/client';
 import {
-  PP_CATALOG_DATABASE, type PpCatalogDefinition, type PpCatalogResponse,
+  PP_CATALOG_DATABASE, ppTableRow, type PpCatalogDefinition, type PpCatalogResponse,
   type PpCatalogIndexPage, type PpMigrationDetail,
 } from '../shared/ppCatalog';
 
@@ -19,11 +19,14 @@ function text(value: unknown): string | null {
   return parts.every(part => typeof part === 'string') ? parts.join('') : null;
 }
 
-/** A table cell can hold several lines; keep them separable instead of gluing the words together. */
+/**
+ * A table cell's rich-text parts are formatting runs of one text, so they are joined as written: a
+ * separator would split one label into pieces. Lines in a cell arrive as "\n" inside the text.
+ */
 function cellText(value: unknown): string | null {
   if (!Array.isArray(value)) return null;
   const parts = value.map(segment => text([segment]));
-  return parts.every(part => typeof part === 'string') ? parts.join('; ') : null;
+  return parts.every(part => typeof part === 'string') ? parts.join('') : null;
 }
 
 /**
@@ -119,7 +122,7 @@ async function readBody(token: string, pageId: string): Promise<{ lines: string[
         if (block.type === 'table_row' && Array.isArray(value.cells)) {
           const cells = value.cells.map(cellText);
           if (cells.some(cell => cell === null)) partial = true;
-          line = cells.map(cell => cell ?? '[Unreadable cell]').join(' | ');
+          line = ppTableRow(cells.map(cell => cell ?? '[Unreadable cell]'));
         }
         if (line) {
           const remaining = 12000 - characters;
@@ -147,6 +150,8 @@ export interface PpReviewState {
   pageId: string | null;
   reviewStatus: string | null;
   reason: string;
+  /** Notion's last_edited_time of the page, so a Run can tell the page is unchanged. */
+  lastEditedAt?: string | null;
 }
 export async function loadPpReviewState(code: unknown): Promise<PpReviewState> {
   const out = (status: PpReviewState['status'], reason: string, pageId: string | null = null, reviewStatus: string | null = null): PpReviewState =>
@@ -161,7 +166,7 @@ export async function loadPpReviewState(code: unknown): Promise<PpReviewState> {
     if (typeof row.id !== 'string') return out('not-found', `No Notion page has the code ${code}.`);
     const review = record(record(row.properties).Estado);
     const name = record(review[review.type === 'status' ? 'status' : 'select']).name;
-    return out('found', '', row.id, typeof name === 'string' ? name : null);
+    return { ...out('found', '', row.id, typeof name === 'string' ? name : null), lastEditedAt: typeof row.last_edited_time === 'string' ? row.last_edited_time : null };
   } catch (error) {
     if (error instanceof NotionApiError && error.status === 401) return out('auth', 'Notion sign-in failed. Check Settings.');
     if (error instanceof NotionApiError && (error.status === 403 || error.status === 404)) return out('access', 'The integration cannot read PP Catalog V2.');
@@ -303,7 +308,7 @@ export async function loadPpMigrationDetail(pageId: unknown): Promise<PpMigratio
           const cells = row.type === 'table_row' && Array.isArray(record(row.table_row).cells)
             ? (record(row.table_row).cells as unknown[]).map(cellText) : null;
           if (!cells || cells.some(cell => cell === null)) { partial = true; continue; }
-          newLines.push(cells.join(' | '));
+          newLines.push(ppTableRow(cells as string[]));
         }
         continue;
       }

@@ -30,7 +30,7 @@ export interface PpListPageRead {
  * fetch, JSON or DOM parsing it uses. Self-contained: no imports, because `chrome.scripting`
  * serializes it. GET only, same origin only, no redirects followed.
  */
-export async function readPpListInPage(args: { pageSize: number; maxPages: number; catalogue: boolean }): Promise<PpListPageRead> {
+export async function readPpListInPage(args: { pageSize: number; maxPages: number; catalogue: boolean; entityId?: string }): Promise<PpListPageRead> {
   const out: PpListPageRead = { state: 'no-key', pages: [] };
   const form = 'toogas_attributesetcustomoptions_attributesetcustomoptions_form';
   const isObject = (value: unknown): value is Record<string, unknown> => !!value && typeof value === 'object' && !Array.isArray(value);
@@ -71,6 +71,8 @@ export async function readPpListInPage(args: { pageSize: number; maxPages: numbe
       url.searchParams.set('sorting[field]', 'attributesetcustomoptions_id');
       url.searchParams.set('sorting[direction]', 'asc');
       url.searchParams.set('filters[placeholder]', 'true');
+      // One record only: the grid's id range filter. A grid that ignores it answers with every record.
+      if (args.entityId) { url.searchParams.set('filters[attributesetcustomoptions_id][from]', args.entityId); url.searchParams.set('filters[attributesetcustomoptions_id][to]', args.entityId); }
       url.searchParams.set('paging[pageSize]', String(args.pageSize));
       url.searchParams.set('paging[current]', String(current));
       url.searchParams.set('isAjax', 'true');
@@ -428,7 +430,7 @@ const timed = <T>(promise: Promise<T>): Promise<T> => new Promise((resolve, reje
 
 /** Background: find an open Magento admin tab and run the read there. Never a background fetch. */
 /** `labelsFor`: the host whose labels the dashboard already holds; another host reads its own. */
-export async function readPpList(catalogue: boolean, labelsFor?: string): Promise<PpListResponse> {
+export async function readPpList(catalogue: boolean, labelsFor?: string, entityId?: string): Promise<PpListResponse> {
   try {
     const found = (await timed(chrome.tabs.query({ url: [...HOSTS].map(host => `https://${host}/*`) }))).filter(adminAddress);
     // A sleeping (discarded, status 'unloaded') or still loading admin tab is never injected into.
@@ -446,7 +448,8 @@ export async function readPpList(catalogue: boolean, labelsFor?: string): Promis
         // The default (isolated) world: page scripts cannot reach the functions this read uses.
         [injection] = await timed(chrome.scripting.executeScript({
           target: { tabId: tab.id!, frameIds: [0] }, func: readPpListInPage,
-          args: [{ pageSize: PP_LIST_PAGE_SIZE, maxPages: PP_LIST_MAX_PAGES, catalogue: catalogue && host !== labelsFor }],
+          args: [entityId ? { pageSize: 20, maxPages: 1, catalogue: false, entityId }
+            : { pageSize: PP_LIST_PAGE_SIZE, maxPages: PP_LIST_MAX_PAGES, catalogue: catalogue && host !== labelsFor }],
         }));
       } catch (error) { if (error instanceof Error && error.message === 'Read timed out') timedOut = true; else asleep = true; continue; }
       const read = injection?.result as PpListPageRead | undefined;
@@ -459,4 +462,18 @@ export async function readPpList(catalogue: boolean, labelsFor?: string): Promis
   } catch {
     return fail('unavailable', 'The Magento list could not be read safely. Retry.');
   }
+}
+
+/**
+ * One record, read again: the grid filtered on its id (one small request). When the grid does not
+ * honour the filter, the full list is read instead. Read only, like the list.
+ */
+export async function readPpRecord(entityId: string, read: typeof readPpList = readPpList): Promise<{ status: PpListResponse['status']; record?: PpListRecord; host?: string; reason: string }> {
+  if (!/^[1-9]\d{0,15}$/.test(entityId)) return { status: 'invalid', reason: 'The record id is not valid.' };
+  // Any odd answer to the filtered read falls back to the full list, which alone decides "signed out".
+  let list = await read(false, undefined, entityId);
+  if (list.status !== 'ok' || list.records?.length !== 1 || list.records[0]!.entityId !== entityId) list = await read(false);
+  if (list.status !== 'ok' || !list.records) return { status: list.status, reason: list.reason, host: list.host };
+  const record = list.records.find(item => item.entityId === entityId);
+  return record ? { status: 'ok', record, host: list.host, reason: '' } : { status: 'ok', host: list.host, reason: `Record ${entityId} is not in the Magento list.` };
 }

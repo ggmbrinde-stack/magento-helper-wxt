@@ -10,3 +10,9 @@ export function setPpRunLock(requestId: string): void { runId = requestId; }
 export function ppRunBusy(requestId: unknown): string {
   return runId && !(typeof requestId === 'string' && requestId.startsWith(`${runId}-`)) ? PP_RUN_BUSY : '';
 }
+
+// The Run's own window: helper tabs open there as its active tab, so Chrome never treats them as hidden
+// background tabs, and the user can see which window not to use.
+let windowId: number | undefined;
+export function setPpRunWindow(id: number | undefined): void { windowId = id; }
+export const ppRunWindow = (): { windowId?: number } => windowId === undefined ? {} : { windowId };

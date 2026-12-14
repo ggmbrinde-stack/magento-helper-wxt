@@ -7,7 +7,8 @@ import type { PpCopyPlan, PpListResponse } from '../src/core/messages';
 import type { PpListPage } from '../src/entrypoints/background/ppList';
 import { readPpListInPage } from '../src/entrypoints/background/ppList';
 import { PP_COPY_BATCH_CAP, PP_COPY_OFF_REASON, PP_TITLE_CODE_PROBLEM, ppCopiedTo, ppCopyFinishCheck, ppCopyLeftoverSets, ppCopyBatchLost, ppCopyBatchPlan, ppCopyFromCode, ppCopyLeftovers, ppCopyMessageId, ppCopyNewRecord, ppCopyPlan, ppCopyPrefill, ppCopyReadBack, ppCopySamePlan, ppCopySetIds, ppTitleHasCode } from '../src/entrypoints/background/ppCopyPlan';
-import { copyPpBatch, finishPpCopy, runPpCopy, ppCopyBatchSettled, ppCopyBatchStatus, ppCopyTiming, startPpCopyBatch } from '../src/entrypoints/background/ppCopy';
+import { copyPpBatch, finishPpCopy, openPpEditHelper, runPpCopy, ppCopyBatchSettled, ppCopyBatchStatus, ppCopyTiming, startPpCopyBatch } from '../src/entrypoints/background/ppCopy';
+import { ppRunWindow, setPpRunWindow } from '../src/entrypoints/background/ppRunLock';
 import { PpCopyBatch, ppCopyBatchTiming, ppCopyMerge, ppCopyMergeNote, ppCopyWithTicks } from '../src/dashboard/sections/ui/PpCopyBatch';
 import { h, options, render } from 'preact';
 import { PP_COPY_ENABLED } from '../src/shared/flags';
@@ -1658,4 +1659,20 @@ test('finish run (front): Finish brings its helper to the front before the waits
   await finishPpCopy('y2', rescue, true, undefined, true);
   const after = calls.slice(calls.indexOf('follow'));
   assert.ok(after.indexOf('front') !== -1 && after.indexOf('front') < after.indexOf('ready@main'), after.join(' '));
+});
+
+test('Run window: during a Run the helper tab opens in the Run\'s own window; a closed Run window falls back to the current one', async t => {
+  const { calls } = admin(t, [source()], { follow: () => ({ ok: false, reason: 'not found' }) });
+  const chrome = (globalThis as { chrome: { tabs: { create: (props: Record<string, unknown>) => Promise<unknown> } } }).chrome;
+  const create = chrome.tabs.create, made: Array<Record<string, unknown>> = [];
+  chrome.tabs.create = async props => { made.push(props); if (props.windowId === 66) throw new Error('No window with id: 66.'); return create(props); };
+  t.after(() => setPpRunWindow(undefined));
+  setPpRunWindow(55);
+  await openPpEditHelper(new URL(ADMIN).hostname, '700', 'AS>PP1000_X (PP661)');
+  assert.equal(made[0]!.windowId, 55);
+  setPpRunWindow(66);
+  await openPpEditHelper(new URL(ADMIN).hostname, '700', 'AS>PP1000_X (PP661)');
+  assert.deepEqual(made.slice(1).map(props => props.windowId), [66, undefined], 'the closed window is dropped, the tab opens in the current window');
+  assert.deepEqual(ppRunWindow(), {});
+  assert.equal(calls.filter(call => call === 'create').length, 2);
 });

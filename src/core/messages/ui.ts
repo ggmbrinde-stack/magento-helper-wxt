@@ -489,6 +489,12 @@ export interface PpBatchPlan {
   name: string;
   newLines: string[];
   pendencias: string[];
+  /** The page's last_edited_time when its New lines were read; unchanged at the Run, the body is not read again. */
+  lastEditedAt?: string;
+  /** When the page body was read (Notion rounds last_edited_time to the minute, so a read close to it is read again). */
+  bodyReadAt?: string;
+  /** A copy that already holds the New options: the Run only checks it (proof), nothing is written. Needs `copied`. */
+  checkOnly?: true;
   /** Rows the copy keeps, rows to add (in Notion order) and rows to remove. */
   keep: PpApplyPlanRow[];
   add: PpApplyPlanRow[];
@@ -505,7 +511,7 @@ export interface PpBatchRow {
   targetCode: string;
   state: 'ready' | 'running' | 'done' | 'skipped' | 'error';
   /** The step running now, or where the row ended. */
-  step: 'check' | 'copy' | 'update' | 'save' | '';
+  step: 'check' | 'copy' | 'update' | 'save' | 'proof' | '';
   /** What happened, in plain words. */
   detail: string;
   /** What this row left in Magento, in plain words (for an Error: what is left to check or finish). */
@@ -514,11 +520,31 @@ export interface PpBatchRow {
   /** The copy is stuck on the source set (the copy card's "Finish this copy"). */
   rescue?: PpCopyRescue;
   shopWarning?: string;
+  /** Milliseconds per step of this PP. */
+  timings?: Partial<Record<'check' | 'copy' | 'update' | 'save' | 'proof', number>>;
+  /** The proof checks: the source unchanged, the new record right after Save, and in the final pass. */
+  proof?: { source?: 'same' | 'changed' | 'unread'; afterSave?: PpProofResult; final?: PpProofResult };
 }
+/** ok covers only what was checked; values the tool cannot know are listed in notChecked, never counted as ok. */
+export interface PpProofResult { ok: boolean; problems: string[]; notChecked?: string[] }
+/** The Run log, kept in the browser for the last Runs: the only record of what a Run wrote. */
+export interface ReadPpRunLogRequest { type: 'READ_PP_RUN_LOG' }
+export interface PpRunLog {
+  runId: string; host: string; startedAt: number; endedAt?: number; status: PpBatchResponse['status']; reason: string;
+  pps: Array<PpBatchRow & { sourceRecordId: string; pageId: string; sourceHash?: string; sourceRecord?: unknown; sourceAfterHash?: string }>;
+  finalPass?: { at: number; checked: number; ok: number; reason: string };
+  /** What the proof cannot see. */
+  limits: string;
+}
+export interface PpRunLogResponse { source: 'pp-run-log'; logs: PpRunLog[] }
 export interface PpBatchResponse {
   source: 'pp-batch';
   requestId: string;
-  status: 'off' | 'none' | 'refused' | 'running' | 'stopped' | 'done';
+  /** interrupted: the extension restarted during the Run (read from the saved Run state). */
+  status: 'off' | 'none' | 'refused' | 'running' | 'stopped' | 'done' | 'interrupted';
   reason: string;
   rows: PpBatchRow[];
+  /** When the Run started and ended (ms). */
+  startedAt?: number;
+  endedAt?: number;
 }

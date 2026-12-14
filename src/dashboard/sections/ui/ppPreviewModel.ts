@@ -1,6 +1,6 @@
 import type { PpPreviewTab, ScanPpDraftResponse, ReadPpPreviewDraftResponse } from '../../../core/messages';
 import type { PpCatalogDefinition } from '../../../shared/ppCatalog';
-import { ppCatalogEntity, PpCatalogResponseSchema, type PpCatalogResponse } from '../../../shared/ppCatalog';
+import { PP_CELL_PIPE, ppCatalogEntity, PpCatalogResponseSchema, type PpCatalogResponse } from '../../../shared/ppCatalog';
 import { PpCatalogIndexPageSchema, type PpCatalogIndexRow } from '../../../shared/ppCatalog';
 import { ppBusinessCode, PROTECTED_PP_CODE_LIST, PROTECTED_PP_ENTITY_IDS } from '../../../page/features/pp-scan/protected';
 
@@ -291,7 +291,12 @@ export interface PpLocationTables {
   oldTables: number;
   /** Whether a table was used for the rows. */
   used: boolean;
+  /** Rows of the used table that could not be split into the header's columns: never planned. */
+  unsafe: string[];
 }
+
+export const PP_UNSAFE_ROW_PROBLEM = 'Check by hand: table row could not be read safely';
+export const PP_UNSAFE_ROW_WARNING = `${PP_UNSAFE_ROW_PROBLEM}. Nothing is planned for this page.`;
 
 export const PP_IGNORED_LOCATION_TABLE_WARNING = 'The Notion body has more than one "Face / local" table. ' +
   'Only one is used for the plan, the order check and the extra copies: the first one that is not under an Old heading. ' +
@@ -320,6 +325,7 @@ const ppSectionOf = (line: string): 'new' | 'old' | null => {
 export function ppLocationTables(definition: PpCatalogDefinition): PpLocationTables {
   const rows: Array<{ face: string; options: string[] }> = [];
   const index = new Map<string, number>();
+  const unsafe: string[] = [];
   let inTable = false, columns = 0, tables = 0, oldTables = 0, used = false, done = false;
   let section: 'new' | 'old' | null = null;
   for (const line of definition.body) {
@@ -338,18 +344,17 @@ export function ppLocationTables(definition: PpCatalogDefinition): PpLocationTab
     }
     if (!inTable) continue;
     if (!face) continue;
-    // Option labels carry their own pipe ("... BLOCOS PEQUENOS | OUTROS"), so the row cannot be
-    // split into columns on every pipe: the cut lands inside a label and silently drops the rest
-    // of the cell. When the header declares a Notes column, the text after the last pipe is that
-    // note; otherwise only an empty trailing pipe is cropped.
-    let cell = text.slice(cut + 1);
-    const lastCut = cell.lastIndexOf('|');
-    if (columns >= 3 && lastCut >= 0) cell = cell.slice(0, lastCut);
-    else cell = cell.replace(/\s*\|\s*$/, '');
+    // The readers write a "|" inside a cell as PP_CELL_PIPE, so a real row splits into exactly the
+    // header's columns. A row that does not (an older read) is never guessed at: it is unsafe and the
+    // page is checked by hand, so a Nota can never turn into an option or cut one short.
+    const cells = text.split('|');
+    if (cells.length !== columns) { unsafe.push(text); continue; }
+    // With a Notes column (3 or more), the last cell is the note.
+    const cell = (columns >= 3 ? cells.slice(1, -1) : cells.slice(1)).join('|').replaceAll(PP_CELL_PIPE, '|');
     const options = cell.split(';').join('\n').split('\n')
       .map(value => value.trim()).filter(Boolean);
     // One row can name several faces (two lines in the face cell, read as "A; B"); each gets a copy of the options.
-    for (const name of face.split(';').join('\n').split('\n').map(value => value.trim()).filter(Boolean)) {
+    for (const name of cells[0]!.replaceAll(PP_CELL_PIPE, '|').split(';').join('\n').split('\n').map(value => value.trim()).filter(Boolean)) {
       const key = ppFaceKey(name);
       const existing = index.get(key);
       if (existing === undefined) { index.set(key, rows.length); rows.push({ face: name, options: [...options] }); }
@@ -357,7 +362,7 @@ export function ppLocationTables(definition: PpCatalogDefinition): PpLocationTab
       else for (const option of options) if (!rows[existing]!.options.some(have => ppNormal(have) === ppNormal(option))) rows[existing]!.options.push(option);
     }
   }
-  return { rows, tables, oldTables, used };
+  return { rows, tables, oldTables, used, unsafe };
 }
 
 export function ppLocationRows(definition: PpCatalogDefinition): Array<{ face: string; options: string[] }> {
@@ -380,6 +385,7 @@ export function ppWithLocationWarnings(desired: PpCatalogResponse): PpCatalogRes
   const add: string[] = [];
   if (!found.used && found.oldTables > 0) add.push(PP_OLD_ONLY_LOCATION_TABLE_WARNING);
   else if (found.tables > 1) add.push(PP_IGNORED_LOCATION_TABLE_WARNING);
+  if (found.unsafe.length) add.push(PP_UNSAFE_ROW_WARNING);
   const missing = add.filter(warning => !definition.warnings.includes(warning));
   if (!missing.length) return desired;
   return { ...desired, definition: { ...definition, warnings: [...definition.warnings, ...missing] } };
@@ -442,6 +448,32 @@ const ppMatchFace = (faces: PpFaceRow[], label: string, uniqueLabel: boolean): P
   return candidates.length === 1 ? candidates[0] : undefined;
 };
 
+/** Lowercase words without accents: "Até 60 cm2 (1º Vez)" -> "ate 60 cm2 1 vez". */
+const ppWords = (value: string): string => String(value ?? '').normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase()
+  .split(/[^a-z0-9]+/).filter(Boolean).join(' ');
+
+/**
+ * Notion lines that stand for more than one Magento option, compared as ppWords. A line that matches
+ * `notion` and has none of the `unless` words becomes one row per `magento` start, in this order and at
+ * the line's place; each start must begin exactly one catalogue label, or that row is for review.
+ */
+const PP_TECHNIQUE_MAP: ReadonlyArray<{ notion: RegExp; unless?: RegExp; magento: readonly string[] }> = [
+  // User decision 2026-12-14: a plain "Bordado - Até X cm2" means both "(1º Vez)" and "(Repetição)" of that size.
+  // Any vez/vezes/repet... wording is not plain: that line takes the normal path (exact label or review).
+  { notion: /^bordado ate (\d+) cm2(?: |$)/, unless: /(?:^| )(?:vez|vezes|repet[a-z]*)(?: |$)/, magento: ['bordado ate $1 cm2 1 vez', 'bordado ate $1 cm2 repeticao'] },
+  // User decision 2026-12-14: the Excel name "DTF UV - Até 50 cm2" means both Magento sizes up to 50 cm2, smaller first.
+  { notion: /^dtf uv ate 50 cm2(?: |$)/, magento: ['dtf uv entre 11 e 25 cm2', 'dtf uv entre 26 e 50 cm2'] },
+];
+
+/** The Magento label starts a mapped Notion line stands for, or null when no rule applies. */
+export function ppMappedTechnique(technique: string): string[] | null {
+  const words = ppWords(technique);
+  const rule = PP_TECHNIQUE_MAP.find(item => item.notion.test(words) && !item.unless?.test(words));
+  if (!rule) return null;
+  const head = words.match(rule.notion)![0];
+  return rule.magento.map(start => head.replace(rule.notion, start).trim());
+}
+
 export type PpPlanAction = 'add' | 'present' | 'review';
 
 export interface PpPlanRow {
@@ -459,7 +491,10 @@ export function ppUpdatePlan(desired: PpCatalogResponse, current: ScanPpDraftRes
   const definition = desired.definition;
   if (!definition || !['found', 'partial'].includes(desired.status) || !['ok', 'partial'].includes(current.status)) return null;
   const catalogue = current.catalogue ?? [];
-  const locations = ppLocationRows(definition);
+  const table = ppLocationTables(definition);
+  // A row that could not be read safely is never matched or mapped, and without it the rest is incomplete.
+  if (table.unsafe.length) return null;
+  const locations = table.rows;
   if (!locations.length) return null;
   const faces = ppFaceRows(current);
   const options = ppOptionRows(current);
@@ -489,7 +524,29 @@ export function ppUpdatePlan(desired: PpCatalogResponse, current: ScanPpDraftRes
       (labelGroups.get(ppFaceGroupKey(location.face)) ?? 0) === 1);
     const magentoFace = face ? (face.name || '(blank)') : '(not found)';
     const onFace = face ? options.filter(option => option.face === face.name) : [];
+    const push = (technique: string, id: string, action: PpPlanAction, note: string): void => {
+      if (action === 'add' && id) {
+        const existing = onFace.filter(option => option.catalogueId === id).length;
+        if (reuseExisting(magentoFace, id, existing)) { action = 'present'; note = 'already on this face'; }
+      }
+      if (!face) {
+        action = 'review';
+        note = note ? note + '; face not found in Magento' : 'face not found in Magento';
+      }
+      rows.push({ face: location.face, magentoFace, technique, catalogueId: id, action, note });
+    };
     for (const technique of location.options) {
+      const mapped = ppMappedTechnique(technique);
+      if (mapped) {
+        // One row per Magento option, titled with its catalogue label, so the proof compares stored titles with it.
+        for (const start of mapped) {
+          const hits = catalogue.filter(entry => { const label = ppWords(entry.label); return label === start || label.startsWith(start + ' '); });
+          if (hits.length === 1 && hits[0]) push(hits[0].label, hits[0].id, 'add', '');
+          else push(technique, hits.map(entry => entry.id).join(', '), 'review', !catalogue.length ? 'catalogue list not read'
+            : `${hits.length ? 'several' : 'no'} catalogue labels for "${start}"`);
+        }
+        continue;
+      }
       const key = ppNormal(technique);
       const exact = catalogue.filter(entry => ppNormal(entry.label) === key);
       let action: PpPlanAction = 'add';
@@ -516,15 +573,7 @@ export function ppUpdatePlan(desired: PpCatalogResponse, current: ScanPpDraftRes
           action = 'review'; note = 'no catalogue label matches this text';
         }
       }
-      if (action === 'add' && id) {
-        const existing = onFace.filter(option => option.catalogueId === id).length;
-        if (reuseExisting(magentoFace, id, existing)) { action = 'present'; note = 'already on this face'; }
-      }
-      if (!face) {
-        action = 'review';
-        note = note ? note + '; face not found in Magento' : 'face not found in Magento';
-      }
-      rows.push({ face: location.face, magentoFace, technique, catalogueId: id, action, note });
+      push(technique, id, action, note);
     }
   }
   const count = (value: PpPlanAction): number => rows.filter(row => row.action === value).length;

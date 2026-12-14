@@ -1,12 +1,12 @@
 import test, { type TestContext } from 'node:test';
 import assert from 'node:assert/strict';
 import { runInNewContext } from 'node:vm';
-import { freshFormUrl, freshFormIssue, isNativePpReference, readFreshForm, cancelFreshForm, freshFormState, helperState, ppLaneFailure, ppApplyStatus, applyPpPlan, savePpForm, updatePpCopyForm, PP_WRITES_OFF_REASON, PP_FORM_NOT_LOADED } from '../src/entrypoints/background/ppFreshForm';
+import { freshFormUrl, freshFormIssue, isNativePpReference, readFreshForm, cancelFreshForm, freshFormState, helperState, ppLaneFailure, ppApplyStatus, applyPpPlan, savePpForm, updatePpCopyForm, PP_WRITES_OFF_REASON, PP_FORM_NOT_LOADED, PP_NO_CATALOGUE_REASON } from '../src/entrypoints/background/ppFreshForm';
 import { PP_WRITES_ENABLED } from '../src/shared/flags';
 import { applyPpPlanRows, placePpItemRows } from '../src/page/features/pp-scan/apply';
 import { removePpItemRows } from '../src/page/features/pp-scan/remove';
 import { pressPpSave } from '../src/page/features/pp-scan/save';
-import { activatePpOptionsTab } from '../src/page/features/pp-scan/page';
+import { activatePpOptionsTab, scanCurrentPpDraft } from '../src/page/features/pp-scan/page';
 import { ppTabSelectionToken } from '../src/entrypoints/background/ppPreview';
 import { handleUiMessage } from '../src/entrypoints/background/routers/ui';
 import type { PpFreshFormResponse } from '../src/core/messages';
@@ -25,12 +25,13 @@ async function settle<T>(t: TestContext, promise: Promise<T>): Promise<T> {
   await flush(); assert.equal(done, true, 'bounded lifecycle completed'); return promise;
 }
 
-function fixture(t: TestContext, config: { scenario?: string; removeFail?: boolean; createWait?: Promise<any>; injectionWait?: Promise<any>; queryWait?: Promise<any>; referenceWait?: Promise<any>; providerReadyAfterMs?: number; fieldsAfterMs?: number } = {}) {
+function fixture(t: TestContext, config: { scenario?: string; removeFail?: boolean; createWait?: Promise<any>; injectionWait?: Promise<any>; queryWait?: Promise<any>; referenceWait?: Promise<any>; providerReadyAfterMs?: number; fieldsAfterMs?: number;
+  catalogue?: Array<{ id: string; label: string }>; catalogueAfter?: number } = {}) {
   t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: 1_900_000_000_000 });
   const started = Date.now();
   const previous = globals.chrome, removedListeners = new Set<(id: number) => void>();
   const focus: string[] = [], fieldReads: number[] = [];
-  let helperGone = false;
+  let helperGone = false, activations = 0;
   const created: any[] = [], removed: number[] = [], injected: any[] = [], probes: any[] = [], queries: any[] = [], sourceGets: number[] = [], extractionAt: number[] = [];
   let gets = 0, loaderCalls = 0;
   const nativeData: any = { attributesetcustomoptions_id: '966', attribute_set_id: '479', general: { option_title: 'Fresh native form', attribute_set_id: ['479'] },
@@ -85,6 +86,8 @@ function fixture(t: TestContext, config: { scenario?: string; removeFail?: boole
           ? { ok: true, reason: '' } : { ok: false, reason: 'The form field general.option_title was found 0 time(s).' } }];
       }
       const probe = options.func === readPpReadiness;
+      // The technique list (the name_option dropdowns) shows only after the Options tab opened catalogueAfter times.
+      if (options.func === activatePpOptionsTab) activations++;
       (probe ? probes : injected).push(options); assert.deepEqual(options.target, { tabId: 77, frameIds: [0] }); assert.equal(options.world, 'MAIN');
       if (!probe) extractionAt.push(Date.now() - started);
       if (!probe && config.injectionWait) return config.injectionWait;
@@ -94,6 +97,7 @@ function fixture(t: TestContext, config: { scenario?: string; removeFail?: boole
       if (!probe && config.scenario === 'scan-throws') throw new Error('SYNTHETIC_PRIVATE/key/secret');
       const result = runInNewContext('(' + options.func.toString() + ')(...args)', { args: options.args ?? [], document: { readyState: 'complete' }, window: { location: { pathname: new URL(full).pathname }, require: requireFn } });
       if (probe) result.extraUrl = 'SYNTHETIC_PRIVATE/key/secret';
+      if (options.func === scanCurrentPpDraft && config.catalogue && activations >= (config.catalogueAfter ?? 1)) result.catalogue = config.catalogue;
       if (!probe && config.scenario === 'unknown-warning') { result.status = 'unavailable'; result.warnings = ['SYNTHETIC_PRIVATE/key/secret']; }
       return [{ frameId: config.scenario === 'frame' ? 2 : 0,
         result }];
@@ -334,6 +338,8 @@ test('explicit exact-record address choice works with multiple open references a
 // PP429 is UNCERTAIN (possibly partially applied) and PP601 is protected: Apply never touches them.
 const applyRows = [{ face: '1 Face', magentoFace: 'Face 1', technique: 'Laser Metal', catalogueId: '11' }];
 const changers = new Set<unknown>([applyPpPlanRows, removePpItemRows, placePpItemRows, activatePpOptionsTab]);
+/** The Run's update opens the Options tab before it reads the form (it holds the technique list); only these change rows. */
+const rowWriters = new Set<unknown>([applyPpPlanRows, removePpItemRows, placePpItemRows]);
 
 test('background Apply refuses an unconfirmed request, PP429, PP601 and a missing code before any tab', async t => {
   const f = fixture(t);
@@ -398,13 +404,40 @@ test('Run update: a form that does not hold what was confirmed is left unchanged
   const answer = await settle(t, updatePpCopyForm('run-u2', 77, '966', '430', applyRows, applyRows, (_form, after) => { seen.push(after); return 'The form of PP1000 does not hold the options you confirmed.'; }, true));
   assert.deepEqual(answer, { ok: false, reason: 'The form of PP1000 does not hold the options you confirmed. Nothing was changed.' });
   assert.deepEqual(seen, [false], 'checked once, before any change');
-  assert.equal(f.injected.some(options => changers.has(options.func)), false, 'nothing was removed or added');
+  assert.equal(f.injected.some(options => rowWriters.has(options.func)), false, 'nothing was removed or added');
   f.nativeData.general.option_title = 'AS>PP0601_CANETAS';
   const named = await settle(t, updatePpCopyForm('run-u3', 77, '966', '430', applyRows, [], () => assert.fail('never checked'), true));
   assert.equal(named.ok, false);
   assert.match(named.reason, /PP601/);
-  assert.equal(f.injected.some(options => changers.has(options.func)), false);
+  assert.equal(f.injected.some(options => rowWriters.has(options.func)), false);
   assert.deepEqual(f.removed, [], 'the Run, not this step, closes its own tab');
+});
+
+// Run 1 (2026-12-14): the copy's form was read before its Options tab showed the technique list.
+const withItem = (f: { nativeData: any }): void => {
+  f.nativeData.options = { sub_options: { sub_options: [{ record_id: '1', key_id: 'f1', name: '1 Face' }] },
+    sub_options_items: { sub_options_items: [{ record_id: '10', parent: 'f1', name_option: '1' }] } };
+};
+test('Run update: a form with option rows but no technique list is refused after a bounded wait; nothing is checked or changed', async t => {
+  const f = fixture(t);
+  withItem(f);
+  const answer = await settle(t, updatePpCopyForm('run-u4', 77, '966', '33', applyRows, applyRows, () => assert.fail('never planned without labels'), true));
+  assert.deepEqual(answer, { ok: false, reason: `${PP_NO_CATALOGUE_REASON} Nothing was changed.` });
+  assert.equal(f.injected.filter(options => options.func === activatePpOptionsTab).length, 3, 'the Options tab is opened, then twice more');
+  assert.ok(f.elapsed() >= 20_000 && f.elapsed() <= 31_000, `bounded wait (${f.elapsed()} ms)`);
+  assert.equal(f.injected.some(options => rowWriters.has(options.func)), false, 'nothing was removed or added');
+});
+
+test('Run update: the form is planned only once its technique list is there, even when it shows after the tab is opened again', async t => {
+  const catalogue = [{ id: '1', label: 'Tampografia 1 Cor' }, { id: '2', label: 'Tampografia 2 Cores' }];
+  const f = fixture(t, { catalogue, catalogueAfter: 2 });
+  withItem(f);
+  const seen: unknown[] = [];
+  const answer = await settle(t, updatePpCopyForm('run-u5', 77, '966', '33', applyRows, applyRows, (form, after) => { seen.push([after, form.catalogue]); return 'Stop here.'; }, true));
+  assert.deepEqual(answer, { ok: false, reason: 'Stop here. Nothing was changed.' });
+  assert.deepEqual(seen, [[false, catalogue]], 'checked once, with the technique list');
+  assert.equal(f.injected.filter(options => options.func === activatePpOptionsTab).length, 2);
+  assert.equal(f.injected.some(options => rowWriters.has(options.func)), false);
 });
 
 // The PP Apply/Save lane is switched off for this release. With the switch off the handler answers

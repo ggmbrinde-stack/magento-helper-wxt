@@ -2,10 +2,10 @@ import { h, Fragment } from 'preact';
 import { useEffect, useRef, useState } from 'preact/hooks';
 import { ppTitleWithoutCode } from './ppPreviewModel';
 import {
-  PP_MIGRATION_CODE_START, PP_MIGRATION_PAGE_CAP, ppMigrationSendRows, ppNoCodeReason, ppSendBlock,
+  PP_MIGRATION_CODE_START, PP_NOT_READ_YET, ppMigrationSendRows, ppNoCodeReason, ppSendBlock,
   type PpMigrationRow, type PpMigrationSend,
 } from './ppMigrationModel';
-import { loadPpMigration, type PpMigrationLoaded } from './ppMigrationLoad';
+import { loadPpMigration, readPpMigrationPages, type PpMigrationLoaded, type PpMigrationReadOptions } from './ppMigrationLoad';
 
 type Phase = { kind: 'idle' } | { kind: 'loading'; text: string } | { kind: 'error'; text: string } | { kind: 'done' };
 
@@ -39,6 +39,15 @@ export function PpMigration({ onSend, sendNote = '' }: { onSend?: (rows: PpMigra
     if (result.kind === 'done') setLoaded(result.loaded);
     show(result.kind === 'done' ? { kind: 'done' } : result);
   };
+  // More page bodies for the list on screen; ticks stay.
+  const more = async (options: PpMigrationReadOptions = {}): Promise<void> => {
+    if (!loaded) return;
+    stop.current = false;
+    const result = await readPpMigrationPages(loaded, text => show({ kind: 'loading', text }), stopped, options);
+    if (!mounted.current) return;
+    if (result.kind === 'done') setLoaded(result.loaded);
+    show(result.kind === 'done' ? { kind: 'done' } : result);
+  };
 
   const busy = phase.kind === 'loading';
   return (
@@ -47,11 +56,12 @@ export function PpMigration({ onSend, sendNote = '' }: { onSend?: (rows: PpMigra
       <p class="db-note">{`Ready PPs, their new codes (from ${PP_MIGRATION_CODE_START}) and changes.`}</p>
       <div class="db-actions">
         <button class="db-btn db-btn--primary" type="button" disabled={busy} onClick={() => { void read(); }}>{loaded ? 'Read again' : 'Read list'}</button>
+        {loaded?.unread && !busy ? <button class="db-btn" type="button" onClick={() => { void more(); }}>{`Read more (${loaded.unread} not read yet)`}</button> : null}
         {busy ? <button class="db-btn" type="button" onClick={() => { stop.current = true; }}>Stop</button> : null}
       </div>
       {phase.kind === 'loading' ? <p class="db-note" role="status">{phase.text}</p> : null}
       {phase.kind === 'error' ? <p class="db-warn" role="alert">{phase.text}</p> : null}
-      {loaded ? <MigrationResult loaded={loaded} send={onSend ? {
+      {loaded ? <MigrationResult loaded={loaded} busy={busy} readOne={pageId => { void more({ target: 0, pick: row => row.pageId === pageId }); }} send={onSend ? {
         picked, sentNote: showNote ? sendNote : '',
         toggle: (pageId: string) => { setShowNote(false); setPicked(previous => { const next = new Set(previous); if (!next.delete(pageId)) next.add(pageId); return next; }); },
         send: () => {
@@ -66,19 +76,18 @@ export function PpMigration({ onSend, sendNote = '' }: { onSend?: (rows: PpMigra
 
 interface SendControls { picked: ReadonlySet<string>; sentNote: string; toggle: (pageId: string) => void; send: () => void }
 
-function MigrationResult({ loaded, send }: { loaded: Loaded; send?: SendControls }) {
+function MigrationResult({ loaded, busy, readOne, send }: { loaded: Loaded; busy: boolean; readOne: (pageId: string) => void; send?: SendControls }) {
   const { list, magento } = loaded;
   if (!list.validado) return <p class="db-empty">No Validado pages.</p>;
   return (
     <>
       <details class="db-disclosure">
-        <summary>{`${list.validado} Validado · ${list.ready} ready · ${list.validado - list.ready} not ready`}</summary>
+        <summary>{`${list.validado} Validado · ${list.ready} ready · ${list.validado - list.ready - list.unread} not ready${list.unread ? ` · ${list.unread} not read yet` : ''}`}</summary>
         {list.notReady.length ? <ul class="db-hint">{list.notReady.map(item => <li key={item.reason}>{`${item.reason}: ${item.count}`}</li>)}</ul> : null}
         <p class="db-hint">{`Notion read at ${time(loaded.notionAt)} (${loaded.read} page(s) read, ${loaded.cached} unchanged)`}{magento ? ` · Magento read at ${time(magento.readAt)}${magento.host ? ` (${magento.host})` : ''}` : ''}</p>
         <p class="db-hint">Nothing is written to Magento or Notion. Codes go to ready PPs with one Magento record.</p>
       </details>
       {magento ? null : <p class="db-warn">{`Magento not read: ${loaded.magentoReason}`}</p>}
-      {loaded.unread ? <p class="db-warn">{`${loaded.unread} page(s) not read (limit ${PP_MIGRATION_PAGE_CAP} per run).`}</p> : null}
       {magento?.setsCapped ? <p class="db-warn">Only 5000 attribute sets read; Copy re-checks the set name.</p> : null}
       {magento && !magento.setCodes ? <p class="db-warn">Attribute sets not read; Copy re-checks the set name.</p> : null}
       {send ? <div class="db-actions">
@@ -89,14 +98,16 @@ function MigrationResult({ loaded, send }: { loaded: Loaded; send?: SendControls
       <div class="db-table-wrap">
         <table class="db-table">
           <thead><tr>{send ? <th>Send</th> : null}<th>Old PP</th><th>Notion</th><th>Magento</th><th>New code</th><th>Changes</th></tr></thead>
-          <tbody>{list.rows.map(row => <MigrationRow key={row.pageId} row={row} magentoRead={!!magento} labels={!!magento?.labels} send={send} />)}</tbody>
+          <tbody>{list.rows.map(row => <MigrationRow key={row.pageId} row={row} magentoRead={!!magento} labels={!!magento?.labels} send={send}
+            read={row.state === 'unread' ? () => readOne(row.pageId) : undefined} busy={busy} />)}</tbody>
         </table>
       </div>
     </>
   );
 }
 
-function MigrationRow({ row, magentoRead, labels, send }: { row: PpMigrationRow; magentoRead: boolean; labels: boolean; send?: SendControls }) {
+function MigrationRow({ row, magentoRead, labels, send, read, busy }: { row: PpMigrationRow; magentoRead: boolean; labels: boolean; send?: SendControls;
+  read?: () => void; busy: boolean }) {
   const title = ppTitleWithoutCode(row.name, row.code), blocked = ppSendBlock(row);
   const label = row.state === 'open' ? `${row.pending.length} open point${row.pending.length === 1 ? '' : 's'}` : row.pending.length ? 'Show' : 'Options';
   const more = row.pending.length || row.shortOptions?.length;
@@ -107,6 +118,8 @@ function MigrationRow({ row, magentoRead, labels, send }: { row: PpMigrationRow;
       <td><strong>{`PP${row.code}`}</strong>{title ? <div class="db-hint">{title}</div> : null}</td>
       <td>
         {row.state === 'ready' ? <span class="db-pill db-pill--ok">Ready</span>
+          : row.state === 'unread' ? <><span class="db-pill">{PP_NOT_READ_YET}</span>{' '}
+            <button class="db-btn" type="button" disabled={busy} onClick={read} aria-label={`Read PP${row.code}`}>Read</button></>
           : row.state === 'open' ? <span class="db-pill db-pill--bad">Open points</span> : <span class="db-pill db-pill--warn">Check by hand</span>}
         {row.state === 'check' ? <div class="db-hint">{row.reason}</div> : null}
         {more ? (

@@ -930,8 +930,11 @@ async function readStoredPp(tabId: number, url: string, entityId: string): Promi
   try { await chrome.tabs.update(tabId, { url }); }
   catch { return { reason: 'the saved record could not be reopened' }; }
   const routePath = ppRoutePathFromUrl(url);
-  // Magento renders the item rows, and the labels they show, only after its Options tab opens.
-  let opened = false;
+  // Magento renders the item rows, and the technique list they show, only after its Options tab opens.
+  // As in the update step, the tab is opened again every 3 seconds (at most 3 times) and the form is read
+  // until it has that list; a form still without it at the deadline is returned as read, and a caller
+  // that compares labels refuses it.
+  let activations = 0, nextActivation = 0, last: ScanPpDraftResponse | undefined;
   while (Date.now() < deadline) {
     await waitMs(POLL_MS);
     let tab: chrome.tabs.Tab;
@@ -944,8 +947,8 @@ async function readStoredPp(tabId: number, url: string, entityId: string): Promi
       }
     }
     if (tab.status === 'complete' && !tab.pendingUrl && tab.url && routePath && ppRoutePathFromUrl(tab.url) === routePath) {
-      if (!opened) {
-        opened = true;
+      if (activations < 3 && Date.now() >= nextActivation) {
+        activations++; nextActivation = Date.now() + CATALOGUE_ACTIVATE_MS;
         try {
           await chrome.scripting.executeScript({
             target: { tabId, frameIds: [0] }, world: 'MAIN', func: activatePpOptionsTab,
@@ -960,12 +963,13 @@ async function readStoredPp(tabId: number, url: string, entityId: string): Promi
         const result: unknown = injection?.result;
         if (injection?.frameId === 0 && isPpDraftScanResponse(result) && result.entityId === entityId &&
           String(result.providerEntityId) === entityId && ['ok', 'partial'].includes(result.status)) {
-          return { snapshot: result, reason: '' };
+          if (ppFormCatalogueReady(result)) return { snapshot: result, reason: '' };
+          last = result;
         }
       } catch { /* the form is still booting; retry until the deadline */ }
     }
   }
-  return { reason: 'the record was not ready to read within 30 seconds' };
+  return last ? { snapshot: last, reason: '' } : { reason: 'the record was not ready to read within 30 seconds' };
 }
 
 /**
@@ -990,19 +994,19 @@ export async function updatePpCopyForm(requestId: string, tabId: number, entityI
     return Array.isArray(results) && results.length === count && results.every(result => (result as { outcome?: unknown })?.outcome === outcome);
   };
   try {
-    const form = await readHelperForm(job);
+    // The plan compares labels, so the form is read only once its Options tab shows the technique list.
+    const form = await readHelperFormWithCatalogue(job);
     if (!form) return fail('The copy\'s form could not be read. Nothing was changed.');
     const hit = protectedPpInSnapshot(form);
     if (hit) return fail(protectedPpRefusal(hit, 'the Magento form title'));
+    if (!ppFormCatalogueReady(form)) return fail(PP_NO_CATALOGUE_REASON + ' Nothing was changed.');
     const before = check(form, false);
     if (before) return fail(`${before} Nothing was changed.`);
-    try { await chrome.scripting.executeScript({ target: { tabId, frameIds: [0] }, world: 'MAIN', func: activatePpOptionsTab }); } catch { /* the lanes open it too */ }
-    await waitMs(400);
+    // No fixed waits: the remove lane checks each row is gone, and the add lane waits for the real table.
     if (remove.length) {
       const [removed] = await bounded(chrome.scripting.executeScript({ target: { tabId, frameIds: [0] }, world: 'MAIN',
         func: removePpItemRows, args: [remove, ppCode] }) as Promise<chrome.scripting.InjectionResult<unknown>[]>, 90_000, job);
       if (!all(removed?.result, 'removed', remove.length)) return fail('Not every row could be removed from the form. Nothing was saved.');
-      await waitMs(600);
     }
     for (let at = 0; at < add.length; at += 3) {
       const [added] = await bounded(chrome.scripting.executeScript({ target: { tabId, frameIds: [0] }, world: 'MAIN',
@@ -1015,8 +1019,9 @@ export async function updatePpCopyForm(requestId: string, tabId: number, entityI
       const report = placed?.result as Partial<PpPlacementReport> | undefined;
       if (typeof report?.sortTotal !== 'number' || report.sortSet !== report.sortTotal) return fail('The Sort of the added rows could not be set. Nothing was saved.');
     }
-    const after = await readHelperForm(job);
+    const after = await readHelperFormWithCatalogue(job);
     if (!after) return fail('The form could not be read after the change. Nothing was saved.');
+    if (!ppFormCatalogueReady(after)) return fail(PP_NO_CATALOGUE_REASON + ' Nothing was saved.');
     const wrong = check(after, true);
     if (wrong) return fail(`${wrong} Nothing was saved.`);
     await setApplyTab(tabId, entityId, requestId);
@@ -1034,6 +1039,32 @@ export async function discardHelperForm(tabId: number, owner?: number): Promise<
   if (applyTab === tabId) await setApplyTab(undefined);
   else if ((await readFilledTab())?.tabId === tabId) await setApplyTab(undefined);
   await backToOwner(owner);
+}
+
+export const PP_NO_CATALOGUE_REASON = 'The Options tab did not show Magento\'s technique list within 20 seconds, so the options could not be compared.';
+const CATALOGUE_WAIT_MS = 20_000, CATALOGUE_ACTIVATE_MS = 3_000;
+/** A form with option rows has its technique list once the Options tab renders their dropdowns. */
+export const ppFormCatalogueReady = (form: ScanPpDraftResponse): boolean => !form.items.rows.length || !!form.catalogue?.length;
+
+/**
+ * Open the Options tab and read the form until its technique list is there (bounded: 20 seconds, the tab
+ * opened again every 3 seconds, at most 3 times). Returns the last form read; the caller refuses one
+ * that still has option rows and no list, instead of planning without labels.
+ */
+async function readHelperFormWithCatalogue(job: ReadJob): Promise<ScanPpDraftResponse | undefined> {
+  if (job.tabId === undefined) return undefined;
+  const deadline = Date.now() + CATALOGUE_WAIT_MS;
+  let form: ScanPpDraftResponse | undefined, activations = 0, nextActivation = 0;
+  for (;;) {
+    if (activations < 3 && Date.now() >= nextActivation) {
+      activations++; nextActivation = Date.now() + CATALOGUE_ACTIVATE_MS;
+      try { await chrome.scripting.executeScript({ target: { tabId: job.tabId, frameIds: [0] }, world: 'MAIN', func: activatePpOptionsTab }); }
+      catch { /* the read below says what it finds */ }
+    }
+    form = await readHelperForm(job);
+    if ((form && ppFormCatalogueReady(form)) || job.cancelled || Date.now() >= deadline) return form;
+    await waitMs(POLL_MS);
+  }
 }
 
 /** Read the open helper form as it is now. It never reloads the tab, so unsaved rows survive. */

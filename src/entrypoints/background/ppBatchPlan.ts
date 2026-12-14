@@ -1,9 +1,9 @@
 // The keep, add and remove rows of one PP of a Run, from its Notion New table against a Magento form
 // or list record. The dashboard uses them for the list and the confirmation; the Run computes them again
 // from fresh reads before it changes anything, so both always agree on what a PP needs.
-import type { PpApplyPlanRow, PpCopyPlan, PpListRecord, ScanPpDraftResponse } from '../../core/messages';
+import type { PpApplyPlanRow, PpCopyPlan, PpListRecord, PpProofResult, ScanPpDraftResponse } from '../../core/messages';
 import { ppMigrationDefinition, ppMigrationNewTable } from '../../dashboard/sections/ui/ppMigrationModel';
-import { ppOptionRows, ppUnclaimedRows, ppUpdatePlan } from '../../dashboard/sections/ui/ppPreviewModel';
+import { ppFaceRows, ppOptionRows, ppStoreValues, ppText, ppUnclaimedRows, ppUpdatePlan } from '../../dashboard/sections/ui/ppPreviewModel';
 import { ppCopySetIds, ppCopySetName } from './ppCopyPlan';
 
 /** At most this many PPs in one Run (user decision 2026-12-10, to start with). */
@@ -21,7 +21,9 @@ export function ppBatchRows(page: { pageId: string; code: string; name: string }
   if (table.problem) return none(table.problem);
   const plan = ppUpdatePlan({ status: 'found', code: page.code, checkedAt: '', reason: '', definition }, form);
   if (!plan) return none('The Magento options could not be compared with the New table.');
-  if (plan.review) return none(`${plan.review} option(s) need a review: no exact Magento label or face.`);
+  // Each review row is named (face, option, why), so the Run's row and its log say which one.
+  if (plan.review) return none(`${plan.review} option(s) need a review: no exact Magento label or face. ` +
+    plan.rows.filter(row => row.action === 'review').map(row => `${row.face}: "${row.technique}" (${row.note})`).join('; ') + '.');
   if (plan.rows.some(row => !/^[1-9]\d{0,15}$/.test(row.catalogueId))) return none('An option has no Magento catalogue id.');
   const row = (item: PpApplyPlanRow): PpApplyPlanRow => ({ face: item.face, magentoFace: item.magentoFace, technique: item.technique, catalogueId: item.catalogueId });
   return {
@@ -66,8 +68,9 @@ export function ppCopiedPlan(source: PpListRecord, copy: PpListRecord, sourceCod
  * on its own set made by Copy PP from this code, its title is the plan's, and its options are still the
  * source's old options. (Its set's product count is not read here.)
  */
+/** `options`: 'source' (a copy still to update must hold the source's options) or 'any' (a copy only checked). */
 export function ppCopiedProblem(records: readonly PpListRecord[], plan: PpCopyPlan, recordId: string,
-  sourceForm: ScanPpDraftResponse, copyForm: ScanPpDraftResponse): string {
+  sourceForm: ScanPpDraftResponse, copyForm: ScanPpDraftResponse, options: 'source' | 'any' = 'source'): string {
   const copy = records.find(record => record.entityId === recordId);
   if (!copy || copy.code !== plan.targetCode) return `PP${plan.targetCode} is no longer record ${recordId}.`;
   if (copy.label !== plan.setName || !copy.label.endsWith(`(PP${plan.sourceCode})`)) return `Record ${recordId} is not on the set Copy PP made from PP${plan.sourceCode}.`;
@@ -80,6 +83,83 @@ export function ppCopiedProblem(records: readonly PpListRecord[], plan: PpCopyPl
   if (sets.length !== 1) return `Record ${recordId} links ${sets.length} attribute sets.`;
   const others = records.filter(record => record.entityId !== recordId && ppCopySetIds(record.fields.attribute_set_id).includes(sets[0]!));
   if (others.length) return `Set ${sets[0]} also holds record ${others.map(record => record.entityId).join(', ')}.`;
-  if (ppOptionKeys(copyForm) !== ppOptionKeys(sourceForm)) return `The options of PP${plan.targetCode} are no longer the options of PP${plan.sourceCode}: someone changed them. Check it by hand.`;
+  if (options === 'source' && ppOptionKeys(copyForm) !== ppOptionKeys(sourceForm)) return `The options of PP${plan.targetCode} are no longer the options of PP${plan.sourceCode}: someone changed them. Check it by hand.`;
   return '';
+}
+
+/** What the proof checks and what it cannot see, written into every Run log. */
+export const PP_PROOF_LIMITS = 'Checked on the saved record as the Options Grid lists it: the catalogue ids per face against Notion New, '
+  + 'the order of the added options, the faces and the kept options (price, names, per-store names and the other listed row fields) '
+  + 'and the record fields with their per-store titles against the source PP; the stored title of each added option against the catalogue label. '
+  + 'The records have no per-row sku or type. Not checked (listed per PP under notChecked): the other per-store titles and the price of added '
+  + 'options, because the catalogue gives one label and no price; fields the Options Grid does not list; how the shop shows the options.';
+
+const norm = (value: string): string => value.replace(/\s+/g, ' ').trim().toLowerCase();
+/** Record fields that differ on purpose between the source and its copy. */
+const OWN_FIELD = /^(option_title|attribute_set_id|attribute_set_name|attributesetcustomoptions_id|entity_id|id|created_at|updated_at|options)$/;
+
+/**
+ * The proof of one PP, from two list reads of saved data: the new record holds exactly the New table
+ * (ids per face), the added options in Notion order, and everything else as the source had it.
+ */
+export function ppProof(page: { pageId: string; code: string; name: string }, newLines: readonly string[], plan: Pick<PpBatchRows, 'keep' | 'add'>,
+  source: ScanPpDraftResponse, saved: ScanPpDraftResponse): PpProofResult {
+  const problems: string[] = [];
+  const rows = ppBatchRows(page, newLines, saved);
+  if (rows.problem) problems.push(rows.problem);
+  else if (!ppBatchDone(rows, plan)) problems.push('The catalogue ids per face are not exactly the Notion New table.');
+  const options = ppOptionRows(saved);
+  for (const face of new Set(plan.add.map(row => norm(row.magentoFace)))) {
+    const wanted = plan.add.filter(row => norm(row.magentoFace) === face).map(row => row.catalogueId);
+    const got = options.filter(option => norm(option.face) === face && wanted.includes(option.catalogueId))
+      .sort((a, b) => Number(a.sort) - Number(b.sort)).map(option => option.catalogueId);
+    if (got.join(',') !== wanted.join(',')) problems.push(`The added options on ${face} are not in the Notion order.`);
+  }
+  const face = (row: ReturnType<typeof ppFaceRows>[number]): string => JSON.stringify([row.name, row.sort, row.price, row.translations]);
+  if (ppFaceRows(saved).map(face).sort().join('\n') !== ppFaceRows(source).map(face).sort().join('\n')) {
+    problems.push('The faces (names, per-store names, sort or price) differ from the source PP.');
+  }
+  // Kept options: every listed field as the source had it, except the row's own id, parent link and sort.
+  const items = (form: ScanPpDraftResponse): Map<string, string> => {
+    const faces = new Map(ppFaceRows(form).map(row => [row.keyId, row.name]));
+    return new Map(form.items.rows.map(row => {
+      const values = Object.entries(row.values).filter(([key]) => !['record_id', 'parent', 'sort'].includes(key)).sort();
+      return [`${norm(faces.get(ppText(row.values.parent)) ?? '')}|${ppText(row.values.name_option ?? row.values.name)}`, JSON.stringify([values, row.translations])];
+    }));
+  };
+  const before = items(source), after = items(saved);
+  for (const row of plan.keep) {
+    const key = `${norm(row.magentoFace)}|${row.catalogueId}`;
+    if (before.get(key) !== after.get(key)) problems.push(`The kept option ${row.technique} on ${row.magentoFace} changed (price, names or another field).`);
+  }
+  const general = (form: ScanPpDraftResponse): string => JSON.stringify(Object.entries(form.general).filter(([key]) => !OWN_FIELD.test(key)).sort());
+  if (general(saved) !== general(source)) problems.push('The record fields or per-store titles differ from the source PP.');
+  // Added options: the tool sets only the catalogue id, face and store view; Magento fills the rest from the catalogue.
+  // The catalogue list gives one label per id and no price, so only the stored admin title can be checked.
+  const notChecked: string[] = [];
+  const faceNames = new Map(ppFaceRows(saved).map(row => [row.keyId, norm(row.name)]));
+  for (const row of plan.add) {
+    const item = saved.items.rows.find(entry => faceNames.get(ppText(entry.values.parent)) === norm(row.magentoFace) && ppText(entry.values.name_option) === row.catalogueId);
+    const where = `${row.technique} on ${row.magentoFace}`;
+    if (!item) continue; // already a problem above: the ids per face are not the New table
+    const titles = ppStoreValues(item.translations?.name?.parsed ?? item.values.name);
+    const admin = titles['0'] ?? (typeof item.values.name === 'string' && !item.values.name.trim().startsWith('{') ? item.values.name.trim() : undefined);
+    if (admin === undefined || admin === '') notChecked.push(`Title of added ${where}: Magento lists none.`);
+    else if (norm(admin) !== norm(row.technique)) problems.push(`The added ${where} is stored with the title "${admin}", not the catalogue label.`);
+    const others = Object.entries(titles).filter(([store]) => store !== '0');
+    notChecked.push(`Per-store titles of added ${where}: ${others.length ? others.map(([store, text]) => `${store} "${text}"`).join(', ') : 'none listed'} (the catalogue gives one label).`);
+    notChecked.push(`Price of added ${where}: ${ppText(item.values.price) || 'empty'} (the catalogue gives no price).`);
+  }
+  return { ok: !problems.length, problems, ...(notChecked.length ? { notChecked } : {}) };
+}
+
+/** "proven", or "proven, N values not checked" when the proof listed values it cannot know. */
+export const ppProvenText = (proof: PpProofResult | undefined): string =>
+  proof?.notChecked?.length ? `proven, ${proof.notChecked.length} values not checked (see the log)` : 'proven';
+
+/** A short fingerprint of a record as listed, to prove it did not change. */
+export async function ppRecordHash(record: unknown): Promise<string> {
+  const bytes = new TextEncoder().encode(JSON.stringify(record));
+  const digest = await crypto.subtle.digest('SHA-256', bytes);
+  return Array.from(new Uint8Array(digest), byte => byte.toString(16).padStart(2, '0')).join('');
 }

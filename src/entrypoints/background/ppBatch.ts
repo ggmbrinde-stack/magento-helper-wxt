@@ -1,26 +1,32 @@
 // Run: PP by PP, copy to the new code (or use the copy an earlier Run left), remove and add rows on
-// the copy's form, then one Save and its read-back. One confirmation covers the whole list. Each PP is
-// checked again on fresh Notion and Magento reads before anything is changed; a PP that fails that
-// check is skipped (nothing written) and the Run goes on. Any failure once a PP has started writing
-// (copy, update or Save) stops the Run and says what is left in Magento (user decision 2026-12-10).
-// Nothing is ever undone or deleted; a copy left with its old options takes an "update only" Run.
-// Behind PP_WRITES_ENABLED and PP_COPY_ENABLED: with either off, nothing starts.
-import type { CopyPpResponse, PpBatchPlan, PpBatchResponse, PpBatchRow, PpCopyPlan, PpFreshFormState, PpListResponse } from '../../core/messages';
+// the copy's form, then one Save and its read-back. One confirmation covers the whole list. The Magento
+// list is read once per Run; before each PP only its source record and its Notion page are checked
+// again, and a PP that fails that check is skipped (nothing written). Any failure once a PP has started
+// writing (copy, update or Save) stops the Run and says what is left in Magento (user decision 2026-12-10).
+// Proof: the source record's fingerprint before and after each PP, the new record read again after its
+// Save, and a final pass over every new PP. The Run state is saved after each step and every Run keeps
+// a log (the only record of what it wrote). Nothing is ever undone or deleted; a copy left with its old
+// options takes an "update only" Run. Behind PP_WRITES_ENABLED and PP_COPY_ENABLED.
+import type { CopyPpResponse, PpBatchPlan, PpBatchResponse, PpBatchRow, PpCopyPlan, PpFreshFormState, PpListRecord, PpListResponse, PpRunLog } from '../../core/messages';
 import type { PpMigrationDetail } from '../../shared/ppCatalog';
 import { PP_COPY_ENABLED, PP_WRITES_ENABLED } from '../../shared/flags';
 import { loadPpMigrationDetail, loadPpReviewState, type PpReviewState } from '../../audit';
 import { ppPendencias, PP_MIGRATION_READY_STATUS } from '../../dashboard/sections/ui/ppMigrationModel';
 import { PROTECTED_PP_CODE_LIST, PROTECTED_PP_ENTITY_IDS, ppBusinessCode } from '../../page/features/pp-scan/protected';
-import { readPpList, ppListSnapshot } from './ppList';
-import { setPpRunLock } from './ppRunLock';
+import { readPpList, readPpRecord, ppListSnapshot } from './ppList';
+import { setPpRunLock, setPpRunWindow } from './ppRunLock';
 import { ppCopyBatchPlan, ppCopySamePlan } from './ppCopyPlan';
 import { openPpEditHelper, ppCopyBatchStatus, runPpCopy } from './ppCopy';
-import { discardHelperForm, helperState, savePpForm, updatePpCopyForm, PP_FORM_NOT_LOADED } from './ppFreshForm';
-import { PP_BATCH_CAP, PP_BATCH_OFF_REASON, ppBatchCapReason, ppBatchDone, ppBatchRows, ppCopiedProblem, ppSameBatchRows } from './ppBatchPlan';
+import { discardHelperForm, helperState, savePpForm, updatePpCopyForm, PP_FORM_NOT_LOADED, ppFormCatalogueReady } from './ppFreshForm';
+import {
+  PP_BATCH_CAP, PP_BATCH_OFF_REASON, PP_PROOF_LIMITS, ppBatchCapReason, ppBatchDone, ppBatchRows, ppCopiedProblem, ppProof, ppProvenText, ppRecordHash, ppSameBatchRows,
+} from './ppBatchPlan';
 
 /** What the Run calls; tests replace them, the extension uses the real lanes. */
 export interface PpBatchDeps {
   list: () => Promise<PpListResponse>;
+  /** One record read again (the grid filtered on its id). */
+  record: (entityId: string) => Promise<{ status: PpListResponse['status']; record?: PpListRecord; reason: string }>;
   review: (code: string) => Promise<PpReviewState>;
   detail: (pageId: string) => Promise<PpMigrationDetail>;
   helper: (owner: number | undefined) => Promise<PpFreshFormState>;
@@ -30,24 +36,97 @@ export interface PpBatchDeps {
   update: typeof updatePpCopyForm;
   save: typeof savePpForm;
   discard: typeof discardHelperForm;
+  /** The Run's own window: opened once, brought to the front before each step, closed at the end. */
+  window: { open: () => Promise<void>; front: () => Promise<void>; close: () => Promise<void> };
+  /** The Run state (survives a worker restart) and the Run logs (kept for the last Runs). */
+  store: { save: (state: PpBatchResponse) => Promise<void>; load: () => Promise<PpBatchResponse | null>;
+    saveLog: (log: PpRunLog) => Promise<void>; logs: () => Promise<PpRunLog[]> };
 }
+
+const RUN_KEY = 'ppRunState', LOG_KEY = 'ppRunLogs', LOGS_KEPT = 5;
+let runWindow: number | undefined;
 const LANES: PpBatchDeps = {
-  list: () => readPpList(true), review: loadPpReviewState, detail: loadPpMigrationDetail, helper: helperState,
+  list: () => readPpList(true), record: entityId => readPpRecord(entityId), review: loadPpReviewState, detail: loadPpMigrationDetail, helper: helperState,
   copyRunning: () => ppCopyBatchStatus().status === 'running', copy: runPpCopy, open: openPpEditHelper,
   update: updatePpCopyForm, save: savePpForm, discard: discardHelperForm,
+  window: {
+    open: async () => {
+      try { const made = await chrome.windows.create({ url: 'about:blank', focused: true }); runWindow = made?.id; setPpRunWindow(runWindow); } catch { runWindow = undefined; }
+    },
+    front: async () => { if (runWindow !== undefined) { try { await chrome.windows.update(runWindow, { focused: true }); } catch { runWindow = undefined; setPpRunWindow(undefined); } } },
+    close: async () => {
+      const id = runWindow; runWindow = undefined; setPpRunWindow(undefined);
+      if (id === undefined) return;
+      // Only a window that holds nothing but its own blank tab is closed.
+      try { const tabs = await chrome.tabs.query({ windowId: id }); if (tabs.every(tab => !tab.url || tab.url === 'about:blank')) await chrome.windows.remove(id); } catch { /* already closed */ }
+    },
+  },
+  store: {
+    save: async state => { try { await chrome.storage.session.set({ [RUN_KEY]: state }); } catch { /* the memory copy still serves this worker */ } },
+    load: async () => { try { const value = (await chrome.storage.session.get(RUN_KEY))?.[RUN_KEY]; return value && typeof value === 'object' ? value as PpBatchResponse : null; } catch { return null; } },
+    saveLog: async log => {
+      try {
+        const old = ((await chrome.storage.local.get(LOG_KEY))?.[LOG_KEY] as PpRunLog[] | undefined) ?? [];
+        await chrome.storage.local.set({ [LOG_KEY]: [...old.filter(item => item.runId !== log.runId), log].slice(-LOGS_KEPT) });
+      } catch { /* the Run goes on; the summary still shows the result */ }
+    },
+    logs: async () => { try { const value = (await chrome.storage.local.get(LOG_KEY))?.[LOG_KEY]; return Array.isArray(value) ? value as PpRunLog[] : []; } catch { return []; } },
+  },
 };
 
 let batch: PpBatchResponse | null = null;
+let log: PpRunLog | null = null;
 let job: Promise<void> = Promise.resolve();
 let stopAsked = false;
-const copyOf = (value: PpBatchResponse): PpBatchResponse => JSON.parse(JSON.stringify(value)) as PpBatchResponse;
+const copyOf = <T>(value: T): T => JSON.parse(JSON.stringify(value)) as T;
 
-/** The current or last Run, for the dashboard's progress reads. */
+/** The current or last Run in this worker, for the dashboard's progress reads. */
 export function ppBatchStatus(): PpBatchResponse {
   return batch ? copyOf(batch) : { source: 'pp-batch', requestId: '', status: 'none', reason: 'No Run since the extension started.', rows: [] };
 }
-/** Test only: resolves when the running Run has finished. */
+/**
+ * The same, after a worker restart: a Run saved as running was cut off. It becomes "interrupted", with
+ * the PP and the step it was on and what may be left, so the next Run can carry on.
+ */
+export async function ppBatchStatusSaved(deps: PpBatchDeps = LANES): Promise<PpBatchResponse> {
+  if (batch) return ppBatchStatus();
+  const saved = await deps.store.load();
+  if (!saved || !Array.isArray(saved.rows)) return ppBatchStatus();
+  if (saved.status !== 'running') return saved;
+  const cut = ppBatchInterrupted(saved);
+  await deps.store.save(cut);
+  const logs = await deps.store.logs(), old = logs.find(item => item.runId === cut.requestId);
+  if (old) await deps.store.saveLog({ ...old, status: cut.status, reason: cut.reason, endedAt: cut.endedAt,
+    pps: old.pps.map((pp, i) => ({ ...pp, ...cut.rows[i]!, sourceRecordId: pp.sourceRecordId, pageId: pp.pageId })) });
+  return cut;
+}
+
+/** A Run cut off by a restart: what each row may have left in Magento. */
+export function ppBatchInterrupted(saved: PpBatchResponse): PpBatchResponse {
+  const cut = copyOf(saved);
+  const at = cut.rows.find(row => row.state === 'running');
+  for (const row of cut.rows) {
+    if (row.state === 'running') {
+      row.state = 'error'; row.detail = `Interrupted at the ${row.step || 'check'} step: the extension restarted.`;
+      row.left = row.step === 'copy' ? `A copy of PP${row.sourceCode} may have been made. Read the list again: it shows as "update only" or as an unfinished copy.`
+        : row.step === 'update' ? `PP${row.targetCode} exists with the old options. Its helper tab may still hold an unsaved form: press Stop in Details to close it.`
+        : row.step === 'save' ? `PP${row.targetCode}: the Save's outcome is not known. Check the record in Magento before anything else.`
+        : row.step === 'proof' ? `PP${row.targetCode} was saved; its proof did not finish. Read the list again: it shows as Done; tick it to check it again (no write).`
+        : 'Nothing was changed for this PP.';
+    } else if (row.state === 'ready') { row.state = 'skipped'; row.detail = 'Not started: the Run was interrupted.'; row.left = 'Nothing was changed for this PP.'; }
+  }
+  cut.status = 'interrupted'; cut.endedAt = Date.now();
+  cut.reason = at ? `Interrupted at PP${at.sourceCode} -> PP${at.targetCode}, step ${at.step || 'check'} (the extension restarted). Read the list again and Run: the PPs left are ticked.`
+    : 'Interrupted: the extension restarted. Read the list again and Run: the PPs left are ticked.';
+  return cut;
+}
+
+/** The kept Run logs, newest last. */
+export const ppRunLogs = (deps: PpBatchDeps = LANES): Promise<PpRunLog[]> => deps.store.logs();
+
+/** Test only: resolves when the running Run has finished; forgets the worker's memory like a restart. */
 export const ppBatchSettled = (): Promise<void> => job;
+export const ppBatchForgetForTest = (): void => { batch = null; log = null; };
 
 /** Stop once the PP being run has finished; the PPs after it are not started. */
 export function stopPpBatch(requestId: unknown): PpBatchResponse {
@@ -70,7 +149,10 @@ function isPlan(value: unknown): value is PpBatchPlan {
     Array.isArray(plan.newLines) && plan.newLines.every(line => typeof line === 'string') &&
     Array.isArray(plan.pendencias) && plan.pendencias.every(line => typeof line === 'string') &&
     rowsOk(plan.keep) && rowsOk(plan.add) && rowsOk(plan.remove) &&
-    (plan.copied === undefined || /^[1-9]\d{0,15}$/.test(String((plan.copied as { recordId?: unknown })?.recordId)));
+    (plan.copied === undefined || /^[1-9]\d{0,15}$/.test(String((plan.copied as { recordId?: unknown })?.recordId))) &&
+    (plan.lastEditedAt === undefined || (typeof plan.lastEditedAt === 'string' && plan.lastEditedAt.length <= 40)) &&
+    (plan.bodyReadAt === undefined || (typeof plan.bodyReadAt === 'string' && plan.bodyReadAt.length <= 40)) &&
+    (plan.checkOnly === undefined || (plan.checkOnly === true && plan.copied !== undefined));
 }
 
 /** The gates, then the Run in the background. Answers at once; the dashboard reads the progress. */
@@ -96,37 +178,69 @@ export async function runPpBatch(requestId: unknown, plans: unknown, confirm: un
       : 'A helper tab is still open or busy. Close it in Details, then run again. Nothing was changed.');
   }
   stopAsked = false;
-  batch = { source: 'pp-batch', requestId: id, status: 'running', reason: `Running 1 of ${plans.length}.`,
+  const startedAt = Date.now();
+  batch = { source: 'pp-batch', requestId: id, status: 'running', reason: `Running 1 of ${plans.length}.`, startedAt,
     rows: plans.map(plan => ({ sourceCode: plan.copy.sourceCode, targetCode: plan.copy.targetCode, state: 'ready', step: '', detail: '', left: '', created: {} })) };
-  const current = batch;
+  log = { runId: id, host: '', startedAt, status: 'running', reason: batch.reason, limits: PP_PROOF_LIMITS,
+    pps: plans.map((plan, i) => ({ ...batch!.rows[i]!, sourceRecordId: plan.copy.sourceRecordId, pageId: plan.pageId })) };
+  const current = batch, record = log;
   // The other PP write lanes refuse until the Run ends; the Run's own calls carry its id.
   setPpRunLock(id);
-  job = runRows(current, plans, owner, enabled.writes, deps).catch(() => {
+  await deps.store.save(current);
+  job = runRows(current, record, plans, owner, enabled.writes, deps).catch(() => {
     current.status = 'stopped'; current.reason = 'The Run stopped with a script error. Check the rows in Magento.';
-  }).finally(() => setPpRunLock(''));
+  }).finally(async () => {
+    setPpRunLock('');
+    current.endedAt = Date.now();
+    await persist(current, record, deps);
+    await deps.window.close();
+  });
   return copyOf(current);
 }
 
-type Outcome = 'next' | 'stop';
+type Outcome = 'next' | 'stop' | 'signed-out';
+const SIGNED_OUT = 'Magento signed you out. Sign in to Magento, then Read list and Run again: the PPs left are ticked';
 
-async function runRows(current: PpBatchResponse, plans: PpBatchPlan[], owner: number | undefined, writes: boolean, deps: PpBatchDeps): Promise<void> {
+/** The Run state and its log, saved after every step. */
+async function persist(current: PpBatchResponse, record: PpRunLog, deps: PpBatchDeps): Promise<void> {
+  record.status = current.status; record.reason = current.reason; record.endedAt = current.endedAt;
+  // In place: runOne holds the entry and adds the source proof to it.
+  record.pps.forEach((pp, i) => Object.assign(pp, copyOf(current.rows[i]!)));
+  await deps.store.save(current);
+  await deps.store.saveLog(record);
+}
+
+async function runRows(current: PpBatchResponse, record: PpRunLog, plans: PpBatchPlan[], owner: number | undefined, writes: boolean, deps: PpBatchDeps): Promise<void> {
+  await deps.window.open();
+  // The Magento list, once per Run: the copy plans and the update-only checks start from it.
+  const list = await deps.list();
+  record.host = list.host ?? '';
+  if (list.status === 'signed-out') { finish(current, 0, SIGNED_OUT); return; }
+  if (list.status !== 'ok' || !list.records || !list.catalogue?.entries) {
+    finish(current, 0, 'the Magento list and its technique names could not be read. Keep a Magento admin tab open'); return;
+  }
   for (const [i, plan] of plans.entries()) {
-    if (stopAsked) return finish(current, i, 'you pressed Stop');
+    if (stopAsked) { finish(current, i, 'you pressed Stop'); break; }
     const row = current.rows[i]!;
     row.state = 'running';
     current.reason = `Running ${i + 1} of ${plans.length}: PP${plan.copy.sourceCode} -> PP${plan.copy.targetCode}.`;
     let outcome: Outcome;
-    try { outcome = await runOne(current.requestId, i, plan, row, owner, writes, deps); }
+    try { outcome = await runOne(current, record, i, plan, list, owner, writes, deps); }
     catch {
       row.state = 'error'; row.detail = 'The Run stopped with a script error on this PP.';
       row.left = row.created.recordId ? `PP${plan.copy.targetCode} may exist (record ${row.created.recordId}). Check it in Magento.` : 'Check this PP in Magento.';
       outcome = 'stop';
     }
-    if (outcome === 'stop') return finish(current, i + 1, `PP${plan.copy.sourceCode} failed at the ${row.step || 'check'} step`);
+    await persist(current, record, deps);
+    if (outcome === 'signed-out') { row.state = 'ready'; finish(current, i, SIGNED_OUT); break; }
+    if (outcome === 'stop') { finish(current, i + 1, `PP${plan.copy.sourceCode} failed at the ${row.step || 'check'} step`); break; }
   }
-  const count = (state: PpBatchRow['state']): number => current.rows.filter(row => row.state === state).length;
-  current.status = 'done';
-  current.reason = `Run finished: ${count('done')} done, ${count('skipped')} skipped, ${count('error')} with an error.`;
+  await finalPass(current, record, plans, deps);
+  if (current.status === 'running') {
+    const count = (state: PpBatchRow['state']): number => current.rows.filter(row => row.state === state).length;
+    current.status = 'done';
+    current.reason = `Run finished: ${count('done')} done, ${count('skipped')} skipped, ${count('error')} with an error.${record.finalPass ? ` ${record.finalPass.reason}` : ''}`;
+  }
 }
 
 /** The rows from `from` on are not started. */
@@ -139,15 +253,55 @@ function finish(current: PpBatchResponse, from: number, why: string): void {
   current.reason = `The Run stopped because ${why}.`;
 }
 
-async function runOne(requestId: string, i: number, plan: PpBatchPlan, row: PpBatchRow, owner: number | undefined,
+/**
+ * After the Run: one fresh list read, then every new PP checked again against Notion New and its
+ * source. The result goes into the row and the log; it never changes anything.
+ */
+async function finalPass(current: PpBatchResponse, record: PpRunLog, plans: PpBatchPlan[], deps: PpBatchDeps): Promise<void> {
+  const done = current.rows.map((row, i) => ({ row, i })).filter(({ row }) => row.state === 'done' && row.created.recordId);
+  if (!done.length) return;
+  const list = await deps.list();
+  const labels = list.catalogue?.entries ?? null;
+  if (list.status !== 'ok' || !list.records) {
+    record.finalPass = { at: Date.now(), checked: 0, ok: 0, reason: `Final check not run: ${list.reason}` };
+    return;
+  }
+  let ok = 0, unchecked = 0;
+  for (const { row, i } of done) {
+    const plan = plans[i]!, saved = list.records.find(item => item.entityId === row.created.recordId);
+    const source = record.pps[i]!.sourceRecord as PpListRecord | undefined;
+    const proof = !saved || !source ? { ok: false, problems: [saved ? 'The source record was not kept in the log.' : `Record ${row.created.recordId} is not in the Magento list.`] }
+      : ppProof({ pageId: plan.pageId, code: plan.copy.sourceCode, name: plan.name }, plan.newLines, plan,
+        ppListSnapshot(source, labels, list.readAt ?? Date.now()), ppListSnapshot(saved, labels, list.readAt ?? Date.now()));
+    row.proof = { ...row.proof, final: proof };
+    if (proof.ok) ok++;
+    unchecked += 'notChecked' in proof ? proof.notChecked?.length ?? 0 : 0;
+  }
+  record.finalPass = { at: Date.now(), checked: done.length, ok,
+    reason: ok === done.length ? `Final check: all ${ok} new PP(s) match Notion New${unchecked ? ` (${unchecked} values not checked: see the log)` : ''}.`
+      : `Final check: ${done.length - ok} of ${done.length} new PP(s) do NOT match. See the log.` };
+}
+
+async function runOne(current: PpBatchResponse, record: PpRunLog, i: number, plan: PpBatchPlan, list: PpListResponse, owner: number | undefined,
   writes: boolean, deps: PpBatchDeps): Promise<Outcome> {
+  const requestId = current.requestId, row = current.rows[i]!, entry = record.pps[i]!;
   const { copy } = plan, target = copy.targetCode, source = copy.sourceCode;
   const skip = (detail: string): Outcome => { row.state = 'skipped'; row.detail = detail; row.left = row.left || 'Nothing was changed for this PP.'; return 'next'; };
   // Something may be written from here on: every failure stops the Run.
-  const error = (detail: string, left: string): Outcome => { row.state = 'error'; row.detail = detail; row.left = left; return 'stop'; };
+  // A check-only PP writes nothing, so its failure is reported and the Run goes on.
+  const error = (detail: string, left: string): Outcome => { row.state = 'error'; row.detail = detail; row.left = left; return plan.checkOnly ? 'next' : 'stop'; };
+  // Each step: its time is kept, the state is saved, and the Run's window comes to the front.
+  let at = Date.now();
+  const step = async (next: PpBatchRow['step']): Promise<void> => {
+    if (row.step) row.timings = { ...row.timings, [row.step]: Date.now() - at };
+    at = Date.now(); row.step = next;
+    await persist(current, record, deps);
+    if (next !== 'proof') await deps.window.front();
+  };
+  const labels = list.catalogue!.entries!, readAt = list.readAt ?? Date.now();
 
   // 1. Fresh checks. Nothing is written before they all pass.
-  row.step = 'check';
+  await step('check');
   const codes = [ppBusinessCode(source), ppBusinessCode(target)];
   if (codes.some(code => !code || PROTECTED_PP_CODE_LIST.includes(code)) ||
     [copy.sourceRecordId, plan.copied?.recordId].some(entity => entity && PROTECTED_PP_ENTITY_IDS.includes(entity))) {
@@ -158,40 +312,59 @@ async function runOne(requestId: string, i: number, plan: PpBatchPlan, row: PpBa
   const review = await deps.review(source);
   if (review.status !== 'found' || review.pageId !== plan.pageId) return skip(review.reason || `The Notion page of PP${source} could not be found again.`);
   if (review.reviewStatus !== PP_MIGRATION_READY_STATUS) return skip(`The Notion page of PP${source} is no longer Validado (it is ${review.reviewStatus ?? 'empty'}).`);
-  const detail = await deps.detail(plan.pageId);
-  if (detail.status !== 'found' || detail.partial || !detail.newLines) return skip(`The Notion page of PP${source} could not be read completely.`);
-  if (ppPendencias(detail.pendencias).state !== 'none') return skip(`The Notion page of PP${source} has open or unclear Pendências now.`);
-  if (detail.newLines.join('\n') !== plan.newLines.join('\n') || (detail.pendencias ?? []).join('\n') !== plan.pendencias.join('\n')) {
-    return skip(`The Notion page of PP${source} changed since you confirmed. Read the list again.`);
+  // Notion rounds last_edited_time down to the minute: an edit in the minute of the body read keeps the same
+  // time. So the edit time alone is trusted only when the body was read 2 minutes or more after it.
+  if (plan.lastEditedAt && review.lastEditedAt !== plan.lastEditedAt) return skip(`The Notion page of PP${source} was edited after you read the list. Read the list again.`);
+  const gap = Date.parse(plan.bodyReadAt ?? '') - Date.parse(plan.lastEditedAt ?? '');
+  if (!plan.lastEditedAt || !(gap >= 120_000)) {
+    const detail = await deps.detail(plan.pageId);
+    if (detail.status !== 'found' || detail.partial || !detail.newLines) return skip(`The Notion page of PP${source} could not be read completely.`);
+    if (ppPendencias(detail.pendencias).state !== 'none') return skip(`The Notion page of PP${source} has open or unclear Pendências now.`);
+    if (detail.newLines.join('\n') !== plan.newLines.join('\n') || (detail.pendencias ?? []).join('\n') !== plan.pendencias.join('\n')) {
+      return skip(`The Notion page of PP${source} changed since you confirmed. Read the list again.`);
+    }
   }
-  const list = await deps.list();
-  const records = list.status === 'ok' ? list.records : undefined, labels = list.catalogue?.entries;
-  if (!records || !labels) return skip('The Magento list and its technique names could not be read. Keep an admin tab open.');
-  const readAt = list.readAt ?? Date.now();
-  const sourceRecord = records.find(record => record.entityId === copy.sourceRecordId);
-  if (!sourceRecord || sourceRecord.label !== copy.sourceLabel) return skip(`The Magento record of PP${source} is not as confirmed.`);
+  // The source record alone, read again; its fingerprint and full copy go into the log.
+  const fresh = await deps.record(copy.sourceRecordId);
+  if (fresh.status === 'signed-out') return 'signed-out';
+  const sourceRecord = fresh.record;
+  if (!sourceRecord || sourceRecord.label !== copy.sourceLabel) return skip(fresh.reason || `The Magento record of PP${source} is not as confirmed.`);
+  entry.sourceRecord = copyOf(sourceRecord);
+  entry.sourceHash = await ppRecordHash(sourceRecord);
+  const records = list.records!.map(item => item.entityId === sourceRecord.entityId ? sourceRecord : item);
   const sourceForm = ppListSnapshot(sourceRecord, labels, readAt);
   const page = { pageId: plan.pageId, code: source, name: plan.name };
   let recordId: string;
   if (plan.copied) {
     recordId = plan.copied.recordId;
-    const copyRecord = records.find(record => record.entityId === recordId);
+    // A fresh full list: the copy and every other record on its set as they are now, not at the start of the Run.
+    const now = await deps.list();
+    if (now.status === 'signed-out') return 'signed-out';
+    const copyRecord = now.status === 'ok' ? now.records?.find(item => item.entityId === recordId) : undefined;
+    if (now.status !== 'ok' || !now.records) return skip(`The Magento list could not be read again: ${now.reason}`);
     if (!copyRecord) return skip(`Record ${recordId} (PP${target}) is not in the Magento list.`);
+    const fresher = now.records.map(item => item.entityId === sourceRecord.entityId ? sourceRecord : item);
     const copyForm = ppListSnapshot(copyRecord, labels, readAt);
-    const problem = ppCopiedProblem(records, copy, recordId, sourceForm, copyForm);
+    const problem = ppCopiedProblem(fresher, copy, recordId, sourceForm, copyForm, plan.checkOnly ? 'any' : 'source');
     if (problem) return skip(problem);
-    if (!ppSameBatchRows(ppBatchRows(page, plan.newLines, copyForm), plan)) return skip(`The options of PP${target} differ from what you confirmed. Read the list again.`);
+    // Check only: the plan is the source against New (what the earlier Run did); the copy must hold exactly its result.
+    if (plan.checkOnly ? !ppSameBatchRows(ppBatchRows(page, plan.newLines, sourceForm), plan) || !ppBatchDone(ppBatchRows(page, plan.newLines, copyForm), plan)
+      : !ppSameBatchRows(ppBatchRows(page, plan.newLines, copyForm), plan)) return skip(`The options of PP${target} differ from what you confirmed. Read the list again.`);
     row.created = { recordId };
   } else {
-    const again = ppCopyBatchPlan(list, [{ sourceCode: source, targetCode: target, title: copy.title }], list.catalogue?.copySets ?? null);
+    const again = ppCopyBatchPlan({ ...list, records }, [{ sourceCode: source, targetCode: target, title: copy.title }], list.catalogue?.copySets ?? null);
     if (!again.plans) return skip((again.problems[0] ?? []).join(' ') || 'The copy check failed.');
     if (!ppCopySamePlan(again.plans[0]!, copy)) return skip('The Magento list changed since you confirmed. Read the list again.');
     if (!ppSameBatchRows(ppBatchRows(page, plan.newLines, sourceForm), plan)) return skip(`The options of PP${source} changed since you confirmed. Read the list again.`);
 
-    // 2. Copy, the unchanged single copy with its own checks.
-    row.step = 'copy';
+    // 2. Copy, the unchanged single copy with its own checks on a fresh list.
+    await step('copy');
     const result = await deps.copy(`${requestId}-${i + 1}`, copy, true, owner);
     row.created = result.created ?? {};
+    // Its own pre-check refused with nothing made (the new code was taken meanwhile, for example): nothing written.
+    if (result.status === 'refused' && !row.created.setId && !row.created.recordId && result.steps?.find(item => item.step === 'check')?.state === 'failed') {
+      return skip(`The copy's own check refused: ${result.reason}`);
+    }
     if (result.rescue) row.rescue = result.rescue;
     if (result.shopWarning) row.shopWarning = result.shopWarning;
     if (result.rescue || result.shopWarning) {
@@ -207,43 +380,66 @@ async function runOne(requestId: string, i: number, plan: PpBatchPlan, row: PpBa
     recordId = result.created.recordId;
   }
   const notUpdated = `PP${target} exists (record ${recordId}) with the old options. Read the list again: it shows as "update only: PP${target} already exists".`;
-  if (!plan.add.length && !plan.remove.length) {
-    row.state = 'done'; row.detail = 'Copied. The options already match the New table, so nothing else was needed.';
-    row.left = `PP${target} is record ${recordId}.`;
-    return 'next';
-  }
 
-  // 3. Update the copy: remove, add, and check the form holds exactly the plan.
-  row.step = 'update';
-  const opened = await deps.open(list.host ?? '', recordId, copy.setName, owner);
-  if (opened.tabId === undefined) return error(opened.reason, notUpdated);
-  const tabId = opened.tabId;
-  const updated = await deps.update(`${requestId}-${i + 1}-update`, tabId, recordId, source, plan.add, plan.remove, (form, after) => {
-    const rows = ppBatchRows(page, plan.newLines, form);
-    if (rows.problem) return rows.problem;
-    if (after) return ppBatchDone(rows, plan) ? '' : 'The form does not hold exactly the planned options after the change.';
-    return ppSameBatchRows(rows, plan) ? '' : `The form of PP${target} does not hold the options you confirmed.`;
-  }, writes);
-  if (!updated.ok) { await deps.discard(tabId, owner); return error(updated.reason, notUpdated); }
+  if (!plan.checkOnly && (plan.add.length || plan.remove.length)) {
+    // 3. Update the copy: remove, add, and check the form holds exactly the plan.
+    await step('update');
+    const opened = await deps.open(list.host ?? '', recordId, copy.setName, owner);
+    if (opened.tabId === undefined) return error(opened.reason, notUpdated);
+    const tabId = opened.tabId;
+    const updated = await deps.update(`${requestId}-${i + 1}-update`, tabId, recordId, source, plan.add, plan.remove, (form, after) => {
+      const rows = ppBatchRows(page, plan.newLines, form);
+      if (rows.problem) return rows.problem;
+      if (after) return ppBatchDone(rows, plan) ? '' : 'The form does not hold exactly the planned options after the change.';
+      return ppSameBatchRows(rows, plan) ? '' : `The form of PP${target} does not hold the options you confirmed.`;
+    }, writes);
+    if (!updated.ok) { await deps.discard(tabId, owner); return error(updated.reason, notUpdated); }
 
-  // 4. One Save and its read-back.
-  row.step = 'save';
-  const saved = await deps.save(`${requestId}-${i + 1}-save`, recordId, tabId, plan.add, owner, 'append', { ppCode: source, confirm: true }, writes);
-  if (saved.status === 'saved') {
-    // Save's own read-back proves the added rows; the whole record must also be exactly the plan:
-    // removed rows gone, kept rows still there, nothing else.
-    if (!saved.snapshot || !ppBatchDone(ppBatchRows(page, plan.newLines, saved.snapshot), plan)) {
-      return error(`Magento saved PP${target}, but the record read again is not exactly the planned options.`,
-        `PP${target} (record ${recordId}) was saved; its options are not proven to be the New table. Check the record in Magento before anything else.`);
+    // 4. One Save and its read-back.
+    await step('save');
+    const saved = await deps.save(`${requestId}-${i + 1}-save`, recordId, tabId, plan.add, owner, 'append', { ppCode: source, confirm: true }, writes);
+    if (saved.status !== 'saved') {
+      // An unknown Save, or a failure after the press may have started, is left for a person to check.
+      if (saved.status === 'unknown' || (saved.status === 'unavailable' && saved.reason !== PP_FORM_NOT_LOADED)) {
+        return error(saved.reason, `PP${target} (record ${recordId}): the Save's outcome is not known. Check the record in Magento before anything else.`);
+      }
+      await deps.discard(tabId, owner);
+      return error(saved.magentoMessage ? `${saved.reason} Magento said: ${saved.magentoMessage}` : saved.reason, notUpdated);
     }
-    row.state = 'done'; row.detail = saved.reason;
-    row.left = `PP${target} is record ${recordId} with the New options.`;
-    return 'next';
+    // Save's own read-back proves the added rows; the whole form must also be exactly the plan. Without
+    // Magento's technique list the form cannot be compared: that is "not proven", never a mismatch.
+    const unprovenSave = `PP${target} (record ${recordId}) was saved; its options are not proven to be the New table. Check the record in Magento before anything else.`;
+    if (!saved.snapshot) return error(`Magento saved PP${target}, but the record could not be read again, so its options could not be proven.`, unprovenSave);
+    if (!ppFormCatalogueReady(saved.snapshot)) {
+      return error(`Magento saved PP${target}, but the record read again did not show Magento's technique list, so its options could not be proven.`, unprovenSave);
+    }
+    if (!ppBatchDone(ppBatchRows(page, plan.newLines, saved.snapshot), plan)) {
+      return error(`Magento saved PP${target}, but the record read again is not exactly the planned options.`, unprovenSave);
+    }
   }
-  // An unknown Save, or a failure after the press may have started, is left for a person to check.
-  if (saved.status === 'unknown' || (saved.status === 'unavailable' && saved.reason !== PP_FORM_NOT_LOADED)) {
-    return error(saved.reason, `PP${target} (record ${recordId}): the Save's outcome is not known. Check the record in Magento before anything else.`);
+
+  // 5. Proof: the new record as the grid lists it now, and the source unchanged.
+  await step('proof');
+  const unproven = plan.checkOnly ? `PP${target} (record ${recordId}): the check found a problem. Nothing was written in this Run. Check the record in Magento.`
+    : `PP${target} (record ${recordId}) was saved; its options are not proven to be the New table. Check the record in Magento before anything else.`;
+  const now = await deps.record(recordId);
+  if (!now.record) return error(`PP${target} could not be read again for its proof: ${now.reason}`, unproven);
+  const proof = ppProof(page, plan.newLines, plan, sourceForm, ppListSnapshot(now.record, labels, Date.now()));
+  row.proof = { ...row.proof, afterSave: proof };
+  if (!proof.ok) return error(`PP${target} does not match: ${proof.problems.join(' ')}`, unproven);
+  const after = await deps.record(copy.sourceRecordId);
+  entry.sourceAfterHash = after.record ? await ppRecordHash(after.record) : undefined;
+  row.proof.source = !after.record ? 'unread' : entry.sourceAfterHash === entry.sourceHash ? 'same' : 'changed';
+  if (row.proof.source !== 'same') {
+    // Something unexpected: the source must never change. The Run stops, check only included (user decision 2026-12-12).
+    error(row.proof.source === 'changed' ? `PP${source}'s own record changed during the Run. It must never change.` : `PP${source} could not be read again to prove it did not change.`,
+      `PP${target} (record ${recordId}) has the New options. Check PP${source} (record ${copy.sourceRecordId}) in Magento against the source copy in the log.`);
+    return 'stop';
   }
-  await deps.discard(tabId, owner);
-  return error(saved.magentoMessage ? `${saved.reason} Magento said: ${saved.magentoMessage}` : saved.reason, notUpdated);
+  row.timings = { ...row.timings, proof: Date.now() - at };
+  row.state = 'done';
+  row.detail = plan.checkOnly ? `Already had the New options: checked, ${ppProvenText(proof)}. Nothing was written.`
+    : plan.add.length || plan.remove.length ? `Saved, read back and ${ppProvenText(proof)}.` : 'Copied. The options already match the New table, so nothing else was needed.';
+  row.left = `PP${target} is record ${recordId} with the New options.`;
+  return 'next';
 }

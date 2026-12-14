@@ -421,3 +421,59 @@ test('the background Save keeps a rejected form named, also when the state is re
     assert.deepEqual(await helperState(9), { status: 'idle' });
   } finally { globals.chrome = previous; }
 });
+
+// Live r11: the read-back after Save reloads the form, and Magento draws the technique list only after its Options
+// tab opens. The read-back opens it again (every 3 s, at most 3 times) and reads until the list is there.
+function savedChrome(catalogueAfter: number) {
+  const globals = globalThis as any, previous = globals.chrome;
+  const rows = { state: 'available', rows: [{ position: 0, values: { record_id: 'r1', parent: 'k1', name_option: '11', sort: '1' }, translations: {} }],
+    truncated: false, identifierGaps: 0, skippedPositions: [] };
+  const locations = { ...rows, rows: [{ position: 0, values: { key_id: 'k1', name: '{"1":"Face 1"}' }, translations: {} }] };
+  const state = { pressed: false, readBackActivations: 0, readBackScans: 0 };
+  globals.chrome = {
+    storage: { session: { get: async () => ({ ppFilledHelperTab: { tabId: 5, entityId: '42' } }), set: async () => undefined, remove: async () => undefined } },
+    tabs: { get: async () => ({ id: 5, url: helperUrl, status: 'complete' }), update: async (id: number) => ({ id, windowId: 2 }), remove: async () => undefined },
+    windows: { update: async () => ({}) },
+    scripting: { executeScript: async (options: any) => {
+      if (options.func === readPpCopyFields) return [{ frameId: 0, result: { ok: true, reason: '' } }];
+      if (options.func === placePpItemRows) return [{ frameId: 0, result: { total: 0, ordered: 0 } }];
+      if (options.func === pressPpSave) { state.pressed = true; return [{ frameId: 0, result: { clicked: true, label: 'Save', reason: '' } }]; }
+      if (options.func === readPpSaveOutcome) return [{ frameId: 0, result: { success: ['You saved the record.'], errors: [] } }];
+      if (options.func === activatePpOptionsTab && state.pressed) state.readBackActivations++;
+      if (options.func === scanCurrentPpDraft) {
+        if (state.pressed) state.readBackScans++;
+        const listed = state.pressed && state.readBackActivations >= catalogueAfter;
+        return [{ frameId: 0, result: { version: 1, status: 'ok', entityId: '42', providerEntityId: '42', routePath: '/x',
+          general: { option_title: 'PP 430' }, locations, items: rows, warnings: [], ...(listed ? { catalogue: [{ id: '11', label: 'Laser Metal' }] } : {}) } }];
+      }
+      return [{ frameId: 0, result: null }];
+    } },
+  };
+  return { state, restore: () => { globals.chrome = previous; } };
+}
+async function savedWithTimers(t: any, catalogueAfter: number) {
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: 1_900_000_000_000 });
+  const fake = savedChrome(catalogueAfter);
+  try {
+    const pending = savePpForm('save-rb', '42', 5, [], undefined, 'append', { ppCode: '430', confirm: true }, true);
+    let done = false; void pending.then(() => { done = true; });
+    for (let i = 0; i < 400 && !done; i++) { for (let j = 0; j < 20; j++) await Promise.resolve(); t.mock.timers.tick(150); }
+    return { response: await pending, state: fake.state, elapsed: Date.now() - 1_900_000_000_000 };
+  } finally { fake.restore(); }
+}
+
+test('the Save read-back opens the Options tab again until the technique list is there', async t => {
+  const { response, state } = await savedWithTimers(t, 2);
+  assert.equal(response.status, 'saved');
+  assert.deepEqual(response.snapshot?.catalogue, [{ id: '11', label: 'Laser Metal' }], 'the saved form comes back with its technique list');
+  assert.equal(state.readBackActivations, 2, 'opened a second time, then read');
+});
+
+test('a Save read-back whose technique list never shows is returned as read after the deadline, with no list', async t => {
+  const { response, state, elapsed } = await savedWithTimers(t, 99);
+  assert.equal(response.status, 'saved', 'the stored rows are still checked by their ids');
+  assert.ok(response.snapshot && !response.snapshot.catalogue, 'no list: a caller comparing labels must refuse it');
+  assert.equal(state.readBackActivations, 3, 'at most 3 times');
+  assert.ok(state.readBackScans > 3, 'read until the deadline');
+  assert.ok(elapsed >= 30_000, `bounded by the 30-second read-back deadline (${elapsed} ms)`);
+});

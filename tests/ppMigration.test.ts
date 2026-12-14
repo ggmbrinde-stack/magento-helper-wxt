@@ -2,12 +2,14 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { h, options, render } from 'preact';
 import type { PpListRecord } from '../src/core/messages';
-import type { PpCatalogIndexRow, PpMigrationDetail } from '../src/shared/ppCatalog';
+import { ppTableRow, type PpCatalogIndexRow, type PpMigrationDetail } from '../src/shared/ppCatalog';
 import { ppListSnapshot } from '../src/entrypoints/background/ppList';
 import { PpMigration } from '../src/dashboard/sections/ui/PpMigration';
+import { PpRun } from '../src/dashboard/sections/ui/PpRun';
 import {
-  PP_MIGRATION_CODE_START, PP_MIGRATION_PAGE_CAP, ppMigrationDefinition, ppMigrationSendRows, ppSendBlock, ppMigrationDiff, ppMigrationList, ppMigrationNewTable, ppNoCodeReason, ppPendencias, ppSuggestCodes,
+  PP_MIGRATION_CODE_START, ppMigrationDefinition, ppMigrationSendRows, ppSendBlock, ppMigrationDiff, ppMigrationList, ppMigrationNewTable, ppNoCodeReason, ppPendencias, ppSuggestCodes,
 } from '../src/dashboard/sections/ui/ppMigrationModel';
+import { ppCachedDetail } from '../src/dashboard/sections/ui/ppMigrationLoad';
 
 const NONE = 'Sem pendências técnicas: opções New confirmadas pelo responsável.';
 const T1 = 'Transfer - Até 126 cm2 - 1 Cor (aprox. 11,2x11,2cm - MOCHILA)';
@@ -42,6 +44,11 @@ test('pendências: only the "Sem pendências técnicas" line means none; open po
   assert.deepEqual(ppPendencias([NONE, 'Confirmar A4']), { state: 'open', open: ['Confirmar A4'] }, 'the standard none line next to a point: the point is open');
   assert.equal(ppPendencias([NONE, 'Sem pendências técnicas.']).state, 'none');
   assert.equal(ppPendencias(['SEM PENDENCIAS TECNICAS:  opcoes new confirmadas pelo responsavel']).state, 'none', 'case, accents, spaces and the full stop do not matter');
+  assert.equal(ppPendencias(['Sem pendências técnicas: as opções New seguem as regras confirmadas pelo responsável.']).state, 'none', 'the team\'s second sentence (live, 2026-12-14)');
+  for (const probe of ['Sem pendências técnicas: as opções New seguem as regras', 'Sem pendências técnicas: as opções New seguem as regras confirmadas pelo responsável, exceto o bordado',
+    'Sem pendências técnicas: as opções New seguem as regras confirmadas pelo cliente', 'Sem pendências técnicas as opções New seguem as regras confirmadas pelo responsável']) {
+    assert.notEqual(ppPendencias([probe]).state, 'none', probe);
+  }
   // The Reviewer's probes: an unknown explanation after the colon is checked by hand, never ready.
   for (const probe of ['Sem pendências técnicas: confirmar cor com o cliente', 'Sem pendências técnicas: a confirmar', 'Sem pendências técnicas: pendente de validação',
     'Sem pendências técnicas: não confirmado', 'Sem pendências técnicas: ?', 'Sem pendências técnicas: TODO verificar laser', 'Sem pendências técnicas: aguarda foto',
@@ -62,8 +69,13 @@ test('New table: rows per face from the New column, option labels with their own
   const definition = ppMigrationDefinition(page(1, '558'), newColumn());
   assert.deepEqual(ppMigrationNewTable(definition), { rows: [
     { face: 'Bolso Esquerdo', options: [T1, A6] }, { face: 'Bolso Direito', options: [T1, A6] }], problem: null });
-  const piped = ppMigrationNewTable(ppMigrationDefinition(page(1, '558'), newColumn(`Bolso Direito | ${A7} | DTF A7 mantido.`)));
-  assert.deepEqual(piped.rows, [{ face: 'Bolso Direito', options: [A7] }], 'the Nota column is cut at the last pipe only');
+  const piped = ppMigrationNewTable(ppMigrationDefinition(page(1, '558'), newColumn(ppTableRow(['Bolso Direito', A7, 'DTF A7 mantido.']))));
+  assert.deepEqual(piped.rows, [{ face: 'Bolso Direito', options: [A7] }], 'a "|" inside a cell stays in its option');
+  // A row with an in-cell "|" left as is cannot be split safely: no rows, and the page is checked by hand.
+  const raw = newColumn(`Bolso Direito | ${A7} | DTF A7 mantido.`);
+  assert.match(ppMigrationNewTable(ppMigrationDefinition(page(1, '558'), raw)).problem ?? '', /^Check by hand: table row could not be read safely: Bolso Direito/);
+  const listed = ppMigrationList({ index: [page(1, '558')], details: new Map([[id(1), detail(1, { newLines: raw })]]), magento: null, snapshot }).rows[0]!;
+  assert.deepEqual([listed.state, listed.reason, listed.diff], ['check', 'Check by hand: table row could not be read safely', null]);
   assert.match(ppMigrationNewTable(null).problem ?? '', /no New column/);
   assert.match(ppMigrationNewTable(ppMigrationDefinition(page(1, '558'), ['New (proposta)', 'Só texto'])).problem ?? '', /no "Face \/ local" table/);
   assert.match(ppMigrationNewTable(ppMigrationDefinition(page(1, '558'), newColumn().slice(0, 3))).problem ?? '', /no rows/);
@@ -129,8 +141,6 @@ test('migration list: ready filter, reasons, Magento match, codes only for copya
     magento: { records: [{ ...record('558', '700'), fields: { option_title: 'Cópia do PP601', attribute_set_id: '500' } }, record('30', '702'), record('30', '703')], setCodes: [] }, snapshot });
   assert.deepEqual(guarded.rows.map(item => [item.code, item.magento.status, item.suggested]), [['30', 'duplicate', null], ['558', 'protected', null]],
     'the copy match: a record whose title names PP601 is protected, two records are a duplicate');
-  const capped = ppMigrationList({ index: [page(1, '558'), page(2, '29')], details: new Map([[id(1), detail(1)]]), magento, snapshot, unread: new Set([id(2)]) });
-  assert.equal(capped.rows[0]!.reason, 'Over page limit');
   const unclear = ppMigrationList({ index: [page(1, '558')], details: new Map([[id(1), detail(1, { pendencias: ['Sem pendências técnicas: aguarda foto'] })]]), magento, snapshot });
   assert.deepEqual([unclear.rows[0]!.state, unclear.rows[0]!.reason, unclear.rows[0]!.pending, unclear.rows[0]!.suggested],
     ['check', 'Unclear Pendências line', ['Sem pendências técnicas: aguarda foto'], null], 'checked by hand with the line shown, no code');
@@ -142,7 +152,7 @@ test('migration list: ready filter, reasons, Magento match, codes only for copya
 });
 
 async function card(t: { after: (fn: () => void) => void }, answer: (message: { type: string; pageId?: string }) => unknown,
-  onSend?: (rows: Array<{ sourceCode: string; targetCode: string; title: string }>) => void) {
+  onSend?: (rows: Array<{ sourceCode: string; targetCode: string; title: string }>) => void, run = false) {
   // @ts-expect-error - untyped transitive dependency
   const { JSDOM } = await import('jsdom');
   const dom = new JSDOM('<!doctype html><body><div id="root"></div></body>', { url: 'https://fixture.test/dashboard.html' });
@@ -158,7 +168,7 @@ async function card(t: { after: (fn: () => void) => void }, answer: (message: { 
   t.after(() => { render(null, root); options.requestAnimationFrame = raf; for (const key of Object.keys(saved)) globals[key] = saved[key]; dom.window.close(); });
   const flush = async (n = 10) => { for (let i = 0; i < n; i++) await new Promise(resolve => setTimeout(resolve, 0)); };
   const until = async (done: () => boolean) => { const end = Date.now() + 2000; while (!done() && Date.now() < end) await flush(1); assert.ok(done(), 'condition not reached in time'); };
-  const redraw = async (sendNote = '') => { render(h(PpMigration, { onSend, sendNote }), root); await flush(); };
+  const redraw = async (sendNote = '') => { render(run ? h(PpRun, { enabled: true }) : h(PpMigration, { onSend, sendNote }), root); await flush(); };
   await redraw();
   const button = (name: string) => [...root.querySelectorAll('button')].find((item: any) => item.textContent.startsWith(name)) as any;
   return { root, sent, until, button, redraw, text: () => root.textContent as string };
@@ -190,32 +200,56 @@ test('migration card: empty until clicked, then the counts, read times, ready ro
   assert.ok(ui.button('Read again'));
 });
 
-test('migration card: at most 200 page reads per run, the lowest codes first; capped attribute set names are said', async t => {
-  const index = Array.from({ length: PP_MIGRATION_PAGE_CAP + 2 }, (_, at) => page(at + 1, String(at + 2)));
+test('migration card: bodies are read in code order only until 25 ready PPs are found; the rest say "Not read yet", cannot be sent, and Read more or Read goes on', async t => {
+  const index = Array.from({ length: 60 }, (_, at) => page(at + 1, String(at + 2)));
   const ui = await card(t, message => message.type === 'FETCH_PP_CATALOG_INDEX_PAGE'
-    ? { ...indexPage(index.slice((message as { cursor?: string }).cursor ? 100 * Number((message as { cursor?: string }).cursor) : 0).slice(0, 100)),
-      hasMore: !(message as { cursor?: string }).cursor || Number((message as { cursor?: string }).cursor) < 2,
-      nextCursor: (message as { cursor?: string }).cursor ? String(Number((message as { cursor?: string }).cursor) + 1) : '1' }
+    ? { ...indexPage(index.slice((message as { cursor?: string }).cursor ? 50 : 0).slice(0, 50)),
+      hasMore: !(message as { cursor?: string }).cursor, nextCursor: (message as { cursor?: string }).cursor ? null : '1' }
     : message.type === 'READ_PP_LIST' ? { ...magentoList(index.map((_, at) => record(String(at + 2), String(5000 + at)))), catalogue: { ...magentoList([]).catalogue, setCodesCapped: true } }
-    : detail(Number(message.pageId!.slice(-12))));
+    // PP4 has an open point: it is read but is not one of the 25.
+    : detail(Number(message.pageId!.slice(-12)), message.pageId === id(3) ? { pendencias: ['Confirmar A4'] } : {}), () => undefined);
+  const fetched = (): string[] => ui.sent.filter(type => type === 'FETCH_PP_MIGRATION_DETAIL');
   ui.button('Read list').click();
-  await ui.until(() => /202 Validado/.test(ui.text()));
-  assert.equal(ui.sent.filter(type => type === 'FETCH_PP_MIGRATION_DETAIL').length, PP_MIGRATION_PAGE_CAP);
-  assert.match(ui.text(), /2 page\(s\) not read \(limit 200 per run\)\./);
-  assert.match(ui.text(), /Over page limit: 2/);
-  assert.match(ui.text(), /PP203.*Check by hand.*Over page limit/, 'the highest codes are the ones left out');
+  await ui.until(() => /60 Validado/.test(ui.text()));
+  assert.equal(fetched().length, 26, '25 ready pages and the open one, then the read stops');
+  assert.match(ui.text(), /60 Validado · 25 ready · 1 not ready · 34 not read yet/);
+  const rows = (): string[] => [...ui.root.querySelectorAll('tbody tr')].map((row: any) => row.textContent as string);
+  assert.match(rows()[26]!, /^Not read yetPP28.*Not read yet/, 'the next row in code order is not read');
+  assert.ok(!rows().slice(26).some(row => /Ready/.test(row)), 'a row not read is never ready');
+  assert.equal(ui.root.querySelectorAll('tbody input[type="checkbox"]').length, 25, 'only the 25 read ready rows can be ticked');
   assert.match(ui.text(), /Only 5000 attribute sets read; Copy re-checks the set name\./);
+  // A row's own Read button reads that page alone.
+  ui.sent.length = 0;
+  (ui.root.querySelector('button[aria-label="Read PP61"]') as any).click();
+  await ui.until(() => /33 not read yet/.test(ui.text()));
+  assert.deepEqual(ui.sent, ['FETCH_PP_MIGRATION_DETAIL'], 'only that page');
+  assert.match(rows().at(-1)!, /PP61.*Ready/);
+  ui.sent.length = 0;
+  ui.button('Read more (33 not read yet)').click();
+  await ui.until(() => /8 not read yet/.test(ui.text()));
+  assert.equal(fetched().length, 25, 'the next 25 ready pages in code order');
+  assert.match(ui.text(), /60 Validado · 51 ready · 1 not ready · 8 not read yet/);
+  ui.sent.length = 0;
+  ui.button('Read more (8 not read yet)').click();
+  await ui.until(() => !/not read yet/.test(ui.text()));
+  assert.equal(fetched().length, 8, 'the last 8 pages; nothing is read twice');
+  assert.equal(ui.button('Read more'), undefined, 'nothing left to read');
+  assert.match(ui.text(), /60 Validado · 59 ready · 1 not ready/);
 });
 
-test('migration card: a page with no single Magento record is not opened, and an unchanged page comes from the session cache', async t => {
+test('migration card: a page with no single Magento record is not opened; an unchanged page comes from the cache in chrome.storage.local, also after a reload', async t => {
   const edited = (row: PpCatalogIndexRow, at: string): PpCatalogIndexRow => ({ ...row, lastEditedAt: at });
-  let at558 = '2026-12-10T09:00:00.000Z';
-  const ui = await card(t, message => message.type === 'FETCH_PP_CATALOG_INDEX_PAGE'
-    ? indexPage([edited(page(1, '558'), at558), edited(page(2, '29'), at558), edited(page(3, '30'), at558), edited(page(9, '429'), at558)])
+  // The bodies are read at 10:00 (see detail()).
+  let at558 = '2026-12-09T09:00:00.000Z', with558 = true;
+  const answer = (message: { type: string; pageId?: string }): unknown => message.type === 'FETCH_PP_CATALOG_INDEX_PAGE'
+    ? indexPage([...(with558 ? [edited(page(1, '558'), at558)] : []), edited(page(2, '29'), at558), edited(page(3, '30'), at558), edited(page(9, '429'), at558)])
     : message.type === 'READ_PP_LIST' ? magentoList([record('558', '700'), record('30', '702'), record('30', '703'), record('429', '429')])
-    : detail(Number(message.pageId!.slice(-12))));
+    : detail(Number(message.pageId!.slice(-12)));
   const store: Record<string, unknown> = {};
-  (globalThis as any).chrome.storage = { session: { get: async (key: string) => (key in store ? { [key]: store[key] } : {}), set: async (value: Record<string, unknown>) => { Object.assign(store, value); } } };
+  // Only chrome.storage.local: a cache kept anywhere else is not found again.
+  const storage = { local: { get: async (key: string) => (key in store ? { [key]: store[key] } : {}), set: async (value: Record<string, unknown>) => { Object.assign(store, value); } } };
+  let ui = await card(t, answer);
+  (globalThis as any).chrome.storage = storage;
   ui.button('Read list').click();
   await ui.until(() => /4 Validado/.test(ui.text()));
   assert.deepEqual(ui.sent, ['FETCH_PP_CATALOG_INDEX_PAGE', 'READ_PP_LIST', 'FETCH_PP_MIGRATION_DETAIL'], 'only PP558 is opened: 29 has no record, 30 has two, 429 is protected');
@@ -225,11 +259,139 @@ test('migration card: a page with no single Magento record is not opened, and an
   ui.button('Read again').click();
   await ui.until(() => /0 page\(s\) read, 1 unchanged/.test(ui.text()));
   assert.deepEqual(ui.sent, ['FETCH_PP_CATALOG_INDEX_PAGE', 'READ_PP_LIST'], 'the unchanged page is not read again');
-  at558 = '2026-12-10T10:00:00.000Z';
+  // A reload (a new build, a browser restart): a new dashboard with the same chrome.storage.local.
+  render(null, ui.root);
+  ui = await card(t, answer);
+  (globalThis as any).chrome.storage = storage;
+  ui.button('Read list').click();
+  await ui.until(() => /0 page\(s\) read, 1 unchanged/.test(ui.text()));
+  assert.deepEqual(ui.sent, ['FETCH_PP_CATALOG_INDEX_PAGE', 'READ_PP_LIST'], 'the cache survives the reload');
+  assert.match(ui.text(), /PP558.*Ready/);
+  // N2: an entry that no longer matches the body format is never served; the page is read again.
+  const cachedEntry = (store.ppMigrationDetailCache as any)[id(1)];
+  store.ppMigrationDetailCache = { [id(1)]: { ...cachedEntry, detail: { ...cachedEntry.detail, newLines: 'not a list' } } };
   ui.sent.length = 0;
   ui.button('Read again').click();
   await ui.until(() => /1 page\(s\) read, 0 unchanged/.test(ui.text()));
-  assert.deepEqual(ui.sent, ['FETCH_PP_CATALOG_INDEX_PAGE', 'READ_PP_LIST', 'FETCH_PP_MIGRATION_DETAIL'], 'an edited page is read again');
+  assert.deepEqual(ui.sent, ['FETCH_PP_CATALOG_INDEX_PAGE', 'READ_PP_LIST', 'FETCH_PP_MIGRATION_DETAIL'], 'a bad cache entry is read again');
+  assert.deepEqual((store.ppMigrationDetailCache as any)[id(1)].detail.newLines, detail(1).newLines, 'and replaced by the good body');
+  at558 = '2026-12-09T09:30:00.000Z';
+  ui.sent.length = 0;
+  ui.button('Read again').click();
+  await ui.until(() => ui.sent.length === 3 && /1 page\(s\) read, 0 unchanged/.test(ui.text()));
+  assert.deepEqual(ui.sent, ['FETCH_PP_CATALOG_INDEX_PAGE', 'READ_PP_LIST', 'FETCH_PP_MIGRATION_DETAIL'], 'a changed edit time forces a read');
+  // Edited at 09:59, body read at 10:00: Notion rounds to the minute, so a later edit in that minute would not show. Never trusted.
+  at558 = '2026-12-09T09:59:00.000Z';
+  for (const round of [1, 2]) {
+    ui.sent.length = 0;
+    ui.button('Read again').click();
+    await ui.until(() => ui.sent.length === 3 && /1 page\(s\) read, 0 unchanged/.test(ui.text()));
+    assert.equal(ui.sent[2], 'FETCH_PP_MIGRATION_DETAIL', `a body read under 2 minutes after the edit is read again (round ${round})`);
+  }
+  with558 = false;
+  ui.button('Read again').click();
+  await ui.until(() => /3 Validado/.test(ui.text()));
+  await ui.until(() => !Object.keys((store.ppMigrationDetailCache ?? {}) as object).length);
+  assert.deepEqual(store.ppMigrationDetailCache, {}, 'a page no longer in the index is dropped from the cache');
+});
+
+test('Run card: the read stops at 25 ready PPs; a row not read yet cannot be ticked, and its Read button or Read more reads it', async t => {
+  const index = Array.from({ length: 30 }, (_, at) => page(at + 1, String(at + 2)));
+  const ui = await card(t, message => message.type === 'READ_PP_BATCH' ? { source: 'pp-batch', requestId: '', status: 'none', reason: '', rows: [] }
+    : message.type === 'FETCH_PP_CATALOG_INDEX_PAGE' ? indexPage(index)
+    : message.type === 'READ_PP_LIST' ? magentoList(index.map((_, at) => record(String(at + 2), String(5000 + at))))
+    : detail(Number(message.pageId!.slice(-12))), undefined, true);
+  const fetched = (): number => ui.sent.filter(type => type === 'FETCH_PP_MIGRATION_DETAIL').length;
+  const box = (code: string) => ui.root.querySelector(`input[aria-label^="Run PP${code} ->"]`) as any;
+  ui.button('Read list').click();
+  await ui.until(() => !!ui.button('Read more'));
+  assert.equal(fetched(), 25, 'the read stops at 25 ready PPs');
+  assert.match(ui.text(), /PP26 -> PP1025 · keep 0, add 4, remove 2 · Ready/);
+  assert.match(ui.text(), /PP27 -> \? · Not read yet/);
+  assert.equal(ui.button('Read more').textContent, 'Read more (5 not read yet)');
+  assert.equal(box('27').disabled, true, 'a row not read yet cannot be ticked');
+  box('27').click(); await ui.until(() => true);
+  assert.equal(box('27').checked, false);
+  assert.equal(ui.button('Run 0 PPs').disabled, true);
+  box('2').click(); await ui.until(() => ui.button('Run 1 PP')?.disabled === false);
+  ui.sent.length = 0;
+  (ui.root.querySelector('button[aria-label="Read PP31"]') as any).click();
+  await ui.until(() => /PP31 -> PP\d+ · keep 0, add 4, remove 2 · Ready/.test(ui.text()));
+  assert.deepEqual(ui.sent, ['FETCH_PP_MIGRATION_DETAIL'], 'that page alone');
+  assert.equal(box('31').disabled, false, 'read and ready: it can be ticked now');
+  assert.equal(box('2').checked, true, 'the ticks stay');
+  ui.sent.length = 0;
+  ui.button('Read more (4 not read yet)').click();
+  await ui.until(() => !ui.button('Read more'));
+  assert.equal(fetched(), 4);
+  assert.ok(!/Not read yet/.test(ui.text()));
+  assert.ok(!ui.sent.some(type => type === 'RUN_PP_BATCH'), 'reading never runs anything');
+});
+
+test('Run card (N1): Read more is busy from its first moment, even from the cache; Run waits and the confirmation is asked again', async t => {
+  const index = Array.from({ length: 27 }, (_, at) => page(at + 1, String(at + 2)));
+  const ui = await card(t, message => message.type === 'READ_PP_BATCH' ? { source: 'pp-batch', requestId: '', status: 'none', reason: '', rows: [] }
+    : message.type === 'FETCH_PP_CATALOG_INDEX_PAGE' ? indexPage(index)
+    : message.type === 'READ_PP_LIST' ? magentoList(index.map((_, at) => record(String(at + 2), String(5000 + at))))
+    : detail(Number(message.pageId!.slice(-12))), undefined, true);
+  let gate: Promise<void> | null = null, open = (): void => undefined;
+  (globalThis as any).chrome.storage = { local: { get: async () => { if (gate) await gate; return {}; }, set: async () => undefined } };
+  ui.button('Read list').click();
+  await ui.until(() => !!ui.button('Read more'));
+  (ui.root.querySelector('input[aria-label^="Run PP2 ->"]') as any).click();
+  await ui.until(() => ui.button('Run 1 PP')?.disabled === false);
+  ui.button('Run 1 PP').click();
+  await ui.until(() => !!ui.button('Run 1 PP now'));
+  ([...ui.root.querySelectorAll('input[type=checkbox]')].find((box: any) => box.parentElement.textContent.includes('I checked this whole list')) as any).click();
+  await ui.until(() => ui.button('Run 1 PP now')?.disabled === false);
+  gate = new Promise(resolve => { open = resolve; });
+  ui.button('Read more').click();
+  await ui.until(() => /Reading pages\.\.\./.test(ui.text()));
+  assert.equal(ui.button('Run 1 PP').disabled, true, 'Run waits while the pages are read, before any page is fetched');
+  assert.equal(ui.button('Run 1 PP now'), undefined, 'the confirmation is closed');
+  open();
+  await ui.until(() => !/Reading pages/.test(ui.text()) && !ui.button('Read more'));
+  assert.equal(ui.button('Run 1 PP now'), undefined, 'still closed after the new list: it must be confirmed again');
+  assert.equal(ui.button('Run 1 PP').disabled, false, 'the tick stays');
+  assert.ok(!ui.sent.includes('RUN_PP_BATCH'));
+});
+
+test('ppCachedDetail: same edit time, a found body read 2 minutes or more after it; anything else is read again', () => {
+  const body = (checkedAt: string, status: PpMigrationDetail['status'] = 'found') => ({ at: '2026-12-09T09:00:00.000Z', detail: { ...detail(1, { checkedAt }), status } });
+  assert.ok(ppCachedDetail(body('2026-12-09T09:02:00.000Z'), '2026-12-09T09:00:00.000Z'));
+  assert.equal(ppCachedDetail(body('2026-12-09T09:01:59.000Z'), '2026-12-09T09:00:00.000Z'), null, 'read within 2 minutes');
+  assert.equal(ppCachedDetail(body('2026-12-09T10:00:00.000Z'), '2026-12-09T09:01:00.000Z'), null, 'edited since');
+  assert.equal(ppCachedDetail(body('2026-12-09T10:00:00.000Z'), null), null, 'no edit time');
+  assert.equal(ppCachedDetail(body('2026-12-09T10:00:00.000Z', 'network'), '2026-12-09T09:00:00.000Z'), null, 'a failed read');
+  assert.equal(ppCachedDetail(body('not a time'), '2026-12-09T09:00:00.000Z'), null, 'an unreadable read time');
+  assert.equal(ppCachedDetail(undefined, '2026-12-09T09:00:00.000Z'), null);
+});
+
+test('migration card: the page cache is saved as the read goes, so a Stop or an auth error keeps the pages read', async t => {
+  // Open points everywhere: no page is ready, so the read goes on past 25.
+  const index = Array.from({ length: 40 }, (_, at) => ({ ...page(at + 1, String(at + 2)), lastEditedAt: '2026-12-09T09:00:00.000Z' }));
+  let failAt = 31, stopAt = 0;
+  const ui = await card(t, message => {
+    if (message.type === 'FETCH_PP_CATALOG_INDEX_PAGE') return indexPage(index);
+    if (message.type === 'READ_PP_LIST') return magentoList(index.map((_, at) => record(String(at + 2), String(5000 + at))));
+    const n = Number(message.pageId!.slice(-12));
+    if (n === stopAt) ui.button('Stop').click();
+    return n === failAt ? { ...detail(n), status: 'auth', reason: 'Configure the existing Notion integration in Settings.', newLines: null, pendencias: null }
+      : detail(n, { pendencias: ['Confirmar A4'] });
+  });
+  const store: Record<string, unknown> = {};
+  (globalThis as any).chrome.storage = { local: { get: async (key: string) => (key in store ? { [key]: store[key] } : {}), set: async (value: Record<string, unknown>) => { Object.assign(store, value); } } };
+  const cached = (): number => Object.keys((store.ppMigrationDetailCache ?? {}) as object).length;
+  ui.button('Read list').click();
+  await ui.until(() => /Configure the existing Notion integration/.test(ui.text()));
+  assert.equal(cached(), 30, 'the 30 pages read before the auth error are kept');
+  failAt = 0; stopAt = 35;
+  ui.sent.length = 0;
+  ui.button('Read list').click();
+  await ui.until(() => !ui.root.querySelector('[role="status"]') && ui.sent.includes('FETCH_PP_MIGRATION_DETAIL'));
+  assert.equal(ui.sent.filter(type => type === 'FETCH_PP_MIGRATION_DETAIL').length, 5, 'only the 5 new pages are read; the 30 come from the cache');
+  assert.equal(cached(), 35, 'the pages read before the Stop are kept');
+  assert.match(ui.text(), /40 Validado · 0 ready · 35 not ready · 5 not read yet/, 'a Stop keeps the list read so far');
 });
 
 test('migration send: only ready rows with one record and a code can be picked; the rest say why', () => {

@@ -1,10 +1,12 @@
 import { h, Fragment } from 'preact';
 import { useEffect, useRef, useState } from 'preact/hooks';
-import type { PpApplyPlanRow, PpBatchResponse } from '../../../core/messages';
+import type { PpApplyPlanRow, PpBatchResponse, PpRunLogResponse } from '../../../core/messages';
 import { PP_COPY_ENABLED, PP_WRITES_ENABLED } from '../../../shared/flags';
 import { PP_BATCH_CAP, PP_BATCH_OFF_REASON } from '../../../entrypoints/background/ppBatchPlan';
-import { loadPpMigration, type PpMigrationLoaded } from './ppMigrationLoad';
+import { ppBusinessCode } from '../../../page/features/pp-scan/protected';
+import { loadPpMigration, readPpMigrationPages, type PpMigrationLoaded, type PpMigrationReadOptions } from './ppMigrationLoad';
 import { ppRunCounts, ppRunRows, type PpRunRow } from './ppRunModel';
+import { PP_NOT_READ_YET } from './ppMigrationModel';
 
 /** The gap between progress reads; tests shorten it. */
 export const ppRunTiming = { poll: 1000 };
@@ -48,11 +50,39 @@ export function PpRun({ enabled = PP_WRITES_ENABLED && PP_COPY_ENABLED }: { enab
   const read = async (): Promise<void> => {
     stop.current = false;
     setLoaded(null); setPicked(new Set()); setConfirming(false); setConfirmed(false); setError(''); setNote('');
-    const result = await loadPpMigration(text => { if (mounted.current) setPhase(text); }, stopped);
+    // After a stopped or interrupted Run, the PPs it left are read first and ticked again (the half one shows as update only).
+    const left = new Set(run && (run.status === 'stopped' || run.status === 'interrupted') ? run.rows.filter(row => row.state !== 'done').map(row => row.sourceCode) : []);
+    const result = await loadPpMigration(text => { if (mounted.current) setPhase(text); }, stopped,
+      left.size ? { pick: row => left.has(ppBusinessCode(row.code ?? '') ?? '') } : {});
     if (!mounted.current) return;
     setPhase('');
-    if (result.kind === 'done') setLoaded(result.loaded);
+    if (result.kind === 'done') {
+      setLoaded(result.loaded);
+      if (left.size) setPicked(new Set(ppRunRows(result.loaded).rows.filter(row => row.plan && left.has(row.sourceCode)).slice(0, PP_BATCH_CAP).map(row => row.pageId)));
+    } else if (result.kind === 'error') setError(result.text);
+  };
+  // More page bodies for the list on screen; ticks stay, the confirmation is asked again.
+  const more = async (options: PpMigrationReadOptions = {}): Promise<void> => {
+    if (!loaded) return;
+    stop.current = false;
+    // Busy from the first moment, even when every page comes from the cache: Run and the confirmation wait.
+    setPhase('Reading pages...'); setConfirming(false); setConfirmed(false); setError('');
+    const result = await readPpMigrationPages(loaded, text => { if (mounted.current) setPhase(text); }, stopped, options);
+    if (!mounted.current) return;
+    setPhase('');
+    if (result.kind === 'done') { setLoaded(result.loaded); setConfirming(false); setConfirmed(false); }
     else if (result.kind === 'error') setError(result.text);
+  };
+  const download = async (): Promise<void> => {
+    let reply: unknown;
+    try { reply = await chrome.runtime.sendMessage({ type: 'READ_PP_RUN_LOG' }); } catch { reply = null; }
+    const logs = (reply as PpRunLogResponse | null)?.source === 'pp-run-log' ? (reply as PpRunLogResponse).logs : null;
+    if (!logs?.length) { setNote('No Run log is kept in this browser.'); return; }
+    const link = document.createElement('a');
+    link.href = URL.createObjectURL(new Blob([JSON.stringify(logs, null, 2)], { type: 'application/json' }));
+    link.download = `pp-run-log-${logs.at(-1)!.runId}.json`;
+    link.click();
+    setTimeout(() => URL.revokeObjectURL(link.href), 0);
   };
   const toggle = (pageId: string): void => {
     setConfirming(false); setConfirmed(false);
@@ -96,6 +126,7 @@ export function PpRun({ enabled = PP_WRITES_ENABLED && PP_COPY_ENABLED }: { enab
     {enabled ? null : <p class="db-warn">{PP_BATCH_OFF_REASON}</p>}
     <div class="db-actions">
       <button class="db-btn" type="button" disabled={reading || running} onClick={() => { void read(); }}>{loaded ? 'Read again' : 'Read list'}</button>
+      {loaded?.unread && !reading ? <button class="db-btn" type="button" disabled={running} onClick={() => { void more(); }}>{`Read more (${loaded.unread} not read yet)`}</button> : null}
       {reading ? <button class="db-btn" type="button" onClick={() => { stop.current = true; }}>Stop reading</button> : null}
       <button class="db-btn db-btn--primary" type="button" disabled={!enabled || running || reading || over || !chosen.length}
         onClick={() => { setConfirming(true); setConfirmed(false); }}>{`Run ${pps(chosen.length)}`}</button>
@@ -107,7 +138,9 @@ export function PpRun({ enabled = PP_WRITES_ENABLED && PP_COPY_ENABLED }: { enab
     {confirming && chosen.length && !over ? <div class="db-warn" role="alert">
       <h3>Confirm the Run</h3>
       <p>{`In this order, on ${loaded?.magento?.host ?? 'the admin host'}:`}</p>
-      <ol>{chosen.map(row => <li key={row.pageId}>{row.plan!.copied
+      <ol>{chosen.map(row => <li key={row.pageId}>{row.plan!.checkOnly
+        ? <>{`PP${row.sourceCode}: `}<strong>{`check only: PP${row.targetCode}`}</strong>{` (record ${row.plan!.copied!.recordId}) already has the New options. It is read and checked; nothing is written.`}</>
+        : row.plan!.copied
         ? <>{`PP${row.sourceCode}: `}<strong>{`update only: PP${row.targetCode} already exists`}</strong>{` (record ${row.plan!.copied.recordId}). No copy. Change its options (${ppRunCounts(row.plan!)}) and save.`}</>
         : <>{`PP${row.sourceCode}: copy to new code `}<strong>{`PP${row.targetCode}`}</strong>{` (set ${row.plan!.copy.setName}, title ${row.plan!.copy.optionTitle}), change its options (${ppRunCounts(row.plan!)}) and save.`}</>}</li>)}</ol>
       <p>{`PP${chosen.map(row => row.sourceCode).join(', PP')} stay as they are. Nothing is undone or deleted. A PP that fails its first check is skipped; any failure after that stops the Run.`}</p>
@@ -122,10 +155,14 @@ export function PpRun({ enabled = PP_WRITES_ENABLED && PP_COPY_ENABLED }: { enab
     {run && run.rows.length ? <div class={run.status === 'done' && run.rows.every(row => row.state === 'done') ? 'db-note' : running ? 'db-note' : 'db-warn'} role={running ? 'status' : 'alert'}>
       <h3>{running ? 'Progress' : 'Result'}</h3>
       <p>{run.reason}</p>
-      {running ? <div class="db-actions"><button type="button" class="db-btn" onClick={() => { void askStop(); }}>Stop after this PP</button></div> : null}
+      <div class="db-actions">
+        {running ? <button type="button" class="db-btn" onClick={() => { void askStop(); }}>Stop after this PP</button>
+          : <button type="button" class="db-btn" onClick={() => { void download(); }}>Download run log</button>}
+      </div>
       <ul>{run.rows.map((row, i) => <li key={`${i}-${row.sourceCode}`}>
         <strong>{`PP${row.sourceCode} -> PP${row.targetCode}: ${STATE[row.state]}`}</strong>{row.state === 'running' && row.step ? ` (${row.step})` : ''}
         {row.detail ? <>{'. '}{row.detail}</> : null}
+        {!running && row.proof?.final && !row.proof.final.ok ? <p><strong>{`Final check: ${row.proof.final.problems.join(' ')}`}</strong></p> : null}
         {!running && row.left && row.state !== 'ready' ? <p>{`Left in Magento: ${row.left}`}</p> : null}
         {row.shopWarning ? <p><strong>{row.shopWarning}</strong></p> : null}
       </li>)}</ul>
@@ -133,20 +170,23 @@ export function PpRun({ enabled = PP_WRITES_ENABLED && PP_COPY_ENABLED }: { enab
 
     {list ? <>
       {!list.rows.length ? <p class="db-empty">No ready PPs.</p> : <ul>{list.rows.map(row =>
-        <RunRow key={row.pageId} row={row} picked={picked.has(row.pageId)} locked={running || reading} onToggle={() => toggle(row.pageId)} />)}</ul>}
+        <RunRow key={row.pageId} row={row} picked={picked.has(row.pageId)} locked={running || reading} onToggle={() => toggle(row.pageId)}
+          onRead={() => { void more({ target: 0, pick: item => item.pageId === row.pageId }); }} />)}</ul>}
       {list.notReady ? <p class="db-hint">{`${list.notReady} Validado PP(s) not ready: see the Migration list in Details.`}</p> : null}
       {loaded?.magento ? null : <p class="db-warn">{`Magento not read: ${loaded?.magentoReason ?? ''}`}</p>}
     </> : null}
   </section>;
 }
 
-function RunRow({ row, picked, locked, onToggle }: { row: PpRunRow; picked: boolean; locked: boolean; onToggle: () => void }) {
+function RunRow({ row, picked, locked, onToggle, onRead }: { row: PpRunRow; picked: boolean; locked: boolean; onToggle: () => void; onRead: () => void }) {
   const head = `PP${row.sourceCode} -> ${row.targetCode ? `PP${row.targetCode}` : '?'}`;
-  const status = row.status === 'new' ? 'Ready' : row.status === 'update' ? `Update only: PP${row.targetCode} already exists` : row.status === 'done' ? 'Done' : 'Not possible';
+  const status = row.status === 'unread' ? PP_NOT_READ_YET : row.status === 'new' ? 'Ready' : row.status === 'update' ? `Update only: PP${row.targetCode} already exists`
+    : row.status === 'done' ? (row.plan ? 'Done (tick to check it again, no write)' : 'Done') : 'Not possible';
   return <li>
     <label class="db-pair"><input type="checkbox" checked={picked} disabled={locked || !row.plan} onChange={onToggle} aria-label={`Run ${head}`} />
-      {` ${head}${row.plan ? ` · ${ppRunCounts(row.plan)}` : ''} · ${status}`}</label>
+      {` ${head}${row.plan && !row.plan.checkOnly ? ` · ${ppRunCounts(row.plan)}` : ''} · ${status}`}</label>
     {row.reason ? <span class="db-hint">{` ${row.reason}`}</span> : null}
+    {row.status === 'unread' ? <button class="db-btn" type="button" disabled={locked} onClick={onRead} aria-label={`Read PP${row.sourceCode}`}>Read</button> : null}
     {row.plan ? <details class="db-disclosure"><summary>Options</summary>
       <p class="db-hint">{`Keep: ${names(row.plan.keep)}`}</p>
       <p class="db-hint">{`Add: ${names(row.plan.add)}`}</p>

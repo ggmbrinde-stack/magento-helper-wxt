@@ -1,12 +1,13 @@
 import test, { type TestContext } from 'node:test';
 import assert from 'node:assert/strict';
 import { h, options, render } from 'preact';
-import type { CopyPpResponse, PpBatchPlan, PpListRecord, PpListResponse, SavePpFormResponse, ScanPpDraftResponse } from '../src/core/messages';
+import type { CopyPpResponse, PpBatchPlan, PpBatchResponse, PpListRecord, PpListResponse, PpRunLog, SavePpFormResponse, ScanPpDraftResponse } from '../src/core/messages';
 import type { PpCatalogIndexRow, PpMigrationDetail } from '../src/shared/ppCatalog';
 import { ppListSnapshot } from '../src/entrypoints/background/ppList';
+import { ppTableRow } from '../src/shared/ppCatalog';
 import { ppCopyBatchPlan } from '../src/entrypoints/background/ppCopyPlan';
-import { PP_BATCH_CAP, ppBatchRows } from '../src/entrypoints/background/ppBatchPlan';
-import { ppBatchSettled, ppBatchStatus, runPpBatch, stopPpBatch, type PpBatchDeps } from '../src/entrypoints/background/ppBatch';
+import { PP_BATCH_CAP, ppBatchRows, ppProof } from '../src/entrypoints/background/ppBatchPlan';
+import { ppBatchForgetForTest, ppBatchSettled, ppBatchStatus, ppBatchStatusSaved, runPpBatch, stopPpBatch, type PpBatchDeps } from '../src/entrypoints/background/ppBatch';
 import { PpRun, ppRunTiming } from '../src/dashboard/sections/ui/PpRun';
 import { finishPpCopy, runPpCopy, startPpCopyBatch } from '../src/entrypoints/background/ppCopy';
 import { applyPpPlan, savePpForm } from '../src/entrypoints/background/ppFreshForm';
@@ -48,16 +49,25 @@ function plan(list: PpListResponse, source: string, target: string): PpBatchPlan
   return { copy: checked.plans[0]!, pageId: pageId(source), name: `${source} - AVENTAL`, newLines: NEW, pendencias: [NONE], keep: rows.keep, add: rows.add, remove: rows.remove };
 }
 
-interface World { list: PpListRecord[]; calls: string[]; deps: PpBatchDeps }
+interface World { list: PpListRecord[]; calls: string[]; deps: PpBatchDeps; saved: PpBatchResponse[]; logs: PpRunLog[] }
 /** A copy as it is after the update: T1 and A6 on both faces, nothing else. */
 const NEW_ITEMS: Array<[string, string]> = [['f1', '101'], ['f1', '103'], ['f2', '101'], ['f2', '103']];
 const updated = (copy: PpListRecord, items = NEW_ITEMS): PpListRecord => record(copy.code!, copy.entityId, '0', items, copy.label, String(copy.fields.option_title));
 /** Stub lanes that log every call. `over` replaces any of them for one test. */
 function world(over: Partial<PpBatchDeps> = {}): World {
-  const w: World = { list: sources(), calls: [], deps: undefined! };
+  const w: World = { list: sources(), calls: [], deps: undefined!, saved: [], logs: [] };
   let next = 9000;
   w.deps = {
     list: async () => { w.calls.push('list'); return magento(w.list); },
+    record: async id => { w.calls.push(`record ${id}`); const found = w.list.find(item => item.entityId === id);
+      return { status: 'ok', ...(found ? { record: JSON.parse(JSON.stringify(found)) as PpListRecord } : {}), reason: found ? '' : `Record ${id} is not in the Magento list.` }; },
+    window: { open: async () => { w.calls.push('window'); }, front: async () => {}, close: async () => { w.calls.push('close window'); } },
+    store: {
+      save: async state => { w.saved.push(JSON.parse(JSON.stringify(state)) as PpBatchResponse); },
+      load: async () => w.saved.at(-1) ?? null,
+      saveLog: async log => { w.logs = [...w.logs.filter(item => item.runId !== log.runId), JSON.parse(JSON.stringify(log)) as PpRunLog]; },
+      logs: async () => w.logs,
+    },
     review: async code => { w.calls.push(`review ${code}`); return { status: 'found', pageId: pageId(code), reviewStatus: 'Validado', reason: '' }; },
     detail: async id => { w.calls.push('detail'); return { status: 'found', pageId: id, checkedAt: '', reason: '', newLines: NEW, pendencias: [NONE], partial: false } as PpMigrationDetail; },
     helper: async () => ({ status: 'idle' }),
@@ -81,8 +91,12 @@ function world(over: Partial<PpBatchDeps> = {}): World {
       return { ok: true, reason: '4 added.' };
     },
     // Save reads the record again: the copy now holds exactly the New rows.
-    save: async (_id, entityId) => { w.calls.push(`save ${entityId}`); return { source: 'pp-save', requestId: '', entityId, status: 'saved', reason: 'Saved and read back.', keptOpen: false,
-      snapshot: snap(updated(w.list.find(item => item.entityId === entityId)!)) } as SavePpFormResponse; },
+    save: async (_id, entityId) => {
+      w.calls.push(`save ${entityId}`);
+      const at = w.list.findIndex(item => item.entityId === entityId);
+      w.list[at] = updated(w.list[at]!);
+      return { source: 'pp-save', requestId: '', entityId, status: 'saved', reason: 'Saved and read back.', keptOpen: false, snapshot: snap(w.list[at]!) } as SavePpFormResponse;
+    },
     discard: async tabId => { w.calls.push(`discard ${tabId}`); },
     ...over,
   };
@@ -99,10 +113,14 @@ test('Run: two PPs end to end, one confirmation; each is checked, copied, update
   const w = world(), list = magento(w.list);
   const { first, last } = await run(w, [plan(list, '558', '1000'), plan(list, '30', '1001')]);
   assert.equal(first.status, 'running');
-  assert.deepEqual(w.calls, ['review 558', 'detail', 'list', 'copy 558->1000', 'open 9000', 'update 9000 +4 -2', 'save 9000',
-    'review 30', 'detail', 'list', 'copy 30->1001', 'open 9001', 'update 9001 +4 -2', 'save 9001']);
+  // The list once per Run; per PP only the source record (before and after) and the new record.
+  assert.deepEqual(w.calls, ['window', 'list', 'review 558', 'detail', 'record 700', 'copy 558->1000', 'open 9000', 'update 9000 +4 -2', 'save 9000', 'record 9000', 'record 700',
+    'review 30', 'detail', 'record 702', 'copy 30->1001', 'open 9001', 'update 9001 +4 -2', 'save 9001', 'record 9001', 'record 702', 'list', 'close window']);
   assert.equal(last.status, 'done');
-  assert.equal(last.reason, 'Run finished: 2 done, 0 skipped, 0 with an error.');
+  assert.deepEqual(last.rows[0]!.proof?.final?.problems, []);
+  assert.equal(last.reason, 'Run finished: 2 done, 0 skipped, 0 with an error. Final check: all 2 new PP(s) match Notion New (24 values not checked: see the log).');
+  assert.deepEqual(last.rows.map(row => [row.proof?.source, row.proof?.afterSave?.ok, row.proof?.final?.ok]), [['same', true, true], ['same', true, true]]);
+  assert.deepEqual(Object.keys(last.rows[0]!.timings ?? {}), ['check', 'copy', 'update', 'save', 'proof']);
   assert.deepEqual(last.rows.map(row => [row.sourceCode, row.targetCode, row.state, row.left]), [
     ['558', '1000', 'done', 'PP1000 is record 9000 with the New options.'], ['30', '1001', 'done', 'PP1001 is record 9001 with the New options.']]);
 });
@@ -126,6 +144,7 @@ test('Run: nothing starts without the confirmation, with a flag off, over the li
   const slow = world({ review: async code => { await new Promise<void>(resolve => { release = resolve; }); return { status: 'found', pageId: pageId(code), reviewStatus: 'Validado', reason: '' }; } });
   assert.equal((await runPpBatch('run-3', [one], true, undefined, ON, slow.deps)).status, 'running');
   assert.equal((await runPpBatch('run-4', [one], true, undefined, ON, w.deps)).status, 'refused');
+  while (!release) await new Promise(resolve => setTimeout(resolve, 1));
   release(); await ppBatchSettled();
 });
 
@@ -136,9 +155,9 @@ test('Run: a PP whose fresh check fails is skipped (nothing written) and the Run
   assert.equal(last.status, 'done');
   assert.deepEqual(last.rows.map(row => [row.state, row.detail, row.left]), [
     ['skipped', 'The Notion page of PP558 is no longer Validado (it is A rever).', 'Nothing was changed for this PP.'],
-    ['done', 'Saved and read back.', 'PP1001 is record 9000 with the New options.']]);
+    ['done', 'Saved, read back and proven, 12 values not checked (see the log).', 'PP1001 is record 9000 with the New options.']]);
   assert.ok(!w.calls.includes('copy 558->1000'), 'the skipped PP was never copied');
-  assert.equal(last.reason, 'Run finished: 1 done, 1 skipped, 0 with an error.');
+  assert.equal(last.reason, 'Run finished: 1 done, 1 skipped, 0 with an error. Final check: all 1 new PP(s) match Notion New (12 values not checked: see the log).');
 });
 
 // User decision 2026-12-10: once a PP has started writing, any failure stops the Run. The PPs after it are untouched.
@@ -162,7 +181,12 @@ const STOPS: Array<{ name: string; over: (w: World) => void; step: string; detai
     step: 'save', detail: /Magento saved PP1000, but the record read again is not exactly the planned options\./,
     left: /^PP1000 \(record 9000\) was saved; its options are not proven to be the New table\./, discarded: false },
   { name: 'a Save with no read-back', over: w => { const save = w.deps.save; w.deps.save = async (...args) => ({ ...await save(...args), snapshot: undefined }); },
-    step: 'save', detail: /not exactly the planned options/, left: /not proven to be the New table/, discarded: false },
+    step: 'save', detail: /^Magento saved PP1000, but the record could not be read again, so its options could not be proven\.$/, left: /not proven to be the New table/, discarded: false },
+  // Live r11: the read-back of the reloaded form had no technique list. That is "not proven", never a mismatch claim.
+  { name: 'a Save whose read-back has no technique list', over: w => { const save = w.deps.save; w.deps.save = async (...args) => {
+      const reply = await save(...args); return { ...reply, snapshot: { ...reply.snapshot!, catalogue: undefined } }; }; },
+    step: 'save', detail: /^Magento saved PP1000, but the record read again did not show Magento's technique list, so its options could not be proven\.$/,
+    left: /^PP1000 \(record 9000\) was saved; its options are not proven to be the New table\./, discarded: false },
 ];
 for (const c of STOPS) {
   test(`Run stops on ${c.name}; it says the step and what is left, and the PPs after are untouched`, async () => {
@@ -223,7 +247,7 @@ test('Run: PP429 and PP601 are refused in a Run, whatever the plan says', async 
   const entity = { ...plan(list, '31', '1002') }; entity.copy = { ...entity.copy, sourceRecordId: '601' };
   const { last } = await run(w, [from429, to601, entity]);
   assert.deepEqual(last.rows.map(row => [row.state, row.detail]), Array(3).fill(['skipped', 'Refused: PP429 and PP601 are protected and never changed.']));
-  assert.deepEqual(w.calls, [], 'nothing was read or written for them');
+  assert.deepEqual(w.calls, ['window', 'list', 'close window'], 'only the one list read; nothing per PP');
 });
 
 test('Run: a helper tab with an unsaved form is never reused; the Run refuses or skips', async () => {
@@ -249,7 +273,8 @@ test('Run: a copy an earlier Run left is updated only, after its own checks; a c
   const update: PpBatchPlan = { ...confirmed, copied: { recordId: '9500' } };
   const { last } = await run(w, [update]);
   assert.equal(last.rows[0]!.state, 'done');
-  assert.deepEqual(w.calls, ['review 558', 'detail', 'list', 'open 9500', 'update 9500 +4 -2', 'save 9500'], 'no copy runs');
+  assert.deepEqual(w.calls, ['window', 'list', 'review 558', 'detail', 'record 700', 'list', 'open 9500', 'update 9500 +4 -2', 'save 9500',
+    'record 9500', 'record 700', 'list', 'close window'], 'no copy runs');
 
   const moved = world();
   moved.list.push(record('1000', '9500', '6500', [['f1', '101']], confirmed.copy.setName, confirmed.copy.optionTitle));
@@ -266,7 +291,7 @@ test('Run: a Notion page edited after the confirmation is skipped', async () => 
   const w = world({ detail: async id => ({ status: 'found', pageId: id, checkedAt: '', reason: '', newLines: [...NEW, 'extra'], pendencias: [NONE], partial: false }) });
   const { last } = await run(w, [plan(magento(w.list), '558', '1000')]);
   assert.deepEqual([last.rows[0]!.state, last.rows[0]!.detail], ['skipped', 'The Notion page of PP558 changed since you confirmed. Read the list again.']);
-  assert.ok(!w.calls.includes('list'));
+  assert.ok(!w.calls.some(call => call.startsWith('record')), 'no Magento record read for it');
 });
 
 test('Run (N2): an update-only copy must be on a set named the way Copy PP names it', async () => {
@@ -293,11 +318,323 @@ test('Run (B2): while a Run is going, Copy PPs, Finish this copy, a single copy,
   for (const reply of [copy, batch, finish, apply, save]) assert.equal(reply.reason, PP_RUN_BUSY);
   assert.deepEqual([copy.status, batch.status, finish.status, apply.status, save.status], ['refused', 'refused', 'refused', 'busy', 'busy']);
   assert.equal(ppRunBusy('run-7-1-save'), '', 'the Run\'s own calls pass');
+  while (!release) await new Promise(resolve => setTimeout(resolve, 1));
   release(); await ppBatchSettled();
   assert.equal(ppRunBusy('apply-2'), '', 'the lock ends with the Run');
 });
 
 // The card: one list, one Run button, a confirmation that names the new codes, then the progress and the summary.
+const page558 = { pageId: pageId('558'), code: '558', name: '558 - AVENTAL' };
+
+test('Run log: run id, host, times, and per PP the codes, record ids, timings, result, proof and the full source JSON with its hash', async () => {
+  const w = world(), list = magento(w.list);
+  const { last } = await run(w, [plan(list, '558', '1000')]);
+  assert.equal(w.logs.length, 1);
+  const log = w.logs[0]!, pp = log.pps[0]!;
+  assert.deepEqual([log.runId, log.host, log.status, typeof log.startedAt, typeof log.endedAt], ['run-1', 'bestofgifts.pt', 'done', 'number', 'number']);
+  assert.ok(log.endedAt! >= log.startedAt);
+  assert.match(log.limits, /no per-row sku or type/);
+  assert.deepEqual([pp.sourceCode, pp.targetCode, pp.sourceRecordId, pp.created.recordId, pp.pageId, pp.state], ['558', '1000', '700', '9000', pageId('558'), 'done']);
+  assert.deepEqual(pp.sourceRecord, record('558', '700', '500'), 'the full source record as Magento listed it');
+  assert.match(pp.sourceHash!, /^[0-9a-f]{64}$/);
+  assert.equal(pp.sourceAfterHash, pp.sourceHash, 'the source read again after the PP is the same');
+  assert.deepEqual(Object.keys(pp.timings ?? {}), ['check', 'copy', 'update', 'save', 'proof']);
+  assert.deepEqual([pp.proof?.source, pp.proof?.afterSave?.ok, pp.proof?.afterSave?.problems, pp.proof?.final?.ok], ['same', true, [], true]);
+  // What the tool cannot know is listed as not checked, per added option, never as ok.
+  assert.equal(pp.proof?.afterSave?.notChecked?.length, 12);
+  assert.ok(pp.proof?.afterSave?.notChecked?.includes(`Price of added ${A6} on Bolso Direito: empty (the catalogue gives no price).`));
+  assert.ok(pp.proof?.afterSave?.notChecked?.includes(`Title of added ${T1} on Bolso Esquerdo: Magento lists none.`));
+  assert.deepEqual([log.finalPass?.checked, log.finalPass?.ok], [1, 1]);
+  assert.equal(last.rows[0]!.state, 'done');
+  assert.deepEqual(w.saved.at(-1)?.status, 'done', 'the saved Run state is the end state');
+  assert.ok(w.saved.some(state => state.rows[0]!.state === 'running' && state.rows[0]!.step === 'save'), 'the state was saved at each step');
+});
+
+test('Run restart: a worker restart mid-Run shows "Interrupted at PP X, step Y" and what may be left; the log says the same', async () => {
+  let release!: () => void;
+  const w = world();
+  const realSave = w.deps.save;
+  w.deps.save = async (...args) => { if (!release) await new Promise<void>(resolve => { release = resolve; }); return realSave(...args); };
+  const list = magento(w.list);
+  await runPpBatch('run-r', [plan(list, '558', '1000'), plan(list, '30', '1001')], true, undefined, ON, w.deps);
+  while (!release) await new Promise(resolve => setTimeout(resolve, 1));
+  // The worker restarts: its memory is gone, only the saved state is left.
+  ppBatchForgetForTest();
+  const cut = await ppBatchStatusSaved(w.deps);
+  assert.equal(cut.status, 'interrupted');
+  assert.match(cut.reason, /^Interrupted at PP558 -> PP1000, step save \(the extension restarted\)\./);
+  assert.deepEqual(cut.rows.map(row => [row.state, row.left]), [
+    ['error', 'PP1000: the Save\'s outcome is not known. Check the record in Magento before anything else.'],
+    ['skipped', 'Nothing was changed for this PP.']]);
+  assert.equal(w.logs[0]!.status, 'interrupted');
+  assert.equal(w.logs[0]!.pps[0]!.sourceRecordId, '700', 'the log keeps its own fields');
+  assert.equal((await ppBatchStatusSaved(w.deps)).status, 'interrupted', 'read again: still interrupted, never "running"');
+  release(); await ppBatchSettled(); ppBatchForgetForTest();
+});
+
+test('Run resume: after an interruption at the update step, the next Run carries on; the half PP goes through update only', async () => {
+  const w = world(), list = magento(w.list);
+  const confirmed = plan(list, '558', '1000');
+  // The copy the interrupted Run made, still with the source's options.
+  w.list.push(record('1000', '9500', '6500', OLD, confirmed.copy.setName, confirmed.copy.optionTitle));
+  const { last } = await run(w, [{ ...confirmed, copied: { recordId: '9500' } }, plan(list, '30', '1001')]);
+  assert.deepEqual(last.rows.map(row => [row.state, row.left]), [['done', 'PP1000 is record 9500 with the New options.'], ['done', 'PP1001 is record 9000 with the New options.']]);
+  assert.ok(!w.calls.includes('copy 558->1000'), 'the half PP is not copied again');
+});
+
+test('Run: Magento signing out stops the Run cleanly with a plain message; nothing more is written and the PPs left can run again', async () => {
+  const w = world();
+  const realRecord = w.deps.record;
+  w.deps.record = async id => id === '702' ? { status: 'signed-out', reason: 'Sign in to Magento.' } : realRecord(id);
+  const list = magento(w.list);
+  const { last } = await run(w, [plan(list, '558', '1000'), plan(list, '30', '1001'), plan(list, '31', '1002')]);
+  assert.equal(last.status, 'stopped');
+  assert.equal(last.reason, 'The Run stopped because Magento signed you out. Sign in to Magento, then Read list and Run again: the PPs left are ticked.');
+  assert.deepEqual(last.rows.map(row => row.state), ['done', 'skipped', 'skipped']);
+  assert.ok(!w.calls.some(call => /copy 3[01]/.test(call)));
+  // Signed out before anything: the first list read says so.
+  const out = world({ list: async () => ({ source: 'magento-options-list', status: 'signed-out', reason: 'Sign in to Magento.' }) });
+  const first = await run(out, [plan(magento(sources()), '558', '1000')]);
+  assert.deepEqual([first.last.status, first.last.rows[0]!.state], ['stopped', 'skipped']);
+  assert.match(first.last.reason, /Magento signed you out/);
+});
+
+test('Run: a source PP whose record changed during its PP is an Error and the Run stops', async () => {
+  const w = world();
+  const realSave = w.deps.save;
+  w.deps.save = async (...args) => { const out = await realSave(...args); w.list[0] = { ...w.list[0]!, fields: { ...w.list[0]!.fields, option_title: 'CHANGED' } }; return out; };
+  const list = magento(w.list);
+  const { last } = await run(w, [plan(list, '558', '1000'), plan(list, '30', '1001')]);
+  assert.equal(last.status, 'stopped');
+  assert.deepEqual([last.rows[0]!.state, last.rows[0]!.step, last.rows[0]!.proof?.source], ['error', 'proof', 'changed']);
+  assert.equal(last.rows[0]!.detail, 'PP558\'s own record changed during the Run. It must never change.');
+  assert.notEqual(w.logs[0]!.pps[0]!.sourceAfterHash, w.logs[0]!.pps[0]!.sourceHash);
+  assert.equal(last.rows[1]!.state, 'skipped');
+});
+
+test('Run: a Notion page edited after the list was read is skipped on its edit time alone; unchanged, its body is not read again', async () => {
+  const at = '2026-12-10T10:00:00.000Z';
+  const w = world({ review: async code => ({ status: 'found', pageId: pageId(code), reviewStatus: 'Validado', reason: '', lastEditedAt: code === '558' ? '2026-12-11T09:00:00.000Z' : at }) });
+  const list = magento(w.list);
+  const readAt = '2026-12-10T10:05:00.000Z';
+  const { last } = await run(w, [{ ...plan(list, '558', '1000'), lastEditedAt: at, bodyReadAt: readAt }, { ...plan(list, '30', '1001'), lastEditedAt: at, bodyReadAt: readAt }]);
+  assert.deepEqual(last.rows.map(row => [row.state, row.detail]), [
+    ['skipped', 'The Notion page of PP558 was edited after you read the list. Read the list again.'], ['done', 'Saved, read back and proven, 12 values not checked (see the log).']]);
+  assert.ok(!w.calls.includes('detail'), 'no page body read');
+  assert.ok(!w.calls.includes('record 700'), 'nothing read in Magento for the skipped PP');
+});
+
+test('Run (S1): a body read within 2 minutes of the page\'s edit time is read again (Notion rounds the time to the minute)', async () => {
+  const at = '2026-12-10T10:00:00.000Z';
+  // Edited again in the same minute as the dashboard's read: same edit time, other New lines.
+  const w = world({ review: async code => ({ status: 'found', pageId: pageId(code), reviewStatus: 'Validado', reason: '', lastEditedAt: at }),
+    detail: async id => { w.calls.push('detail'); return { status: 'found', pageId: id, checkedAt: '', reason: '', newLines: [...NEW, 'changed'], pendencias: [NONE], partial: false } as PpMigrationDetail; } });
+  const list = magento(w.list);
+  const { last } = await run(w, [{ ...plan(list, '558', '1000'), lastEditedAt: at, bodyReadAt: '2026-12-10T10:00:40.000Z' },
+    { ...plan(list, '30', '1001'), lastEditedAt: at, bodyReadAt: '2026-12-10T10:01:59.000Z' }]);
+  assert.deepEqual(last.rows.map(row => [row.state, row.detail]), [
+    ['skipped', 'The Notion page of PP558 changed since you confirmed. Read the list again.'],
+    ['skipped', 'The Notion page of PP30 changed since you confirmed. Read the list again.']]);
+  assert.equal(w.calls.filter(call => call === 'detail').length, 2, 'both bodies read again');
+  assert.ok(!w.calls.some(call => call.startsWith('copy')));
+});
+
+test('Run (S2): a copy that already holds New is checked only (proof, no write): Done when it matches, Error (the Run goes on) when not', async () => {
+  const w = world(), list = magento(w.list);
+  const first = plan(list, '558', '1000'), second = plan(list, '30', '1001');
+  w.list.push(record('1000', '9500', '6500', NEW_ITEMS, first.copy.setName, first.copy.optionTitle));
+  // PP1001 holds New but a kept field was changed by hand: its record title differs from PP30.
+  w.list.push({ ...record('1001', '9501', '6501', NEW_ITEMS, second.copy.setName, second.copy.optionTitle), fields: { option_title: second.copy.optionTitle, attribute_set_id: '6501', is_required: '1' } });
+  const { last } = await run(w, [{ ...first, copied: { recordId: '9500' }, checkOnly: true }, { ...second, copied: { recordId: '9501' }, checkOnly: true }]);
+  assert.deepEqual(last.rows.map(row => row.state), ['done', 'error']);
+  assert.equal(last.rows[0]!.detail, 'Already had the New options: checked, proven, 12 values not checked (see the log). Nothing was written.');
+  assert.match(last.rows[1]!.detail, /record fields or per-store titles differ/);
+  assert.equal(last.rows[1]!.left, 'PP1001 (record 9501): the check found a problem. Nothing was written in this Run. Check the record in Magento.');
+  assert.ok(!w.calls.some(call => /^(copy|open|update|save)/.test(call)), 'nothing written');
+  assert.equal(last.status, 'done');
+  // Check only refuses a copy that does not hold New yet.
+  const old = world(), oldList = magento(old.list);
+  const p = plan(oldList, '558', '1000');
+  old.list.push(record('1000', '9500', '6500', OLD, p.copy.setName, p.copy.optionTitle));
+  const refused = await run(old, [{ ...p, copied: { recordId: '9500' }, checkOnly: true }]);
+  assert.deepEqual([refused.last.rows[0]!.state, refused.last.rows[0]!.detail], ['skipped', 'The options of PP1000 differ from what you confirmed. Read the list again.']);
+  assert.equal((await runPpBatch('run-x', [{ ...p, checkOnly: true }], true, undefined, ON, old.deps)).status, 'refused', 'check only needs a copy');
+});
+
+test('Run: a check-only PP whose source record changed stops the Run (something unexpected), unlike a check-only proof mismatch', async () => {
+  const w = world(), list = magento(w.list);
+  const first = plan(list, '558', '1000'), second = plan(list, '30', '1001');
+  w.list.push(record('1000', '9500', '6500', NEW_ITEMS, first.copy.setName, first.copy.optionTitle));
+  w.list.push(record('1001', '9501', '6501', NEW_ITEMS, second.copy.setName, second.copy.optionTitle));
+  // PP558's own record changes while its check runs.
+  const realRecord = w.deps.record;
+  let reads = 0;
+  w.deps.record = async id => { if (id === '700' && ++reads === 2) w.list[0] = { ...w.list[0]!, fields: { ...w.list[0]!.fields, option_title: 'CHANGED' } }; return realRecord(id); };
+  const { last } = await run(w, [{ ...first, copied: { recordId: '9500' }, checkOnly: true }, { ...second, copied: { recordId: '9501' }, checkOnly: true }]);
+  assert.equal(last.status, 'stopped');
+  assert.deepEqual([last.rows[0]!.state, last.rows[0]!.proof?.source, last.rows[0]!.detail], ['error', 'changed', 'PP558\'s own record changed during the Run. It must never change.']);
+  assert.equal(last.rows[1]!.state, 'skipped');
+  assert.ok(!w.calls.includes('record 702'), 'the next PP was not started');
+  assert.ok(!w.calls.some(call => /^(copy|open|update|save)/.test(call)), 'nothing written');
+});
+
+test('Run (N1): an update-only PP re-reads the list just before writing: a record added to its set meanwhile is caught', async () => {
+  const w = world(), list = magento(w.list);
+  const confirmed = plan(list, '558', '1000');
+  w.list.push(record('1000', '9500', '6500', OLD, confirmed.copy.setName, confirmed.copy.optionTitle));
+  const realReview = w.deps.review;
+  w.deps.review = async code => { w.list.push(record('77', '9777', '6500')); return realReview(code); };
+  const { last } = await run(w, [{ ...confirmed, copied: { recordId: '9500' } }]);
+  assert.deepEqual([last.rows[0]!.state, last.rows[0]!.detail], ['skipped', 'Set 6500 also holds record 9777.']);
+  assert.ok(!w.calls.some(call => call.startsWith('open')));
+});
+
+test('Run: a new code taken meanwhile is skipped at the copy\'s own check (nothing made) and the Run goes on', async () => {
+  const w = world();
+  const realCopy = w.deps.copy;
+  w.deps.copy = async (id, copy, ...rest) => copy.targetCode === '1000'
+    ? { source: 'magento-pp-copy', requestId: id, status: 'refused', reason: 'PP1000 is already used by record 9900. Nothing was changed.', created: {},
+      steps: [{ step: 'check', state: 'failed', detail: 'PP1000 is taken.' }] } as unknown as CopyPpResponse
+    : realCopy(id, copy, ...rest);
+  const list = magento(w.list);
+  const { last } = await run(w, [plan(list, '558', '1000'), plan(list, '30', '1001')]);
+  assert.equal(last.status, 'done');
+  assert.deepEqual(last.rows.map(row => [row.state, row.left]), [['skipped', 'Nothing was changed for this PP.'], ['done', 'PP1001 is record 9000 with the New options.']]);
+  assert.match(last.rows[0]!.detail, /^The copy's own check refused: PP1000 is already used/);
+});
+
+test('Run: the proof after Save catches a record field the Save changed; the Run stops with an Error', async () => {
+  const w = world();
+  const realSave = w.deps.save;
+  w.deps.save = async (id, entityId, ...rest) => {
+    const out = await realSave(id, entityId, ...rest);
+    const at = w.list.findIndex(item => item.entityId === entityId);
+    w.list[at] = { ...w.list[at]!, fields: { ...w.list[at]!.fields, is_required: '1' } };
+    return out;
+  };
+  const list = magento(w.list);
+  const { last } = await run(w, [plan(list, '558', '1000'), plan(list, '30', '1001')]);
+  assert.equal(last.status, 'stopped');
+  assert.deepEqual([last.rows[0]!.state, last.rows[0]!.step, last.rows[0]!.proof?.afterSave?.ok], ['error', 'proof', false]);
+  assert.match(last.rows[0]!.detail, /record fields or per-store titles differ from the source PP/);
+  assert.equal(last.rows[1]!.state, 'skipped');
+});
+
+test('Run final pass: a new PP that no longer matches Notion New when read again at the end is named in the summary and the log', async () => {
+  const w = world();
+  let lists = 0;
+  w.deps.list = async () => {
+    w.calls.push('list');
+    // The final read: someone added a row to PP1000 meanwhile.
+    if (++lists === 2) { const at = w.list.findIndex(item => item.entityId === '9000'); w.list[at] = updated(w.list[at]!, [...NEW_ITEMS, ['f1', '104']]); }
+    return magento(w.list);
+  };
+  const list = magento(w.list);
+  const { last } = await run(w, [plan(list, '558', '1000'), plan(list, '30', '1001')]);
+  assert.equal(last.status, 'done');
+  assert.equal(last.reason, 'Run finished: 2 done, 0 skipped, 0 with an error. Final check: 1 of 2 new PP(s) do NOT match. See the log.');
+  assert.deepEqual(last.rows.map(row => row.proof?.final?.ok), [false, true]);
+  assert.deepEqual(last.rows[0]!.proof?.final?.problems, ['The catalogue ids per face are not exactly the Notion New table.']);
+  assert.deepEqual([w.logs[0]!.finalPass?.checked, w.logs[0]!.finalPass?.ok], [2, 1]);
+});
+
+test('Run: a copy form read without its technique list stops the PP; the row and the log name each review row (face, option, why)', async () => {
+  const w = world();
+  w.deps.update = async (_id, _tab, entityId, _code, _add, _remove, check) => {
+    const copy = w.list.find(item => item.entityId === entityId)!;
+    const reason = check(ppListSnapshot(copy, null, READ_AT), false);
+    return { ok: !reason, reason: `${reason} Nothing was changed.` };
+  };
+  const list = magento(w.list);
+  const { last } = await run(w, [plan(list, '558', '1000')]);
+  const named = `Bolso Esquerdo: "${T1}" (catalogue list not read); Bolso Esquerdo: "${A6}" (catalogue list not read); ` +
+    `Bolso Direito: "${T1}" (catalogue list not read); Bolso Direito: "${A6}" (catalogue list not read).`;
+  assert.equal(last.rows[0]!.state, 'error');
+  assert.ok(last.rows[0]!.detail.includes(`4 option(s) need a review: no exact Magento label or face. ${named}`), last.rows[0]!.detail);
+  assert.ok(w.logs[0]!.pps[0]!.detail.includes(named), 'the same rows in the Run log');
+});
+
+test('ppProof: an added option is checked against its catalogue label; its price and other store titles are "not checked", never ok', () => {
+  const source = record('558', '700', '500');
+  const rows = ppBatchRows(page558, NEW, snap(source));
+  const saved = (name: Record<string, string>): PpListRecord => {
+    const item = record('1000', '9000', '6000', NEW_ITEMS), options = JSON.parse(item.options!) as { sub_options_items: { sub_options_items: Array<Record<string, unknown>> } };
+    options.sub_options_items.sub_options_items[0] = { ...options.sub_options_items.sub_options_items[0]!, name, price: '2.00' };
+    return { ...item, options: JSON.stringify(options) };
+  };
+  const right = ppProof(page558, NEW, rows, snap(source), snap(saved({ '0': T1, '2': 'Transfer EN' })));
+  assert.deepEqual([right.ok, right.problems], [true, []]);
+  assert.ok(right.notChecked!.includes(`Per-store titles of added ${T1} on Bolso Esquerdo: 2 "Transfer EN" (the catalogue gives one label).`));
+  assert.ok(right.notChecked!.includes(`Price of added ${T1} on Bolso Esquerdo: 2.00 (the catalogue gives no price).`));
+  assert.ok(!right.notChecked!.some(line => line.startsWith(`Title of added ${T1} on Bolso Esquerdo`)), 'the title was checked');
+  const wrong = ppProof(page558, NEW, rows, snap(source), snap(saved({ '0': T2 })));
+  assert.deepEqual([wrong.ok, wrong.problems], [false, [`The added ${T1} on Bolso Esquerdo is stored with the title "${T2}", not the catalogue label.`]]);
+});
+
+test('ppProof: a kept option whose price changed, and added options out of the Notion order, are named', () => {
+  const source = record('558', '700', '500', [['f1', '101'], ['f2', '104']]);
+  const rows = ppBatchRows(page558, NEW, snap(source));
+  assert.deepEqual([rows.keep.length, rows.add.length, rows.remove.length], [1, 3, 1]);
+  const good = record('1000', '9000', '6000', NEW_ITEMS);
+  assert.deepEqual(ppProof(page558, NEW, rows, snap(source), snap(good)).problems, []);
+  const priced = JSON.parse(good.options!) as { sub_options_items: { sub_options_items: Array<Record<string, string>> } };
+  priced.sub_options_items.sub_options_items[0]!.price = '2.50';
+  assert.deepEqual(ppProof(page558, NEW, rows, snap(source), snap({ ...good, options: JSON.stringify(priced) })).problems,
+    [`The kept option ${T1} on Bolso Esquerdo changed (price, names or another field).`]);
+  const swapped = record('1000', '9000', '6000', [['f1', '101'], ['f1', '103'], ['f2', '103'], ['f2', '101']]);
+  assert.deepEqual(ppProof(page558, NEW, rows, snap(source), snap(swapped)).problems, ['The added options on bolso direito are not in the Notion order.']);
+});
+
+test('Bordado: a plain "Bordado - Até X cm2" line plans 1º Vez then Repetição at its place; exact size only; the proof expects both', () => {
+  const B60 = 'Bordado - Até 60 cm2 - Até 7,7x7,7 aprox. - BOLSO | BONE | MANGA - A7';
+  const FIRST = 'Bordado - Até 60 cm2 (1º Vez) - Até 7,7x7,7 aprox. - BOLSO | BONE | MANGA';
+  const AGAIN = 'Bordado - Até 60 cm2 (Repetição) - Até 7,7x7,7 aprox. - BOLSO | BONE | MANGA';
+  const all = [...entries, { id: '168', label: FIRST }, { id: '169', label: AGAIN }, { id: '178', label: 'Bordado - Até 600 cm2 (1º Vez) - Até 24,5x24,5cm aprox. - A4' },
+    { id: '179', label: 'Bordado - Até 600 cm2 (Repetição) - Até 24,5x24,5cm aprox. - A4' }, { id: '160', label: 'Bordado - Até 6 cm2 (1º Vez)' }];
+  const lines = (cell: string): string[] => ['New (proposta)', 'Para revisão.', 'Face / local | Opções propostas | Nota', ppTableRow(['Bolso Esquerdo\nBolso Direito', cell, 'Juntos.'])];
+  const NEW_B = lines(`${T1}\n${B60}\n${A6}`);
+  const source = record('558', '700', '500', [['f1', '169']]);
+  const form = (item: PpListRecord, catalogue = all): ScanPpDraftResponse => ppListSnapshot(item, catalogue, READ_AT);
+  const rows = ppBatchRows(page558, NEW_B, form(source));
+  assert.equal(rows.problem, '');
+  assert.deepEqual(rows.keep.map(row => [row.magentoFace, row.catalogueId]), [['Bolso Esquerdo', '169']], 'a Repetição already on the face is kept');
+  assert.deepEqual(rows.add.map(row => [row.magentoFace, row.catalogueId, row.technique]), [
+    ['Bolso Esquerdo', '101', T1], ['Bolso Esquerdo', '168', FIRST], ['Bolso Esquerdo', '103', A6],
+    ['Bolso Direito', '101', T1], ['Bolso Direito', '168', FIRST], ['Bolso Direito', '169', AGAIN], ['Bolso Direito', '103', A6]],
+  'both options, 1º Vez first, at the line\'s place, titled with their catalogue labels');
+  const both: Array<[string, string]> = [['f1', '101'], ['f1', '168'], ['f1', '169'], ['f1', '103'], ['f2', '101'], ['f2', '168'], ['f2', '169'], ['f2', '103']];
+  assert.deepEqual(ppProof(page558, NEW_B, rows, form(source), form(record('1000', '9000', '6000', both))).problems, []);
+  const oneOnly = ppProof(page558, NEW_B, rows, form(source), form(record('1000', '9000', '6000', both.filter(([face, id]) => !(face === 'f2' && id === '169')))));
+  assert.equal(oneOnly.ok, false, 'a copy with only 1º Vez on a face fails the proof');
+  // A line that names 1º Vez itself matches only that label, as before.
+  assert.deepEqual(ppBatchRows(page558, lines(FIRST), form(record('558', '700', '500', []))).add.map(row => row.catalogueId), ['168', '168']);
+  // Exact size: "6 cm2" never takes the 60 cm2 labels; with no "6 cm2 (Repetição)" label the line is for review.
+  assert.match(ppBatchRows(page558, lines('Bordado - Até 6 cm2 - mini'), form(source)).problem, /^2 option\(s\) need a review/);
+  // Repetition wording is not a plain line: the normal path, so with no exact label it is for review (Reviewer N4).
+  for (const wording of [`${B60} - 2 vezes`, `${B60} (repetir)`, `${B60} - repetições`]) assert.match(ppBatchRows(page558, lines(wording), form(source)).problem, /^2 option\(s\) need a review/, wording);
+  // A missing Repetição label is for review, never a single option.
+  assert.match(ppBatchRows(page558, NEW_B, form(source, all.filter(entry => entry.id !== '169'))).problem, /^2 option\(s\) need a review/);
+});
+
+test('DTF UV: "Até 50 cm2" plans "Entre 11 e 25" then "Entre 26 e 50" at its place; other sizes stay exact; the proof expects both', () => {
+  const UV50 = 'DTF UV - Até 50 cm2 (Até 7x7cm aprox.)', S25 = 'DTF UV - Entre 11 e 25 cm2 (Até 5x5cm aprox.)', S50 = 'DTF UV - Entre 26 e 50 cm2 (Até 7x7cm aprox.)';
+  const all = [...entries, { id: '124', label: S25 }, { id: '125', label: S50 }];
+  const lines = (cell: string): string[] => ['New (proposta)', 'Para revisão.', 'Face / local | Opções propostas | Nota', ppTableRow(['Bolso Esquerdo\nBolso Direito', cell, 'Juntos.'])];
+  const NEW_U = lines(`${T1}\n${UV50}`);
+  const form = (item: PpListRecord, catalogue = all): ScanPpDraftResponse => ppListSnapshot(item, catalogue, READ_AT);
+  const source = record('558', '700', '500', []);
+  const rows = ppBatchRows(page558, NEW_U, form(source));
+  assert.equal(rows.problem, '');
+  assert.deepEqual(rows.add.map(row => [row.magentoFace, row.catalogueId, row.technique]), [
+    ['Bolso Esquerdo', '101', T1], ['Bolso Esquerdo', '124', S25], ['Bolso Esquerdo', '125', S50],
+    ['Bolso Direito', '101', T1], ['Bolso Direito', '124', S25], ['Bolso Direito', '125', S50]]);
+  const both: Array<[string, string]> = [['f1', '101'], ['f1', '124'], ['f1', '125'], ['f2', '101'], ['f2', '124'], ['f2', '125']];
+  assert.deepEqual(ppProof(page558, NEW_U, rows, form(source), form(record('1000', '9000', '6000', both))).problems, []);
+  assert.equal(ppProof(page558, NEW_U, rows, form(source), form(record('1000', '9000', '6000', both.filter(([, id]) => id !== '124')))).ok, false);
+  // Only "Até 50" is mapped: another Excel size has no exact label and stays for review.
+  assert.match(ppBatchRows(page558, lines('DTF UV - Até 25 cm2 (Até 5x5cm aprox.)'), form(source)).problem, /^2 option\(s\) need a review/);
+});
+
 test('Run card: read, tick, confirm the exact codes, run, and the end summary with what is left', async (t: TestContext) => {
   // @ts-expect-error - untyped transitive dependency
   const { JSDOM } = await import('jsdom');
@@ -320,6 +657,7 @@ test('Run card: read, tick, confirm the exact codes, run, and the end summary wi
   globals.chrome = { runtime: { sendMessage: async (message: { type: string; pageId?: string; requestId?: string; plans?: PpBatchPlan[] }) => {
     sent.push(message);
     if (message.type === 'READ_PP_BATCH') return status;
+    if (message.type === 'READ_PP_RUN_LOG') return { source: 'pp-run-log', logs: [] };
     if (message.type === 'FETCH_PP_CATALOG_INDEX_PAGE') return { status: 'page', rows: index, hasMore: false, nextCursor: null, checkedAt: '2026-12-10T10:00:00.000Z', reason: 'ok' };
     if (message.type === 'READ_PP_LIST') return magento([...sources(), copied], ['AS>PP1005_AVENTAL (PP31)']);
     if (message.type === 'FETCH_PP_MIGRATION_DETAIL') return { status: 'found', pageId: message.pageId, checkedAt: '', reason: '', newLines: NEW, pendencias: [NONE], partial: false };
@@ -361,4 +699,22 @@ test('Run card: read, tick, confirm the exact codes, run, and the end summary wi
   assert.deepEqual(runs[0]!.plans!.map(item => [item.copy.sourceCode, item.copy.targetCode, item.copied?.recordId]), [['30', '1000', undefined], ['31', '1005', '9600'], ['558', '1001', undefined]]);
   assert.match(text(), /PP30 -> PP1000: Done/);
   assert.match(text(), /PP558 -> PP1001: Error\. Not every row could be added\.Left in Magento: PP1001 exists \(record 9001\) with the old options\./);
+  button('Download run log').click();
+  await until(() => /No Run log is kept in this browser\./.test(text()));
+
+  // Reopened after a restart: the Run shows as interrupted, and Read list ticks the PPs it left; the plan carries the page's edit time.
+  render(null, root); await flush();
+  status = { ...status, status: 'interrupted', reason: 'Interrupted at PP558 -> PP1001, step update (the extension restarted).' };
+  index[0] = { ...index[0]!, lastEditedAt: '2026-12-10T09:00:00.000Z' };
+  render(h(PpRun, { enabled: true }), root);
+  await until(() => /Interrupted at PP558/.test(text()));
+  button('Read list').click();
+  await until(() => /PP558 -> PP1001 · /.test(text()));
+  const ticked = [...root.querySelectorAll('input[type=checkbox]')].filter((box: any) => box.checked).map((box: any) => box.getAttribute('aria-label'));
+  assert.deepEqual(ticked, ['Run PP558 -> PP1001'], 'only the PP the Run left; PP30 was done');
+  button('Run 1 PP').click(); await flush();
+  ([...root.querySelectorAll('input[type=checkbox]')].find((box: any) => box.parentElement.textContent.includes('I checked this whole list')) as any).click(); await flush();
+  button('Run 1 PP now').click();
+  await until(() => sent.filter(item => item.type === 'RUN_PP_BATCH').length === 2);
+  assert.equal(sent.filter(item => item.type === 'RUN_PP_BATCH')[1]!.plans![0]!.lastEditedAt, '2026-12-10T09:00:00.000Z');
 });

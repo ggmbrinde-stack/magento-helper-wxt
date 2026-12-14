@@ -8,7 +8,8 @@ import { JSDOM } from 'jsdom';
 import type { PpPreviewTab, ScanPpDraftResponse, RouterContext } from '../src/core/messages';
 import { PP_CATALOG_DATABASE, type PpCatalogResponse } from '../src/shared/ppCatalog';
 import { PpPreview } from '../src/dashboard/sections/ui/PpPreview';
-import { ppFormProtected, attributeSetConsistency, ppCell, ppExtraCopies, ppFaceRows, ppHandledRows, ppSaveRows, ppLanguage, ppMatchesSearch, ppLocationRows, ppNotionLists, ppApplyPlannedOrder, ppDropRemovedRows, ppMergeReadBack, ppOptionRows, ppOrderCheck, ppPartialMatches, ppPreviewRows, ppSearchMode, ppSearchRows, PP_SEARCH_CAP, ppSnapshotSummary, ppStoreValues, ppUpdatePlan, readPreviewResponses, ppLocationTableCount, ppLocationTables, ppWithLocationWarnings, PP_IGNORED_LOCATION_TABLE_WARNING, PP_OLD_ONLY_LOCATION_TABLE_WARNING } from '../src/dashboard/sections/ui/ppPreviewModel';
+import { ppFormProtected, attributeSetConsistency, ppCell, ppExtraCopies, ppFaceRows, ppHandledRows, ppSaveRows, ppLanguage, ppMatchesSearch, ppLocationRows, ppNotionLists, ppApplyPlannedOrder, ppDropRemovedRows, ppMergeReadBack, ppOptionRows, ppOrderCheck, ppPartialMatches, ppPreviewRows, ppSearchMode, ppSearchRows, PP_SEARCH_CAP, ppSnapshotSummary, ppStoreValues, ppUpdatePlan, readPreviewResponses, ppLocationTableCount, ppLocationTables, ppWithLocationWarnings, PP_IGNORED_LOCATION_TABLE_WARNING, PP_OLD_ONLY_LOCATION_TABLE_WARNING, PP_UNSAFE_ROW_WARNING } from '../src/dashboard/sections/ui/ppPreviewModel';
+import { ppTableRow } from '../src/shared/ppCatalog';
 import { isPpPreviewSender, ppPreviewTab } from '../src/entrypoints/background/ppPreview';
 import { handleUiMessage } from '../src/entrypoints/background/routers/ui';
 import { handleAuditMessage } from '../src/entrypoints/background/routers/audit';
@@ -364,7 +365,7 @@ test('only a moved number is a face match; a word permutation stays unresolved',
 test('a filled Notes column is not read as a technique', () => {
   const definition = { ...desired().definition!, body: [
     'Face / local | Opções completas e especificações | Notas',
-    'Caixa | UV - Até 100 cm2 (BLOCOS PEQUENOS | OUTROS)\nLaser CO2 250 | checked by MJ',
+    ppTableRow(['Caixa', 'UV - Até 100 cm2 (BLOCOS PEQUENOS | OUTROS)\nLaser CO2 250', 'checked by MJ']),
   ] };
   assert.deepEqual(ppLocationRows(definition), [{ face: 'Caixa', options: [
     'UV - Até 100 cm2 (BLOCOS PEQUENOS | OUTROS)', 'Laser CO2 250'] }]);
@@ -453,7 +454,7 @@ test('an option label containing a pipe does not cut the rest of its Notion row 
   const notion = desired();
   notion.definition = { ...notion.definition!, body: [
     'Face / local | Opções completas e especificações | Notas',
-    'Caixa | UV - Até 100 cm2 (Aprox. 10x10cm - BLOCOS PEQUENOS | OUTROS)\nLaser CO2 (Madeira) - Até 250 cm2\nLaser CO2 (Madeira) - Até 250 cm2 | ',
+    ppTableRow(['Caixa', 'UV - Até 100 cm2 (Aprox. 10x10cm - BLOCOS PEQUENOS | OUTROS)\nLaser CO2 (Madeira) - Até 250 cm2\nLaser CO2 (Madeira) - Até 250 cm2', '']),
   ] };
   const locations = ppLocationRows(notion.definition!);
   assert.equal(locations.length, 1);
@@ -629,6 +630,35 @@ test('the panel places a repeated technique as often as the plan names it', () =
   assert.deepEqual(ppOptionRows(once).map(option => option.catalogueId), ['19', '5', '7']);
 });
 
+test('table rows split into exactly the header\'s cells; a row that does not is never guessed at (PP115 shape, Reviewer probes)', () => {
+  const LASER = 'Laser CO2 (Madeira) - Até 50 cm2 (Aprox. 7x7cm - GARRAFAS | CANECAS | OUTROS)';
+  const B60 = 'Bordado - Até 60 cm2 - Até 7,7x7,7 aprox. - BOLSO | BONE | MANGA - A7';
+  const head = 'Face / local | Opções propostas | Nota';
+  // As the readers write them: a "|" inside a cell is escaped, so every row has exactly the header's cells.
+  const good = [head,
+    ppTableRow(['1 Face', `Tampografia 1 Cor\n${LASER}`, 'sai: Laser CO2 (Madeira) - Até 25 cm2 (PORTA-CHAVES | USB | ESTOJOS | OUTROS); tamanho maior']),
+    ppTableRow(['Face 2', `DTF - Até A4 (21x29,7cm)\n${B60}`, 'Juntos.']),
+    'Face 3 | Tampografia 1 Cor | '];
+  assert.deepEqual(ppLocationTables({ ...desired().definition!, body: good }), { rows: [
+    { face: '1 Face', options: ['Tampografia 1 Cor', LASER] },
+    { face: 'Face 2', options: ['DTF - Até A4 (21x29,7cm)', B60] },
+    { face: 'Face 3', options: ['Tampografia 1 Cor'] }], tables: 1, oldTables: 0, used: true, unsafe: [] });
+  const current = snapshot();
+  current.catalogue = [{ id: '1', label: 'Tampografia 1 Cor' }, { id: '2', label: 'DTF - Até A4 (21x29,7cm)' }];
+  const safe = { ...desired().definition!, body: [head, ppTableRow(['Face 9', 'Tampografia 1 Cor', ''])] };
+  assert.notEqual(ppUpdatePlan({ ...desired(), definition: safe }, current), null);
+  // Rows with an in-cell "|" left as is are never cut: the Reviewer's S1, S1a and S2 probes and the old PP115 row.
+  for (const row of ['Peito | Opt A - BOLSO | BONE; DTF (A7 | sai: X (a | b)', 'Peito | Opt A - BOLSO | BONE; DTF (A7 | sai: X)',
+    'Peito | DTF - Até A7; Bordado - Até 60 cm2 - ... - BOLSO | BONE | MANGA - A7 | sai: Bordado 120; DTF - Até A4 (21x29,7cm) | nota',
+    `1 Face | Tampografia 1 Cor\n${LASER} | sai: X (PORTA-CHAVES | USB)`]) {
+    const definition = { ...safe, body: [...safe.body, row] };
+    const found = ppLocationTables(definition);
+    assert.deepEqual([found.rows.map(item => item.face), found.unsafe], [['Face 9'], [row]], row);
+    assert.equal(ppUpdatePlan({ ...desired(), definition }, current), null, 'nothing is planned or mapped for the page');
+    assert.ok(ppWithLocationWarnings({ ...desired(), definition }).definition!.warnings.includes(PP_UNSAFE_ROW_WARNING));
+  }
+});
+
 test('only the New "Face / local" table is used, in either order; the Old table is ignored with a warning', () => {
   // PP429-shaped body as the reader returns it: New first, then Old, each cell's lines kept apart.
   const newRows = ['Face / local | Opções completas e especificações',
@@ -656,8 +686,9 @@ test('only the New "Face / local" table is used, in either order; the Old table 
       { position: 0, values: { key_id: 'k1', name: 'Face 1' }, translations: {} } ] };
     current.catalogue = [{ id: '1', label: 'Estamparia - Até A4 - 4 Cores' }];
     const plan = ppUpdatePlan(notion, current)!;
-    assert.equal(plan.rows.length, 3, 'the Old options are not planned');
-    assert.deepEqual(plan.rows.map(row => row.technique), newOnly);
+    // The plain Bordado line stands for two Magento options (1º Vez, Repetição; decision 2026-12-14), both for review here.
+    assert.equal(plan.rows.length, 4, 'the Old options are not planned');
+    assert.deepEqual(plan.rows.map(row => row.technique), [...newOnly, newOnly[2]]);
     const warned = ppWithLocationWarnings(notion);
     assert.notEqual(warned, notion);
     assert.equal(warned.definition!.warnings.filter(w => w === PP_IGNORED_LOCATION_TABLE_WARNING).length, 1);
@@ -679,7 +710,7 @@ test('a body with only an Old location table gives no rows and says so', () => {
     [' old (original) ', 'Locais e personalização', ...oldRows, 'Notas'],
   ]) {
     notion.definition = { ...desired().definition!, body };
-    assert.deepEqual(ppLocationTables(notion.definition), { rows: [], tables: 1, oldTables: 1, used: false });
+    assert.deepEqual(ppLocationTables(notion.definition), { rows: [], tables: 1, oldTables: 1, used: false, unsafe: [] });
     assert.deepEqual(ppLocationRows(notion.definition), []);
     const current = snapshot();
     current.locations = { state: 'available', truncated: false, identifierGaps: 0, skippedPositions: [], rows: [

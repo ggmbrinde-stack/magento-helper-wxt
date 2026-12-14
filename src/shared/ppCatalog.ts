@@ -2,6 +2,12 @@ import { z } from 'zod';
 
 export const PP_CATALOG_DATABASE = '417b6705-ae1f-81ba-bdfd-c46a86fe4b54';
 export const PP_CATALOG_DATA_SOURCE = '431b6705-ae1f-83db-b71c-0739778f9e1a';
+/**
+ * Body readers join a table row's cells with " | ". A "|" inside a cell's own text is written as this
+ * broken bar instead, so a row splits into its real cells; the table parser turns it back into "|".
+ */
+export const PP_CELL_PIPE = '\u00a6';
+export const ppTableRow = (cells: readonly string[]): string => cells.map(cell => cell.replaceAll('|', PP_CELL_PIPE)).join(' | ');
 
 export const PpCatalogDefinitionSchema = z.object({
   pageId: z.string().regex(/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i),

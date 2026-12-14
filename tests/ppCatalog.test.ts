@@ -93,11 +93,13 @@ test('exact lookup uses schema, copied database and read-only body pagination; r
   assert.ok(!JSON.stringify(result).includes('fixture-only-token'));
 });
 
-test('a table cell with several lines keeps them separable', async t => {
-  const twoLines = [...rich('Tampografia 1 Cor'), ...rich('Tampografia 2 Cores')];
-  fixture(t, { bodyBlocks: [{ type: 'table_row', table_row: { cells: [rich('1 Face'), twoLines, []] } }] });
+test('a table cell keeps its lines, and its rich-text parts (formatting runs) join into one text', async t => {
+  const twoLines = [...rich('Tampografia 1 Cor\n'), ...rich('Tampografia 2 Cores')];
+  const mixed = [...rich('DTF - Até '), ...rich('A7'), ...rich(' (7,4x10,5cm)')];
+  fixture(t, { bodyBlocks: [{ type: 'table_row', table_row: { cells: [rich('1 Face'), twoLines, []] } },
+    { type: 'table_row', table_row: { cells: [rich('Face 2'), mixed, []] } }] });
   const result = await settle(t, loadPpCatalog('49'));
-  assert.deepEqual(result.definition!.body, ['1 Face | Tampografia 1 Cor; Tampografia 2 Cores | ']);
+  assert.deepEqual(result.definition!.body, ['1 Face | Tampografia 1 Cor\nTampografia 2 Cores | ', 'Face 2 | DTF - Até A7 (7,4x10,5cm) | ']);
 });
 test('code is kept verbatim without trimming, prefix or numeric aliases', async t => {
   const calls = fixture(t, { code: ' 0049 ' });
