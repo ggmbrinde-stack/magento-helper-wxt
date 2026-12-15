@@ -19,7 +19,7 @@ import { ppCopyBatchPlan, ppCopySamePlan } from './ppCopyPlan';
 import { openPpEditHelper, ppCopyBatchStatus, runPpCopy } from './ppCopy';
 import { discardHelperForm, helperState, savePpForm, updatePpCopyForm, PP_FORM_NOT_LOADED, ppFormCatalogueReady } from './ppFreshForm';
 import {
-  PP_BATCH_CAP, PP_BATCH_OFF_REASON, PP_PROOF_LIMITS, ppBatchCapReason, ppBatchDone, ppBatchRows, ppCopiedProblem, ppProof, ppProvenText, ppRecordHash, ppSameBatchRows,
+  PP_BATCH_CAP, PP_BATCH_OFF_REASON, PP_PROOF_LIMITS, ppBatchCapReason, ppBatchDone, ppBatchRows, ppCopiedProblem, ppProof, ppProvenText, ppRecordHash, ppSameBatchRows, ppShortDiff
 } from './ppBatchPlan';
 
 /** What the Run calls; tests replace them, the extension uses the real lanes. */
@@ -45,22 +45,25 @@ export interface PpBatchDeps {
 
 const RUN_KEY = 'ppRunState', LOG_KEY = 'ppRunLogs', LOGS_KEPT = 5;
 let runWindow: number | undefined;
+/** The Run's own window, maximized (exported for its tests). */
+export const PP_RUN_WINDOW: PpBatchDeps['window'] = {
+  open: async () => {
+    // Maximized and in front, so Chrome never slows the helper pages down (user request 15 Dec).
+    try { const made = await chrome.windows.create({ url: 'about:blank', focused: true, state: 'maximized' }); runWindow = made?.id; setPpRunWindow(runWindow); } catch { runWindow = undefined; }
+  },
+  front: async () => { if (runWindow !== undefined) { try { await chrome.windows.update(runWindow, { state: 'maximized', focused: true }); } catch { runWindow = undefined; setPpRunWindow(undefined); } } },
+  close: async () => {
+    const id = runWindow; runWindow = undefined; setPpRunWindow(undefined);
+    if (id === undefined) return;
+    // Only a window that holds nothing but its own blank tab is closed.
+    try { const tabs = await chrome.tabs.query({ windowId: id }); if (tabs.every(tab => !tab.url || tab.url === 'about:blank')) await chrome.windows.remove(id); } catch { /* already closed */ }
+  },
+};
 const LANES: PpBatchDeps = {
   list: () => readPpList(true), record: entityId => readPpRecord(entityId), review: loadPpReviewState, detail: loadPpMigrationDetail, helper: helperState,
   copyRunning: () => ppCopyBatchStatus().status === 'running', copy: runPpCopy, open: openPpEditHelper,
   update: updatePpCopyForm, save: savePpForm, discard: discardHelperForm,
-  window: {
-    open: async () => {
-      try { const made = await chrome.windows.create({ url: 'about:blank', focused: true }); runWindow = made?.id; setPpRunWindow(runWindow); } catch { runWindow = undefined; }
-    },
-    front: async () => { if (runWindow !== undefined) { try { await chrome.windows.update(runWindow, { focused: true }); } catch { runWindow = undefined; setPpRunWindow(undefined); } } },
-    close: async () => {
-      const id = runWindow; runWindow = undefined; setPpRunWindow(undefined);
-      if (id === undefined) return;
-      // Only a window that holds nothing but its own blank tab is closed.
-      try { const tabs = await chrome.tabs.query({ windowId: id }); if (tabs.every(tab => !tab.url || tab.url === 'about:blank')) await chrome.windows.remove(id); } catch { /* already closed */ }
-    },
-  },
+  window: PP_RUN_WINDOW,
   store: {
     save: async state => { try { await chrome.storage.session.set({ [RUN_KEY]: state }); } catch { /* the memory copy still serves this worker */ } },
     load: async () => { try { const value = (await chrome.storage.session.get(RUN_KEY))?.[RUN_KEY]; return value && typeof value === 'object' ? value as PpBatchResponse : null; } catch { return null; } },
@@ -289,9 +292,13 @@ async function runOne(current: PpBatchResponse, record: PpRunLog, i: number, pla
   const skip = (detail: string): Outcome => { row.state = 'skipped'; row.detail = detail; row.left = row.left || 'Nothing was changed for this PP.'; return 'next'; };
   // Something may be written from here on: every failure stops the Run.
   // A check-only PP writes nothing, so its failure is reported and the Run goes on.
-  const error = (detail: string, left: string): Outcome => { row.state = 'error'; row.detail = detail; row.left = left; return plan.checkOnly ? 'next' : 'stop'; };
   // Each step: its time is kept, the state is saved, and the Run's window comes to the front.
   let at = Date.now();
+  // A step that fails keeps its time too, so a slow failure shows in the log.
+  const error = (detail: string, left: string): Outcome => {
+    if (row.step) row.timings = { ...row.timings, [row.step]: Date.now() - at };
+    row.state = 'error'; row.detail = detail; row.left = left; return plan.checkOnly ? 'next' : 'stop';
+  };
   const step = async (next: PpBatchRow['step']): Promise<void> => {
     if (row.step) row.timings = { ...row.timings, [row.step]: Date.now() - at };
     at = Date.now(); row.step = next;
@@ -373,6 +380,8 @@ async function runOne(current: PpBatchResponse, record: PpRunLog, i: number, pla
         : result.shopWarning ?? 'A copy may be on the source set. Check the Options Grid.');
     }
     if (result.status !== 'done' || !result.created.recordId) {
+      const failed = (result.readBack ?? []).filter(check => !check.pass);
+      if (failed.length) entry.readBack = failed.map(check => ({ field: check.field, ...ppShortDiff(check.expected, check.actual) }));
       return error(result.reason, result.created.setId
         ? `Set ${result.created.setId} was made${result.created.recordId ? ` and record ${result.created.recordId}` : ', with no record'}. Check it in Magento.`
         : result.status === 'refused' ? 'Nothing was made: the copy refused before writing.' : 'Check the Options Grid: the copy may not be complete.');
@@ -393,11 +402,18 @@ async function runOne(current: PpBatchResponse, record: PpRunLog, i: number, pla
       if (after) return ppBatchDone(rows, plan) ? '' : 'The form does not hold exactly the planned options after the change.';
       return ppSameBatchRows(rows, plan) ? '' : `The form of PP${target} does not hold the options you confirmed.`;
     }, writes);
+    // Every planned removal with its grid row, times and proof goes into the log, done or not.
+    if (updated.removal) entry.removal = updated.removal;
+    if (updated.page) entry.pageState = { ...entry.pageState, update: updated.page };
     if (!updated.ok) { await deps.discard(tabId, owner); return error(updated.reason, notUpdated); }
 
     // 4. One Save and its read-back.
     await step('save');
-    const saved = await deps.save(`${requestId}-${i + 1}-save`, recordId, tabId, plan.add, owner, 'append', { ppCode: source, confirm: true }, writes);
+    // The form read right before the press must still be exactly the plan, or Save is not pressed.
+    const saved = await deps.save(`${requestId}-${i + 1}-save`, recordId, tabId, plan.add, owner, 'append', { ppCode: source, confirm: true,
+      check: form => { const rows = ppBatchRows(page, plan.newLines, form);
+        return rows.problem || (ppBatchDone(rows, plan) ? '' : 'The form does not hold exactly the planned options right before Save.'); } }, writes);
+    if (saved.visibility) entry.pageState = { ...entry.pageState, save: { visibility: saved.visibility } };
     if (saved.status !== 'saved') {
       // An unknown Save, or a failure after the press may have started, is left for a person to check.
       if (saved.status === 'unknown' || (saved.status === 'unavailable' && saved.reason !== PP_FORM_NOT_LOADED)) {

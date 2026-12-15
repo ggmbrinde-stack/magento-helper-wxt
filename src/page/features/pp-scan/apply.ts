@@ -368,7 +368,9 @@ export function applyPpPlanRows(plan: PpApplyPlanRow[], ppCode: unknown = ''): P
     });
   // A model write re-renders the table, so the order is judged on the live rows, not the node.
   const waitForOrder = async (table: HTMLTableElement, face: string, catalogueId: string): Promise<boolean> => {
-    for (let wait = 0; wait < 10; wait += 1) {
+    // Waits are measured on the clock: a hidden tab runs its timers about once a second, so counting turns
+    // of 100 ms would stretch a 1 s wait to 10 s.
+    for (const until = Date.now() + 1_000, start = { first: true }; start.first || Date.now() < until; start.first = false) {
       const rows = faceRows(table, face);
       const last = rows[rows.length - 1];
       // The row just added has to be the last one of its face. Looking for the first row that
@@ -427,10 +429,10 @@ export function applyPpPlanRows(plan: PpApplyPlanRow[], ppCode: unknown = ''): P
       openOptionsTab();
       await sleep(150);
       let table: HTMLTableElement | null = null;
-      for (let wait = 0; wait < 60 && !table; wait++) {
+      for (let started = Date.now(), opened = 0; !table && Date.now() - started < 6_000;) {
         table = itemsTable();
         if (!table) {
-          if (wait % 20 === 0) openOptionsTab();
+          if (Date.now() - opened >= 2_000) { openOptionsTab(); opened = Date.now(); }
           await sleep(100);
         }
       }
@@ -482,7 +484,7 @@ export function applyPpPlanRows(plan: PpApplyPlanRow[], ppCode: unknown = ''): P
         const beforeRows = itemRows(table);
         add.click();
         let row: HTMLTableRowElement | undefined;
-        for (let wait = 0; wait < 30 && !row; wait++) {
+        for (const until = Date.now() + 3_000; !row && Date.now() < until;) {
           await sleep(100);
           const rows = itemRows(table);
           if (rows.length > beforeRows.length) row = rows.find(candidate => beforeRows.indexOf(candidate) === -1) ?? rows[rows.length - 1];
@@ -497,7 +499,7 @@ export function applyPpPlanRows(plan: PpApplyPlanRow[], ppCode: unknown = ''): P
           break;
         }
         let facePick: 'set' | 'missing' | 'ambiguous' = 'missing';
-        for (let wait = 0; wait < 10 && facePick === 'missing'; wait++) {
+        for (const until = Date.now() + 1_000, start = { first: true }; facePick === 'missing' && (start.first || Date.now() < until); start.first = false) {
           facePick = selectByText(field(rowByNumber(table, number) ?? row, 'parent'), face);
           if (facePick === 'missing') await sleep(100);
         }
@@ -511,7 +513,7 @@ export function applyPpPlanRows(plan: PpApplyPlanRow[], ppCode: unknown = ''): P
         let live = rowByNumber(table, number) ?? row;
         let optionSet = false;
         // Knockout can fill the technique dropdown after the row appears, so retry briefly.
-        for (let wait = 0; wait < 20 && !optionSet; wait++) {
+        for (const until = Date.now() + 2_000, start = { first: true }; !optionSet && (start.first || Date.now() < until); start.first = false) {
           live = rowByNumber(table, number) ?? live;
           optionSet = setSelect(field(live, 'name_option'), wanted.catalogueId);
           if (!optionSet) await sleep(100);
@@ -765,8 +767,8 @@ export async function placePpItemRows(plan: PpApplyPlanRow[], assignSort = false
   if (providedHost && providedHost.isConnected) {
     host = providedHost;
   } else {
-    for (let wait = 0; !host && wait < 48; wait += 1) {
-      if (wait % 8 === 0) openOptionsTab();
+    for (let opened = 0; !host && Date.now() - startedAt < 4_800;) {
+      if (Date.now() - opened >= 800) { openOptionsTab(); opened = Date.now(); }
       await sleep(100);
       host = tableNow();
     }

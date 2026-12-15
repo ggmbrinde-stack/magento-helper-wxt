@@ -6,10 +6,27 @@ export interface PpRemovePlanRow { face: string; magentoFace: string; technique:
 export interface PpRemovePlanResult {
   face: string; technique: string; catalogueId: string;
   outcome: 'removed' | 'failed' | 'skipped'; reason: string;
+  /** Where the row stood in the grid (counted from 0) when it was found; absent when it was not found. */
+  row?: number;
+  /** Milliseconds waiting for the grid to be drawn before this row, and from the press to its proof. */
+  settleMs?: number; proofMs?: number;
+  /** What proved the removal: the form's own list, the drawn grid, or the list the page took the row out of. */
+  proof?: 'list' | 'screen' | 'model';
 }
-export interface PpRemovePlanReport { results: PpRemovePlanResult[]; reason: string }
+/** How late the page's timers ran (a hidden page runs them about once a second) and whether it was seen hidden. */
+export interface PpPageTimers { maxLateMs: number; late: number; hidden: boolean }
+export interface PpRemovePlanReport { results: PpRemovePlanResult[]; reason: string; timers?: PpPageTimers }
 
-export function removePpItemRows(plan: PpRemovePlanRow[], ppCode: unknown = ''): Promise<PpRemovePlanReport> {
+export function removePpItemRows(plan: PpRemovePlanRow[], ppCode: unknown = '', budgetMs: unknown = 0): Promise<PpRemovePlanReport> {
+  // The caller's time limit: past it no row is started and nothing is pressed, so the answer (with the
+  // rows done so far) always comes back before the caller gives up.
+  const deadline = typeof budgetMs === 'number' && budgetMs > 0 ? Date.now() + budgetMs : Infinity;
+  // The caller can read the rows done so far, and stop the page, even when its own wait for the answer ran out
+  // (readPpRemoveProgress below uses the same window key).
+  const progress: { results: PpRemovePlanResult[]; stop: boolean; at: number; timers: PpPageTimers } =
+    { results: [], stop: false, at: Date.now(), timers: { maxLateMs: 0, late: 0, hidden: document.visibilityState === 'hidden' } };
+  (globalThis as unknown as Record<string, unknown>)['__bogPpRemoveProgress'] = progress;
+  const late = (): boolean => progress.stop || Date.now() >= deadline;
   // <pp-guard> PP429/PP601 refusal before any click. A self-contained copy of
   // src/page/features/pp-scan/protected.ts, because an injected function cannot import. This block
   // must stay identical in apply.ts, remove.ts and save.ts, and its two lists must equal
@@ -80,7 +97,15 @@ export function removePpItemRows(plan: PpRemovePlanRow[], ppCode: unknown = ''):
     return Promise.resolve({ reason, results: (Array.isArray(plan) ? plan : []).map(row => ({
       face: row.face, technique: row.technique, catalogueId: row.catalogueId, outcome: 'failed' as const, reason })) });
   }
-  const sleep = (milliseconds: number): Promise<void> => new Promise(resolve => setTimeout(resolve, milliseconds));
+  // Each wait records how late its timer fired (more than 0.5 s counts as late) and whether the page was hidden.
+  const sleep = async (milliseconds: number): Promise<void> => {
+    const asked = Date.now();
+    await new Promise(resolve => setTimeout(resolve, milliseconds));
+    const lateBy = Date.now() - asked - milliseconds, timers = progress.timers;
+    if (lateBy > timers.maxLateMs) timers.maxLateMs = lateBy;
+    if (lateBy > 500) timers.late += 1;
+    if (document.visibilityState === 'hidden') timers.hidden = true;
+  };
   const plain = (value: unknown): string => String(value ?? '').replace(/\s+/g, ' ').trim();
   const key = (value: unknown): string => plain(value).toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim().split(' ').sort().join('');
   const ITEMS = '[sub_options_items]';
@@ -332,13 +357,94 @@ export function removePpItemRows(plan: PpRemovePlanRow[], ppCode: unknown = ''):
     host = table() ?? host;
     return itemRows().filter(candidate => faceOf(candidate) === face && idOf(candidate) === id && !hiddenRow(candidate));
   };
-  // Gone means one copy fewer of that face and id is left, so a re-render alone never counts.
-  const gone = async (face: string, id: string, before: number): Promise<boolean> => {
-    for (let wait = 0; wait < 8; wait += 1) {
-      if (matching(face, id).length < before) return true;
+  // The form posts the provider's list, so it is the evidence of a removal (it changes at once, before
+  // the grid is drawn again). Records Magento only marks for deletion count as gone. Null when it cannot be read.
+  const PROVIDER = 'toogas_attributesetcustomoptions_attributesetcustomoptions_form.attributesetcustomoptions_form_data_source';
+  const posted = (): Array<Record<string, unknown>> | null => {
+    try {
+      const load = (globalThis as unknown as { require?: unknown }).require;
+      const registry = typeof load === 'function' ? (load as (name: string) => unknown)('uiRegistry') as { get?: (name: string) => unknown } | undefined : undefined;
+      const provider = registry && typeof registry.get === 'function' ? registry.get(PROVIDER) as { data?: unknown } | undefined : undefined;
+      const options = (provider?.data as { options?: { sub_options_items?: { sub_options_items?: unknown } } } | undefined)?.options;
+      const list = options?.sub_options_items?.sub_options_items;
+      if (!list || typeof list !== 'object') return null;
+      return ((Array.isArray(list) ? list : Object.values(list as object)) as Array<Record<string, unknown> | null>)
+        .filter((record): record is Record<string, unknown> => !!record && !['1', 'true'].includes(String(record.delete ?? '').toLowerCase()));
+    } catch { return null; }
+  };
+  // The list as (parent key, catalogue id) pairs. The screen's face select does not carry the list's parent
+  // key (live r13), and faces need not be in blocks (PP41's rows 18-21 interleave them), so a row on screen is
+  // never tied to a list index or a face block: a press is proven by what left the list.
+  const listKeys = (): string[] | null => posted()?.map(record => JSON.stringify([String(record.parent ?? ''), String(record.name_option ?? '')])) ?? null;
+  const postedTotal = (): number | null => posted()?.length ?? null;
+  // What left the list between two reads; null when anything else changed (a record added or rewritten).
+  const leftList = (before: string[], after: string[]): string[] | null => {
+    const count = new Map<string, number>();
+    for (const item of before) count.set(item, (count.get(item) ?? 0) + 1);
+    for (const item of after) { const left = count.get(item) ?? 0; if (!left) return null; count.set(item, left - 1); }
+    const out: string[] = [];
+    count.forEach((left, item) => { for (let at = 0; at < left; at += 1) out.push(item); });
+    return out;
+  };
+  // Each screen face, once proven, keeps the list key its first removal showed; a press that takes a record
+  // of another key, or of another catalogue id, or more than one record, removed the wrong row.
+  const faceKeys = new Map<string, string>();
+  // Magento's delete (dynamic-rows deleteRecord) marks the record, drops it from the form's list at once
+  // (reinitRecordData), then reload()s: every row of the grid is destroyed and built again. On 60 records
+  // with 7 fields each that takes a while, and a half-drawn table must never be read as a removal or as a
+  // missing row. Settled: the rows did not change since the last look and their count is the one expected
+  // (one fewer than before the last removal) or the list's own count; or, with neither known, two looks;
+  // or a second with no change in any case. Bounded: 10 seconds, and never past the caller's limit.
+  // Every wait is measured on the clock, never by counting steps: a tab in the background runs its timers
+  // about once a second, and 30 steps of 100 ms then take 30 s.
+  let expected: number | null = null;
+  const shownRows = (): HTMLTableRowElement[] => itemRows().filter(row => !hiddenRow(row));
+  const settled = async (): Promise<boolean> => {
+    let last: string | null = null, same = 0, since = Date.now();
+    const until = Math.min(Date.now() + 10_000, deadline);
+    while (!late() && Date.now() < until) {
+      host = table() ?? host;
+      const shown = shownRows();
+      const now = shown.map(row => `${String(field(row, 'parent')?.name ?? '')}=${faceOf(row)}|${idOf(row)}`).join(',');
+      if (now === last) same += 1; else { same = 0; since = Date.now(); }
+      last = now;
+      const total = postedTotal();
+      // A grid unchanged for a full second is drawn, even when no count matches.
+      if (same >= 1 && (shown.length === expected || shown.length === total)) return true;
+      if ((total === null && expected === null && same >= 2) || (same >= 2 && Date.now() - since >= 1_000)) return true;
       await sleep(100);
     }
     return false;
+  };
+  // Gone means exactly one record left the form's list (it changes at once): this catalogue id, under the
+  // list key of this face. 'wrong' when anything else left it. Without a readable list: one copy fewer of
+  // that face and id on the drawn grid, so a re-render alone never counts. Bounded: 3 s (5 s on screen).
+  const gone = async (face: string, id: string, before: number, list: string[] | null): Promise<'list' | 'screen' | 'wrong' | ''> => {
+    if (list !== null) {
+      const until = Date.now() + 3_000;
+      do {
+        const now = listKeys();
+        const left = now === null ? [] : leftList(list, now);
+        if (left === null || left.length > 1) return 'wrong';
+        if (left.length === 1) {
+          const [parent, option] = JSON.parse(left[0]!) as [string, string];
+          const known = faceKeys.get(face);
+          let taken = false;
+          faceKeys.forEach((value, other) => { if (other !== face && value === parent) taken = true; });
+          if (option !== id || (known !== undefined && known !== parent) || taken) return 'wrong';
+          faceKeys.set(face, parent);
+          return 'list';
+        }
+        await sleep(100);
+      } while (Date.now() < until && !late());
+      return '';
+    }
+    const until = Date.now() + 5_000;
+    do {
+      if (await settled() && matching(face, id).length < before) return 'screen';
+      await sleep(100);
+    } while (Date.now() < until && !late());
+    return '';
   };
   // Deleting a row leaves index gaps, and the posted array follows those indices.
   const renumber = (): void => {
@@ -368,7 +474,8 @@ export function removePpItemRows(plan: PpRemovePlanRow[], ppCode: unknown = ''):
   };
   const results: PpRemovePlanResult[] = plan.map(row => ({ face: row.face, technique: row.technique,
     catalogueId: row.catalogueId, outcome: 'failed', reason: 'Not attempted.' }));
-  const done = (reason: string): PpRemovePlanReport => ({ results, reason });
+  progress.results = results;
+  const done = (reason: string): PpRemovePlanReport => ({ results, reason, timers: { ...progress.timers } });
   let host: HTMLTableElement | null = null;
   const itemRows = (): HTMLTableRowElement[] => {
     const rows: HTMLTableRowElement[] = [];
@@ -389,8 +496,8 @@ export function removePpItemRows(plan: PpRemovePlanRow[], ppCode: unknown = ''):
       openOptionsTab();
       await sleep(200);
       host = table();
-      for (let wait = 0; wait < 60 && !host; wait += 1) {
-        if (wait % 20 === 0) openOptionsTab();
+      for (let started = Date.now(), opened = Date.now(); !host && Date.now() - started < 6_000;) {
+        if (Date.now() - opened >= 2_000) { openOptionsTab(); opened = Date.now(); }
         await sleep(100);
         host = table();
       }
@@ -400,6 +507,18 @@ export function removePpItemRows(plan: PpRemovePlanRow[], ppCode: unknown = ''):
       }
       for (let index = 0; index < plan.length; index += 1) {
         const wanted = plan[index]!, result = results[index]!;
+        if (late()) {
+          for (const rest of results.slice(index)) rest.reason = 'Not tried: the time limit for removing rows was reached. Nothing is saved.';
+          break;
+        }
+        // The grid is read only once it is fully drawn; one that never settles stops the removal here.
+        const settleStart = Date.now(), drawn = await settled();
+        result.settleMs = Date.now() - settleStart;
+        if (!drawn) {
+          for (const rest of results.slice(index)) rest.reason = late() ? 'Not tried: the time limit for removing rows was reached. Nothing is saved.'
+            : 'The form did not finish redrawing its rows within 10 seconds, so no further row was looked for. Nothing is saved.';
+          break;
+        }
         const face = key(wanted.magentoFace);
         const id = String(wanted.catalogueId ?? '').trim();
         if (!face || !/^[1-9]\d{0,15}$/.test(id)) {
@@ -418,14 +537,18 @@ export function removePpItemRows(plan: PpRemovePlanRow[], ppCode: unknown = ''):
           // The delete cell is the last one Knockout renders, so the control can appear after
           // the brief wait that follows the tab click.
           control = deleteControl(found);
-          for (let wait = 0; !control && wait < 8; wait += 1) { await sleep(100); control = deleteControl(found); }
+          for (const until = Date.now() + 800; !control && Date.now() < until;) { await sleep(100); control = deleteControl(found); }
           if (shows(found)) break;
           changed = true;
         }
         if (!found) { result.outcome = 'skipped'; result.reason = 'That row is not in this form.'; continue; }
         if (changed) { result.reason = 'The row kept changing in the form, so nothing was removed. Check it in the helper tab.'; continue; }
         const row = found;
+        result.row = itemRows().indexOf(row);
+        const rowsBefore = shownRows().length;
         const still = (): boolean => shows(row);
+        // Past the time limit nothing is changed, through the delete control or the page's own list.
+        if (!control && late()) { result.reason = 'Not tried: the time limit for removing rows was reached. Nothing is saved.'; continue; }
         // Checked again with no wait in between: the posted list never loses a neighbour's record.
         const model = control || !still() ? null : removeFromModel(row);
         if (!control && !model) {
@@ -445,17 +568,41 @@ export function removePpItemRows(plan: PpRemovePlanRow[], ppCode: unknown = ''):
           // last cell means something else is never clicked by accident.
           const lastCell = row.lastElementChild as HTMLElement | null;
           if (lastCell && lastCell.contains(control) && targets.indexOf(lastCell) === -1) targets.push(lastCell);
-          let removed = false;
+          let removed: 'list' | 'screen' | 'wrong' | '' = '';
+          // The row is on screen, so a list that holds no copy of it is not read as evidence at all.
+          const read = listKeys();
+          const list = read && read.some(item => (JSON.parse(item) as [string, string])[1] === id) ? read : null;
+          const pressedAt = Date.now();
+          let pressedAny = false;
           for (const target of targets) {
             // A second copy moved into this element after a late removal must not be pressed too.
             if (!still() || matching(face, id).length !== copies.length) break;
-            press(target);
+            // Once the list changed in any way, nothing is pressed again.
+            const now = list === null ? null : listKeys();
+            if (list !== null && (now === null || now.length !== list.length || now.some((item, at) => item !== list[at]))) break;
+            if (late()) break;
+            press(target); pressedAny = true;
             await sleep(250);
             if (acceptDialog()) await sleep(250);
-            if ((removed = await gone(face, id, copies.length))) break;
+            if ((removed = await gone(face, id, copies.length, list))) break;
           }
-          if (removed || await gone(face, id, copies.length)) {
-            result.outcome = 'removed'; result.reason = 'Removed from the form, not saved.';
+          if (!pressedAny) { result.reason = 'Not tried: the time limit for removing rows was reached. Nothing is saved.'; continue; }
+          removed = removed || await gone(face, id, copies.length, list);
+          if (!removed && late()) {
+            result.proofMs = Date.now() - pressedAt;
+            result.reason = 'Pressed, but the time limit was reached before the removal could be proven. Nothing is saved; close the helper tab without saving.';
+            continue;
+          }
+          result.proofMs = Date.now() - pressedAt;
+          if (removed === 'wrong') {
+            // The press took another record out of the form: no further row is pressed. The after-check refuses Save.
+            result.reason = 'Magento took a different record out of the form than the row pressed, so no further row was pressed. Nothing is saved; close the helper tab without saving.';
+            for (const rest of results.slice(index + 1)) rest.reason = 'Not tried: an earlier press removed a different record. Nothing is saved.';
+            break;
+          }
+          if (removed) {
+            result.outcome = 'removed'; result.reason = 'Removed from the form, not saved.'; result.proof = removed;
+            expected = rowsBefore - 1;
           } else {
             result.reason = 'Magento did not remove the row. Delete it yourself in the helper tab before saving.' +
               ' Pressed ' + String(control.outerHTML).slice(0, 200) + '.' + dialogReport();
@@ -467,7 +614,7 @@ export function removePpItemRows(plan: PpRemovePlanRow[], ppCode: unknown = ''):
         if (model!.writer.read().indexOf(model!.record) !== -1) {
           result.reason = 'The row was taken out of the list but Magento put it back. Delete it yourself in the helper tab.';
         } else {
-          result.outcome = 'removed';
+          result.outcome = 'removed'; result.proof = 'model'; expected = rowsBefore - 1;
           result.reason = 'Removed through the form\'s own row list, not saved. Check the row is gone on screen.';
         }
       }
@@ -479,4 +626,24 @@ export function removePpItemRows(plan: PpRemovePlanRow[], ppCode: unknown = ''):
       return done('The form could not be changed safely. Rows already removed stay removed in this form, so review it before saving.');
     }
   })();
+}
+
+/**
+ * Read the rows of the removal running in this page and tell it to start no further row and press nothing more.
+ * Injected into the helper tab's main world after the caller's wait ran out: self-contained, reads and stops only.
+ */
+export function readPpRemoveProgress(): PpRemovePlanReport | null {
+  const progress = (globalThis as unknown as Record<string, unknown>)['__bogPpRemoveProgress'] as { results?: unknown; stop?: boolean; timers?: PpPageTimers } | undefined;
+  if (!progress || typeof progress !== 'object' || !Array.isArray(progress.results)) return null;
+  progress.stop = true;
+  return { results: JSON.parse(JSON.stringify(progress.results)) as PpRemovePlanResult[], reason: 'Read while the removal was still running; it was told to stop.',
+    ...(progress.timers ? { timers: { ...progress.timers } } : {}) };
+}
+
+/**
+ * Whether this page is shown. Chrome runs a hidden page's timers about once a second, so the Run writes
+ * nothing in a hidden page. Injected into the helper tab's main world: self-contained, reads only.
+ */
+export function readPpPageVisibility(): string {
+  return String(document.visibilityState ?? '');
 }

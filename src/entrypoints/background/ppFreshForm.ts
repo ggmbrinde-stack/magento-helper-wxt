@@ -1,7 +1,7 @@
-import type { PpFreshFormResponse, PpFreshFormState, PpFreshReadiness, PpReadinessCheckpoint, ScanPpDraftResponse, PpReferenceSource, PpGridCoverage, PpSourceSelection, PpConnectionResponse, PpConnectionTab, ApplyPpPlanResponse, PpApplyPlanRow, PpApplyPlanResult, SavePpFormResponse, PpSortCapture } from '../../core/messages';
+import type { PpFreshFormResponse, PpFreshFormState, PpFreshReadiness, PpReadinessCheckpoint, ScanPpDraftResponse, PpReferenceSource, PpGridCoverage, PpSourceSelection, PpConnectionResponse, PpConnectionTab, ApplyPpPlanResponse, PpApplyPlanRow, PpApplyPlanResult, SavePpFormResponse, PpSortCapture, PpRemovalLog, PpPageState } from '../../core/messages';
 import { activatePpOptionsTab, scanCurrentPpDraft, ppRoutePathFromUrl, ppEntityIdFromUrl } from '../../page/features/pp-scan/page';
 import { applyPpPlanRows, placePpItemRows, ppSaveSortBlock, ppSaveVerification, type PpOrderDiagnostics, type PpPlacementReport } from '../../page/features/pp-scan/apply';
-import { removePpItemRows } from '../../page/features/pp-scan/remove';
+import { readPpPageVisibility, readPpRemoveProgress, removePpItemRows } from '../../page/features/pp-scan/remove';
 import { readPpCopyFields } from '../../page/features/pp-scan/copy';
 import { readPpReadiness } from '../../page/features/pp-scan/readiness';
 import { readLoadedPpGrid, type PpLoadedGridRead } from '../../page/features/pp-scan/grid';
@@ -980,8 +980,10 @@ async function readStoredPp(tabId: number, url: string, entityId: string): Promi
  */
 export async function updatePpCopyForm(requestId: string, tabId: number, entityId: string, ppCode: string,
   add: PpApplyPlanRow[], remove: PpApplyPlanRow[], check: (form: ScanPpDraftResponse, after: boolean) => string,
-  writesEnabled: boolean = PP_WRITES_ENABLED): Promise<{ ok: boolean; reason: string }> {
-  const fail = (reason: string): { ok: boolean; reason: string } => ({ ok: false, reason });
+  writesEnabled: boolean = PP_WRITES_ENABLED): Promise<{ ok: boolean; reason: string; removal?: PpRemovalLog; page?: PpPageState }> {
+  let removal: PpRemovalLog | undefined, page: PpPageState | undefined;
+  const extra = (): { removal?: PpRemovalLog; page?: PpPageState } => ({ ...(removal ? { removal } : {}), ...(page || removal?.timers ? { page: { ...page, ...removal?.timers } } : {}) });
+  const fail = (reason: string): { ok: boolean; reason: string; removal?: PpRemovalLog; page?: PpPageState } => ({ ok: false, reason, ...extra() });
   // The lane switch comes first, as in Apply and Save.
   if (writesEnabled !== true) return fail(PP_WRITES_OFF_REASON);
   if (protectedPpRequest(ppCode, entityId)) return fail(protectedPpRequest(ppCode, entityId)!);
@@ -993,6 +995,37 @@ export async function updatePpCopyForm(requestId: string, tabId: number, entityI
     const results = report && typeof report === 'object' ? (report as { results?: unknown }).results : undefined;
     return Array.isArray(results) && results.length === count && results.every(result => (result as { outcome?: unknown })?.outcome === outcome);
   };
+  // The rows that did not get the wanted outcome, each with its face, technique and the page's reason.
+  const notDone = (report: unknown, outcome: string, count: number): string => {
+    const results = report && typeof report === 'object' ? (report as { results?: unknown }).results : undefined;
+    if (!Array.isArray(results)) return ' (the page gave no answer)';
+    const left = results.filter(result => (result as { outcome?: unknown })?.outcome !== outcome) as Array<{ face?: unknown; catalogueId?: unknown; row?: unknown; reason?: unknown }>;
+    // Every row that stayed: face, catalogue id and its place in the grid (counted from 1), then the first reasons.
+    const named = left.map(result => `${String(result.face ?? '')} #${String(result.catalogueId ?? '')}${typeof result.row === 'number' && result.row >= 0 ? ` row ${result.row + 1}` : ' (not found)'}`);
+    const reasons = [...new Set(left.map(result => String(result.reason ?? '').slice(0, 160)))].slice(0, 2);
+    return ` (${count - left.length - Math.max(0, count - results.length)} removed, ${left.length + Math.max(0, count - results.length)} of ${count} stayed: ${named.join(', ')}. ${reasons.join(' ')}${pace()})`;
+  };
+  // The page's own answer, row by row, for the run log; times are rounded to whole milliseconds.
+  const log = (report: unknown, ms: number): PpRemovalLog | undefined => {
+    const results = report && typeof report === 'object' ? (report as { results?: unknown }).results : undefined;
+    if (!Array.isArray(results)) return undefined;
+    const num = (value: unknown): number | undefined => typeof value === 'number' && Number.isFinite(value) ? Math.round(value) : undefined;
+    const rows = (results as Array<Record<string, unknown>>).map(result => ({ face: String(result.face ?? ''), catalogueId: String(result.catalogueId ?? ''),
+      outcome: String(result.outcome ?? ''), row: num(result.row), settleMs: num(result.settleMs), proofMs: num(result.proofMs),
+      proof: typeof result.proof === 'string' ? result.proof : undefined,
+      reason: result.outcome === 'removed' ? undefined : String(result.reason ?? '').slice(0, 300) }));
+    const timers = (report as { timers?: unknown }).timers as PpRemovalLog['timers'] | undefined;
+    return { planned: remove.length, removed: rows.filter(row => row.outcome === 'removed').length, ms: Math.round(ms), rows,
+      ...(timers && typeof timers.maxLateMs === 'number' ? { timers: { maxLateMs: Math.round(timers.maxLateMs), late: Number(timers.late) || 0, hidden: timers.hidden === true } } : {}) };
+  };
+  // The average and slowest times per row, so a slow grid shows in the row's detail as well.
+  const pace = (): string => {
+    const timed = removal?.rows.filter(row => row.settleMs !== undefined) ?? [];
+    if (!timed.length) return '';
+    const average = (pick: (row: PpRemovalLog['rows'][number]) => number | undefined): number =>
+      Math.round(timed.reduce((sum, row) => sum + (pick(row) ?? 0), 0) / timed.length);
+    return ` Per row: wait for the grid ${average(row => row.settleMs)} ms, proof ${average(row => row.proofMs)} ms on average.`;
+  };
   try {
     // The plan compares labels, so the form is read only once its Options tab shows the technique list.
     const form = await readHelperFormWithCatalogue(job);
@@ -1002,11 +1035,34 @@ export async function updatePpCopyForm(requestId: string, tabId: number, entityI
     if (!ppFormCatalogueReady(form)) return fail(PP_NO_CATALOGUE_REASON + ' Nothing was changed.');
     const before = check(form, false);
     if (before) return fail(`${before} Nothing was changed.`);
+    // Nothing is written in a hidden page: Chrome runs its timers about once a second (live r14).
+    if (remove.length || add.length) {
+      const shown = await ppPageShown(tabId);
+      page = { visibility: shown };
+      if (shown === 'hidden') return fail(`${PP_HIDDEN_REASON} Nothing was changed.`);
+    }
     // No fixed waits: the remove lane checks each row is gone, and the add lane waits for the real table.
     if (remove.length) {
-      const [removed] = await bounded(chrome.scripting.executeScript({ target: { tabId, frameIds: [0] }, world: 'MAIN',
-        func: removePpItemRows, args: [remove, ppCode] }) as Promise<chrome.scripting.InjectionResult<unknown>[]>, 90_000, job);
-      if (!all(removed?.result, 'removed', remove.length)) return fail('Not every row could be removed from the form. Nothing was saved.');
+      // The page stops starting rows 10 s before the limit, so its answer (rows done so far) comes back in time.
+      const bound = ppRemoveBound(remove.length), started = Date.now();
+      let removed: chrome.scripting.InjectionResult<unknown> | undefined;
+      try {
+        [removed] = await bounded(chrome.scripting.executeScript({ target: { tabId, frameIds: [0] }, world: 'MAIN',
+          func: removePpItemRows, args: [remove, ppCode, bound - 10_000] }) as Promise<chrome.scripting.InjectionResult<unknown>[]>, bound, job);
+      } catch (caught) {
+        if (!(caught instanceof Error && caught.message === 'Read timed out')) throw caught;
+        // Live r14: the answer never came and the log got no row. The page's rows so far are read (and the page
+        // told to stop) before the tab is closed; whatever that read gets goes into the log.
+        let progress: unknown;
+        try {
+          [{ result: progress } = { result: undefined }] = await bounded(chrome.scripting.executeScript({ target: { tabId, frameIds: [0] }, world: 'MAIN',
+            func: readPpRemoveProgress }) as Promise<chrome.scripting.InjectionResult<unknown>[]>, 5_000);
+        } catch { progress = undefined; }
+        removal = log(progress, Date.now() - started);
+        return fail(`The form change did not finish in time${removal ? notDone(progress, 'removed', remove.length) : ' (the page\'s rows could not be read)'}. Nothing was saved.`);
+      }
+      removal = log(removed?.result, Date.now() - started);
+      if (!all(removed?.result, 'removed', remove.length)) return fail(`Not every row could be removed from the form${notDone(removed?.result, 'removed', remove.length)}. Nothing was saved.`);
     }
     for (let at = 0; at < add.length; at += 3) {
       const [added] = await bounded(chrome.scripting.executeScript({ target: { tabId, frameIds: [0] }, world: 'MAIN',
@@ -1025,13 +1081,45 @@ export async function updatePpCopyForm(requestId: string, tabId: number, entityI
     const wrong = check(after, true);
     if (wrong) return fail(`${wrong} Nothing was saved.`);
     await setApplyTab(tabId, entityId, requestId);
-    return { ok: true, reason: `${remove.length} row(s) removed and ${add.length} added. Not saved yet.` };
-  } catch {
+    return { ok: true, reason: `${remove.length} row(s) removed and ${add.length} added. Not saved yet.`, ...extra() };
+  } catch (caught) {
+    // A page script cut off by its time limit dies with the tab the Run then closes; nothing was saved.
+    if (caught instanceof Error && caught.message === 'Read timed out') return fail('The form change did not finish in time. Nothing was saved.');
     return fail('The form could not be changed safely. Nothing was saved.');
   } finally {
     if (active === job) active = null;
   }
 }
+
+/**
+ * The time limit of the Run's remove step. Magento redraws the whole grid after each delete, so each row costs
+ * its wait for the grid, its press and its proof: live r13 measured about 3.8 s a row on PP49 (60 records).
+ * 20 s + 5 s a row, capped at 5 minutes; the page itself stops starting rows 10 s before it.
+ */
+export const PP_HIDDEN_REASON = 'The Run window was hidden and did not come back within 10 seconds, so the helper page was not used.';
+/**
+ * Whether the helper page is shown. A hidden one is brought back once (its tab active, its window restored and
+ * focused) and given up to 10 s; 'hidden' means nothing may be written in it.
+ */
+export async function ppPageShown(tabId: number): Promise<'visible' | 'restored' | 'hidden'> {
+  const look = async (): Promise<unknown> => {
+    try { const [answer] = await chrome.scripting.executeScript({ target: { tabId, frameIds: [0] }, world: 'MAIN', func: readPpPageVisibility }); return answer?.result; }
+    catch { return undefined; }
+  };
+  if (await look() === 'visible') return 'visible';
+  try {
+    const tab = await chrome.tabs.update(tabId, { active: true });
+    // Back maximized, as the Run's window is opened (user request 15 Dec).
+    if (typeof tab?.windowId === 'number') await chrome.windows.update(tab.windowId, { state: 'maximized', focused: true });
+  } catch { /* the look below decides */ }
+  for (const until = Date.now() + 10_000; Date.now() < until;) {
+    await waitMs(POLL_MS * 2);
+    if (await look() === 'visible') return 'restored';
+  }
+  return 'hidden';
+}
+
+export const ppRemoveBound = (rows: number): number => Math.min(20_000 + 5_000 * Math.max(0, rows), 300_000);
 
 /** Close a Run's helper tab without saving, forget it as the filled form, and bring the dashboard back. */
 export async function discardHelperForm(tabId: number, owner?: number): Promise<void> {
@@ -1040,6 +1128,9 @@ export async function discardHelperForm(tabId: number, owner?: number): Promise<
   else if ((await readFilledTab())?.tabId === tabId) await setApplyTab(undefined);
   await backToOwner(owner);
 }
+
+/** Who may Save. `check` comes only from a Run (a message cannot carry a function): it judges the form read right before the press. */
+export interface PpSaveGate { ppCode?: unknown; confirm?: unknown; check?: (form: ScanPpDraftResponse) => string }
 
 export const PP_NO_CATALOGUE_REASON = 'The Options tab did not show Magento\'s technique list within 20 seconds, so the options could not be compared.';
 const CATALOGUE_WAIT_MS = 20_000, CATALOGUE_ACTIVATE_MS = 3_000;
@@ -1094,15 +1185,16 @@ async function readBackInNewTab(url: string, entityId: string): Promise<{ snapsh
 
 /** Press Magento's own Save in the filled helper tab, then read the record again. */
 export async function savePpForm(requestId: unknown, entityId: unknown, tabId: unknown, rows: unknown,
-  owner?: number, arrangement?: unknown, gate: { ppCode?: unknown; confirm?: unknown } = {},
+  owner?: number, arrangement?: unknown, gate: PpSaveGate = {},
   writesEnabled: boolean = PP_WRITES_ENABLED): Promise<SavePpFormResponse> {
   // Each Save keeps its own mark, so a Save refused while an Apply runs never touches the Apply's focus.
-  const moved = { fronted: false };
+  const moved: { fronted: boolean; visibility?: SavePpFormResponse['visibility'] } = { fronted: false };
   const tab = Number.isSafeInteger(tabId) ? tabId as number : undefined;
   savingTab = tab;
   let response: SavePpFormResponse;
   try { response = await saveFilledForm(requestId, entityId, tabId, rows, owner, arrangement, gate, writesEnabled, moved); }
   finally { if (savingTab === tab) savingTab = undefined; }
+  if (moved.visibility) response = { ...response, visibility: moved.visibility };
   // Magento rejected the save and shows the posted values again: that tab still holds the unsaved form.
   if (response.status === 'rejected' && response.keptOpen && response.tabId !== undefined && response.tabId === tab) {
     await setApplyTab(tab, applyMeta.entityId || response.entityId, applyMeta.requestId);
@@ -1112,8 +1204,8 @@ export async function savePpForm(requestId: unknown, entityId: unknown, tabId: u
 }
 
 async function saveFilledForm(requestId: unknown, entityId: unknown, tabId: unknown, rows: unknown,
-  owner: number | undefined, arrangement: unknown, gate: { ppCode?: unknown; confirm?: unknown },
-  writesEnabled: boolean, moved: { fronted: boolean }): Promise<SavePpFormResponse> {
+  owner: number | undefined, arrangement: unknown, gate: PpSaveGate,
+  writesEnabled: boolean, moved: { fronted: boolean; visibility?: SavePpFormResponse['visibility'] }): Promise<SavePpFormResponse> {
   const base: SavePpFormResponse = { source: 'pp-save', requestId: typeof requestId === 'string' ? requestId : '',
     entityId: typeof entityId === 'string' ? entityId : '', status: 'invalid', reason: '', keptOpen: false };
   const refused = (status: SavePpFormResponse['status'], reason: string): SavePpFormResponse => ({ ...base, status, reason });
@@ -1243,6 +1335,11 @@ async function saveFilledForm(requestId: unknown, entityId: unknown, tabId: unkn
     // never arrived, or that numbers no rows, is not evidence either.
     const sortBlock = ppSaveSortBlock(placement, rows.length);
     if (sortBlock) return { ...refused('blocked', sortBlock), keptOpen: true, tabId: helper };
+    // A Run never presses Save in a hidden page. Checked first, so the form judged below is the page as shown at the press.
+    if (typeof gate.check === 'function') {
+      moved.visibility = await ppPageShown(helper);
+      if (moved.visibility === 'hidden') return { ...refused('blocked', `${PP_HIDDEN_REASON} Save was not pressed. Nothing was changed.`), keptOpen: true, tabId: helper };
+    }
     // Capture the loaded form immediately before the native press; a failed scan never changes Save.
     let sortDraft: ScanPpDraftResponse | undefined;
     try {
@@ -1258,6 +1355,12 @@ async function saveFilledForm(requestId: unknown, entityId: unknown, tabId: unkn
     // this last check to the page, which repeats it before its click.
     const protectedHit = protectedPpInSnapshot(sortDraft);
     if (protectedHit) return { ...refused('blocked', protectedPpRefusal(protectedHit, 'the Magento form title')), keptOpen: true, tabId: helper };
+    // A Run's Save is pressed only when the form read right now is exactly its plan (the page holds the posted values).
+    if (typeof gate.check === 'function') {
+      const wrong = !sortDraft ? 'The form could not be read right before Save.'
+        : !ppFormCatalogueReady(sortDraft) ? PP_NO_CATALOGUE_REASON : gate.check(sortDraft);
+      if (wrong) return { ...refused('blocked', `${wrong} Save was not pressed.`), keptOpen: true, tabId: helper };
+    }
     // Nothing was pressed yet, so a short retry is still a single press: the page may be binding.
     let pressed = await pressNativeSave(helper, before.url, ppCode);
     for (let attempt = 1; !pressed.clicked && attempt <= 2; attempt += 1) {

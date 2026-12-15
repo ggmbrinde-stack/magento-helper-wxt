@@ -373,6 +373,8 @@ export interface SavePpFormResponse {
   tabId?: number;
   readAt?: number;
   snapshot?: ScanPpDraftResponse;
+  /** A Run's Save: whether the helper page was shown before the press (never pressed when hidden). */
+  visibility?: 'visible' | 'restored' | 'hidden';
   sortDiagnostic?: {
     entityId: string;
     before: PpSortCapture;
@@ -531,12 +533,25 @@ export interface PpProofResult { ok: boolean; problems: string[]; notChecked?: s
 export interface ReadPpRunLogRequest { type: 'READ_PP_RUN_LOG' }
 export interface PpRunLog {
   runId: string; host: string; startedAt: number; endedAt?: number; status: PpBatchResponse['status']; reason: string;
-  pps: Array<PpBatchRow & { sourceRecordId: string; pageId: string; sourceHash?: string; sourceRecord?: unknown; sourceAfterHash?: string }>;
+  pps: Array<PpBatchRow & { sourceRecordId: string; pageId: string; sourceHash?: string; sourceRecord?: unknown; sourceAfterHash?: string; removal?: PpRemovalLog;
+    pageState?: Partial<Record<'update' | 'save', PpPageState>>;
+    /** A copy whose read back failed: each failed check, with a short part of what was expected and what was read. */
+    readBack?: Array<{ field: string; expected: string; actual: string }> }>;
   finalPass?: { at: number; checked: number; ok: number; reason: string };
   /** What the proof cannot see. */
   limits: string;
 }
 export interface PpRunLogResponse { source: 'pp-run-log'; logs: PpRunLog[] }
+/**
+ * The helper page during a step: shown, brought back, or still hidden (then nothing was written), and how late
+ * its timers ran (a hidden page runs them about once a second; more than 0.5 s counts as late).
+ */
+export interface PpPageState { visibility?: 'visible' | 'restored' | 'hidden'; maxLateMs?: number; late?: number; hidden?: boolean }
+/** The remove step of one PP: every planned row with its outcome, its grid row (from 0), its times and what proved it. */
+export interface PpRemovalLog {
+  planned: number; removed: number; ms: number; timers?: { maxLateMs: number; late: number; hidden: boolean };
+  rows: Array<{ face: string; catalogueId: string; outcome: string; row?: number; settleMs?: number; proofMs?: number; proof?: string; reason?: string }>;
+}
 export interface PpBatchResponse {
   source: 'pp-batch';
   requestId: string;

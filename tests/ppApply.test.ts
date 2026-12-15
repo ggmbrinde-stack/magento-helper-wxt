@@ -4,7 +4,7 @@ import assert from 'node:assert/strict';
 import { JSDOM } from 'jsdom';
 import { applyPpPlanRows, placePpItemRows, ppSaveSortBlock, ppSaveVerification, ppSavedSortMismatch } from '../src/page/features/pp-scan/apply';
 import { ppOrderApplyResults } from '../src/entrypoints/background/ppFreshForm';
-import { removePpItemRows } from '../src/page/features/pp-scan/remove';
+import { readPpRemoveProgress, removePpItemRows } from '../src/page/features/pp-scan/remove';
 import { ppBusinessCode, protectedPpCodeIn, protectedPpInSnapshot, protectedPpRequest, protectedPpPageDecision, PROTECTED_PP_CODE_LIST, PROTECTED_PP_ENTITY_IDS } from '../src/page/features/pp-scan/protected';
 import { pressPpSave } from '../src/page/features/pp-scan/save';
 import { readFileSync } from 'node:fs';
@@ -532,6 +532,42 @@ test('a row with no delete control is removed from the list the form posts', asy
     const report = await removePpItemRows([{ face: '1 Face', magentoFace: 'Face 1', technique: 'Laser Metal', catalogueId: '11' }]);
     assert.equal(report.results[0]!.outcome, 'removed', report.results[0]!.reason);
     assert.deepEqual(posted, [other], 'the posted list no longer holds the chosen row');
+  } finally {
+    dom.window.close();
+    if (previous) Object.defineProperty(globalThis, 'document', previous);
+    else Reflect.deleteProperty(globalThis, 'document');
+  }
+});
+
+// Review N2 (14 Dec): the list path is checked against the time limit (or a stop) right before it changes anything.
+test('a row with no delete control is left alone once the time limit or a stop arrives during the wait for a control', async () => {
+  const dom = new JSDOM('<!doctype html>' + FORM + '<table><tbody id="body">' +
+    '<tr><td><select name="groups[0][options][sub_options_items][0][parent]">' +
+    '<option value="k1" selected>Face 1</option></select>' +
+    '<select name="groups[0][options][sub_options_items][0][name_option]">' +
+    '<option value="11" selected>Laser Metal</option></select></td></tr>' +
+    '</tbody></table>');
+  const document = dom.window.document;
+  const record = { name_option: '11' };
+  const posted = [record];
+  (document.querySelector('tr') as any).__ko__42 = {
+    get: (_target: Element, name: string) => name === 'ko_bindingContext' ? { $data: record, $parent: { $data: { elems: posted } } } : undefined,
+  };
+  // The lane waits up to 0.8 s for a delete control; the background stops it during that wait.
+  const row: any = document.querySelector('tr'), search = row.querySelectorAll.bind(row);
+  let looked = 0;
+  row.querySelectorAll = (selector: string) => {
+    if (/button/.test(selector) && ++looked === 2) readPpRemoveProgress();
+    return search(selector);
+  };
+  const previous = Object.getOwnPropertyDescriptor(globalThis, 'document');
+  Object.defineProperty(globalThis, 'document', { value: document, configurable: true });
+  try {
+    const report = await removePpItemRows([{ face: '1 Face', magentoFace: 'Face 1', technique: 'Laser Metal', catalogueId: '11' }]);
+    assert.ok(looked >= 2, 'stopped while waiting for a control');
+    assert.equal(report.results[0]!.outcome, 'failed');
+    assert.match(report.results[0]!.reason, /^Not tried: the time limit/);
+    assert.deepEqual(posted, [record], 'the posted list still holds the row');
   } finally {
     dom.window.close();
     if (previous) Object.defineProperty(globalThis, 'document', previous);
@@ -1469,4 +1505,289 @@ test('read-back: a plan face resolves to exactly one face, by its admin label fi
   const twice = ppSaveVerification({ snapshot: shared(['1', '2'], ['1', '2'], 'Frente') }, plan);
   assert.equal(twice.status, 'unknown');
   assert.match(twice.detail, /matches 2 faces in the read-back/);
+});
+
+// Live r12 (PP49 -> PP1005, record 984): one flat grid of 60 records on 6 faces (REA: 4 faces x 7 rows with ids
+// 71-74, 111, 168, 169; 2 faces x 16 rows with ids 75-82, 114, 115, 176-181; the same ids on up to 4 faces).
+// 36 rows were planned out and the remove step left rows. Magento's delete (dynamic-rows deleteRecord) marks the
+// record, drops it from the form's list at once (reinitRecordData), then reload()s: the whole grid is built again,
+// in parts. As on the live form, the face select on screen does not carry the list's parent key (live r13: every
+// proof that matched on that key waited its full time, about 3.8 s a row, and the 128 s limit was reached).
+const PP_PROVIDER = 'toogas_attributesetcustomoptions_attributesetcustomoptions_form.attributesetcustomoptions_form_data_source';
+function slowGridForm(records: Array<[string, string]>, chunk = 12, gap = 150, stuck = '') {
+  const dom = new JSDOM('<!doctype html><body>' + FORM + '<div id="items"><table><tbody></tbody></table></div></body>');
+  const document: any = dom.window.document;
+  const body = document.querySelector('#items tbody');
+  const faceNo = (face: string): number => [...new Set(records.map(([name]) => name))].indexOf(face);
+  const cells = (face: string, id: string, index: number) =>
+    `<td><select name="options[sub_options_items][sub_options_items][${index}][parent]"><option value="${faceNo(face) + 1}" selected>${face}</option></select>` +
+    `<select name="options[sub_options_items][sub_options_items][${index}][name_option]"><option value="${id}" selected>T${id}</option></select></td>` +
+    '<td><button type="button" class="action-delete">Delete</button></td>';
+  let drawing = 0;
+  // The grid is cleared, then drawn again a few rows at a time.
+  const redraw = (): void => {
+    const run = ++drawing;
+    body.innerHTML = '';
+    const step = (from: number): void => {
+      if (run !== drawing) return;
+      records.slice(from, from + chunk).forEach(([face, id], at) => body.insertAdjacentHTML('beforeend', `<tr>${cells(face, id, from + at)}</tr>`));
+      if (from + chunk < records.length) setTimeout(() => step(from + chunk), gap);
+    };
+    step(0);
+  };
+  redraw();
+  let presses = 0;
+  document.addEventListener('click', (event: any) => {
+    const button = (event.target as Element).closest?.('button.action-delete');
+    if (!button) return;
+    presses++;
+    const at = Array.from(body.querySelectorAll('tr')).indexOf(button.closest('tr')!);
+    if (records[at]!.join('|') === stuck) return;
+    records.splice(at, 1);
+    redraw();
+  });
+  // The form's list: record_id and the face's key_id as Magento keeps them; a deleted record is gone from it at once.
+  const registry = { get: (name: string) => name === PP_PROVIDER ? { data: { options: { sub_options_items: {
+    sub_options_items: records.map(([face, id], at) => ({ record_id: String(at), parent: 'key_' + face.replace(/\s+/g, '_'), name_option: id })) } } } } : undefined, filter: () => [] };
+  return { dom, document, records, registry, presses: () => presses };
+}
+async function withRegistry(registry: unknown, run: () => Promise<void>): Promise<void> {
+  const globals = globalThis as any, previous = globals.require;
+  globals.require = registry ? (name: string) => name === 'uiRegistry' ? registry : undefined : undefined;
+  try { await run(); } finally { globals.require = previous; }
+}
+const SMALL = ['71', '72', '73', '74', '111', '168', '169'], BIG = ['75', '76', '77', '78', '79', '80', '81', '82', '114', '115', '176', '177', '178', '179', '180', '181'];
+const pp49 = (): Array<[string, string]> => ([['Peito Esquerdo', SMALL], ['Peito Direito', SMALL], ['Frente', BIG], ['Costas', BIG],
+  ['Manga Esquerda', SMALL], ['Manga Direita', SMALL]] as Array<[string, string[]]>).flatMap(([face, ids]) => ids.map(id => [face, id] as [string, string]));
+// The plan: 3 out of each small face, 12 out of each big one (36), face by face, as the Run's plan lists them.
+const pp49Out = (_face: string, id: string): boolean => ['72', '111', '168'].includes(id) || (BIG.includes(id) && !['75', '76', '114', '115'].includes(id));
+
+test('remove (PP49 size): 36 of 60 rows over 6 faces on one flat grid that redraws slowly after each delete are all removed', async () => {
+  const f = slowGridForm(pp49());
+  const plan = pp49().filter(([face, id]) => pp49Out(face, id)).map(([face, id]) => removeRow(face, id));
+  assert.equal(plan.length, 36);
+  let report: Awaited<ReturnType<typeof removePpItemRows>> | undefined;
+  await onDocument(f.document, () => withRegistry(f.registry, async () => {
+    report = await removePpItemRows(plan, '49');
+    assert.match(report.reason, /^36 removed, 0 failed, 0 skipped\./, JSON.stringify(report.results.filter(result => result.outcome !== 'removed')));
+  }));
+  assert.deepEqual(f.records, pp49().filter(([face, id]) => !pp49Out(face, id)), 'exactly the 24 kept rows are left, in order');
+  assert.equal(f.presses(), 36, 'one press per planned row');
+  // Each removal is proven by the form's list at once, not after a full wait; each row carries its times.
+  for (const result of report!.results) {
+    assert.equal(result.proof, 'list', `${result.face} #${result.catalogueId} proven by the list`);
+    assert.ok(result.proofMs! < 1_500 && result.settleMs! < 5_000, `${result.face} #${result.catalogueId}: settle ${result.settleMs} ms, proof ${result.proofMs} ms`);
+  }
+  // The grid is known drawn by its row count, not by the 1 s no-change fallback on every row (the r13 pattern).
+  const settles = report!.results.map(result => result.settleMs!), mean = settles.reduce((sum, ms) => sum + ms, 0) / settles.length;
+  assert.ok(mean < 950, `mean wait for the grid ${Math.round(mean)} ms`);
+  f.dom.window.close();
+});
+
+test('remove (slow grid, no readable list): the grid is read only once its rows stop changing; nothing extra is deleted', async () => {
+  const rows = (): Array<[string, string]> => pp49().slice(0, 30);
+  const f = slowGridForm(rows(), 6, 30);
+  const plan = rows().filter(([face, id]) => pp49Out(face, id)).map(([face, id]) => removeRow(face, id));
+  await onDocument(f.document, () => withRegistry(null, async () => {
+    const report = await removePpItemRows(plan, '49');
+    assert.equal(report.results.filter(result => result.outcome === 'removed').length, plan.length, JSON.stringify(report.results.filter(result => result.outcome !== 'removed')));
+  }));
+  assert.deepEqual(f.records, rows().filter(([face, id]) => !pp49Out(face, id)));
+  assert.equal(f.presses(), plan.length);
+  f.dom.window.close();
+});
+
+test('remove (PP49 size): a row Magento keeps is reported with its face, catalogue id and grid row; the other rows are still removed', async () => {
+  const f = slowGridForm(pp49(), 12, 150, 'Costas|178');
+  const plan = pp49().filter(([face, id]) => pp49Out(face, id)).map(([face, id]) => removeRow(face, id));
+  let report: Awaited<ReturnType<typeof removePpItemRows>> | undefined;
+  await onDocument(f.document, () => withRegistry(f.registry, async () => { report = await removePpItemRows(plan, '49'); }));
+  assert.match(report!.reason, /^35 removed, 1 failed, 0 skipped\./);
+  const kept = report!.results.find(result => result.outcome !== 'removed')!;
+  assert.deepEqual([kept.face, kept.catalogueId, kept.row], ['Costas', '178', f.records.findIndex(([face, id]) => face === 'Costas' && id === '178')]);
+  assert.equal(f.records.length, 25, 'the 24 kept rows and the one Magento kept');
+  f.dom.window.close();
+});
+
+test('remove (PP49 size): at its own time limit the page starts no further row and answers with the rows done so far', async () => {
+  const f = slowGridForm(pp49());
+  const plan = pp49().filter(([face, id]) => pp49Out(face, id)).map(([face, id]) => removeRow(face, id));
+  let report: Awaited<ReturnType<typeof removePpItemRows>> | undefined;
+  const began = Date.now();
+  await onDocument(f.document, () => withRegistry(f.registry, async () => { report = await removePpItemRows(plan, '49', 4_000); }));
+  assert.ok(Date.now() - began < 8_000, `answered soon after its limit (${Date.now() - began} ms)`);
+  const done = report!.results.filter(result => result.outcome === 'removed'), left = report!.results.filter(result => result.outcome !== 'removed');
+  assert.ok(done.length > 0 && left.length > 0, `${done.length} removed, ${left.length} left`);
+  assert.equal(f.records.length, 60 - done.length, 'exactly the rows reported as removed are gone');
+  assert.ok(left.every(result => /^Not tried: the time limit for removing rows was reached\./.test(result.reason)), JSON.stringify(left[0]));
+  assert.ok(done.every(result => typeof result.row === 'number' && typeof result.settleMs === 'number' && typeof result.proofMs === 'number'));
+  f.dom.window.close();
+});
+
+// Live r14: PP41 -> PP1007 (record 985) timed out. REA (read only on 985): the grid is drawn in list order, but
+// its faces are interleaved: rows 0-8 Face 1 (75, 76, 77, 79, 80, 81, 113, 114, 115), rows 9-17 Face 2 (the same
+// ids), rows 18-21 Face 1 #78, Face 1 #82, Face 2 #78, Face 2 #82. The plan keeps rows 0, 7, 9 and 16 (75 and 114
+// on each face) and removes the other 18. `misdelete`: a grid whose delete takes the next record of the list instead.
+type Pp41Record = { face: string; id: string };
+const PP41 = (): Pp41Record[] => {
+  const first = ['75', '76', '77', '79', '80', '81', '113', '114', '115'];
+  return [...['Face 1', 'Face 2'].flatMap(face => first.map(id => ({ face, id }))),
+    { face: 'Face 1', id: '78' }, { face: 'Face 1', id: '82' }, { face: 'Face 2', id: '78' }, { face: 'Face 2', id: '82' }];
+};
+function interleavedGridForm(records: Pp41Record[], misdelete = false, gap = 60) {
+  const dom = new JSDOM('<!doctype html><body>' + FORM + '<div id="items"><table><tbody></tbody></table></div></body>');
+  const document: any = dom.window.document, body = document.querySelector('#items tbody');
+  let drawing = 0;
+  const redraw = (): void => {
+    const run = ++drawing;
+    body.innerHTML = '';
+    const step = (from: number): void => {
+      if (run !== drawing) return;
+      records.slice(from, from + 6).forEach((record, at) => body.insertAdjacentHTML('beforeend',
+        `<tr><td><select name="options[sub_options_items][sub_options_items][${from + at}][parent]"><option value="${record.face.slice(-1)}" selected>${record.face}</option></select>` +
+        `<select name="options[sub_options_items][sub_options_items][${from + at}][name_option]"><option value="${record.id}" selected>T${record.id}</option></select></td>` +
+        '<td><button type="button" class="action-delete">Delete</button></td></tr>'));
+      if (from + 6 < records.length) setTimeout(() => step(from + 6), gap);
+    };
+    step(0);
+  };
+  redraw();
+  let presses = 0;
+  document.addEventListener('click', (event: any) => {
+    const button = (event.target as Element).closest?.('button.action-delete');
+    if (!button) return;
+    presses++;
+    const index = Array.from(body.querySelectorAll('tr')).indexOf(button.closest('tr')!);
+    records.splice(misdelete && index + 1 < records.length ? index + 1 : index, 1);
+    redraw();
+  });
+  const registry = { get: (name: string) => name === PP_PROVIDER ? { data: { options: { sub_options_items: { sub_options_items:
+    records.map((record, at) => ({ record_id: String(at), parent: 'key_' + record.face.slice(-1), name_option: record.id })) } } } } : undefined, filter: () => [] };
+  return { dom, document, records, registry, presses: () => presses };
+}
+const pp41Kept = (record: Pp41Record): boolean => record.id === '75' || record.id === '114';
+// The plan lists each face's removals in list order, Face 1 first (rows 1-6, 8, 18, 19, then Face 2).
+const pp41Plan = () => ['Face 1', 'Face 2'].flatMap(face => PP41().filter(record => record.face === face && !pp41Kept(record))).map(record => removeRow(record.face, record.id));
+
+test('remove (PP41 layout): 18 of 22 rows on a grid whose faces are interleaved are all removed and proven by the list', async () => {
+  const f = interleavedGridForm(PP41());
+  const plan = pp41Plan();
+  assert.equal(plan.length, 18);
+  let report: Awaited<ReturnType<typeof removePpItemRows>> | undefined;
+  await onDocument(f.document, () => withRegistry(f.registry, async () => { report = await removePpItemRows(plan, '41', 60_000); }));
+  assert.match(report!.reason, /^18 removed, 0 failed, 0 skipped\./, JSON.stringify(report!.results.filter(result => result.outcome !== 'removed')));
+  assert.deepEqual(f.records, PP41().filter(pp41Kept), 'exactly rows 0, 7, 9 and 16 are left');
+  assert.equal(f.presses(), 18, 'one press per planned row');
+  assert.ok(report!.results.every(result => result.proof === 'list' && result.proofMs! < 1_500), JSON.stringify(report!.results.map(result => [result.proof, result.proofMs])));
+  // The trailing interleaved rows (Face 1 #78, #82, first at rows 18-19) are found where they are, after Face 2's
+  // 9 rows still above them: Face 1 keeps rows 0-1, Face 2 fills rows 2-10, so both are at row 11 in turn.
+  assert.deepEqual(report!.results.filter(result => result.face === 'Face 1').map(result => result.row), [1, 1, 1, 1, 1, 1, 2, 11, 11]);
+  f.dom.window.close();
+});
+
+test('remove (PP41 layout): a delete that takes a different record from the list stops the removal at once; nothing else is pressed', async () => {
+  const f = interleavedGridForm(PP41(), true);
+  let report: Awaited<ReturnType<typeof removePpItemRows>> | undefined;
+  await onDocument(f.document, () => withRegistry(f.registry, async () => { report = await removePpItemRows(pp41Plan(), '41', 60_000); }));
+  assert.match(report!.results[0]!.reason, /took a different record out of the form than the row pressed/, report!.results[0]!.reason);
+  assert.equal(f.presses(), 1, 'the first press removed Face 1 #77, not #76: nothing is pressed after it');
+  assert.equal(f.records.length, 21);
+  assert.ok(report!.results.slice(1).every(result => /^Not tried: an earlier press removed a different record\./.test(result.reason)));
+  f.dom.window.close();
+});
+
+test('remove: told to stop by the background (its wait ran out), the page presses nothing more and answers with its rows so far', async () => {
+  const f = interleavedGridForm(PP41(), false, 150);
+  const plan = pp41Plan();
+  let report: Awaited<ReturnType<typeof removePpItemRows>> | undefined, read: ReturnType<typeof readPpRemoveProgress> | undefined;
+  await onDocument(f.document, () => withRegistry(f.registry, async () => {
+    const running = removePpItemRows(plan, '41', 60_000);
+    await new Promise(resolve => setTimeout(resolve, 2_500));
+    read = readPpRemoveProgress();
+    const pressed = f.presses();
+    report = await running;
+    assert.ok(f.presses() <= pressed + 1, 'at most the press already under way');
+  }));
+  assert.ok(read && read.results.length === 18 && read.results.some(result => result.outcome === 'removed'), 'the rows so far were read');
+  const left = report!.results.filter(result => result.outcome !== 'removed');
+  assert.ok(left.length > 0 && left.every(result => /^Not tried: the time limit for removing rows was reached\./.test(result.reason)));
+  assert.equal(f.records.length, 22 - report!.results.filter(result => result.outcome === 'removed').length);
+  f.dom.window.close();
+});
+
+test('remove: in a tab whose timers run about once a second (a background tab), every wait is measured on the clock and the limit holds', async () => {
+  const globals = globalThis as any, original = globals.setTimeout;
+  const f = slowGridForm(pp49().slice(0, 10), 12, 20, 'Peito Esquerdo|72');
+  let report: Awaited<ReturnType<typeof removePpItemRows>> | undefined;
+  const began = Date.now();
+  globals.setTimeout = (fn: () => void, ms?: number) => original(fn, Math.max(ms ?? 0, 1_000));
+  try {
+    await onDocument(f.document, () => withRegistry(f.registry, async () => {
+      report = await removePpItemRows([removeRow('Peito Esquerdo', '72'), removeRow('Peito Esquerdo', '73')], '49', 6_000);
+    }));
+  } finally { globals.setTimeout = original; }
+  assert.ok(Date.now() - began < 16_000, `answered ${Date.now() - began} ms after it started, limit 6 s`);
+  assert.equal(report!.results[0]!.outcome, 'failed', 'the row Magento keeps is not claimed');
+  // The page reports how late its timers ran, for the run log.
+  assert.ok(report!.timers!.late > 0 && report!.timers!.maxLateMs > 500, JSON.stringify(report!.timers));
+  f.dom.window.close();
+});
+
+test('add: in a tab whose timers run about once a second, the wait for a new row is measured on the clock (3 s), not in turns', async () => {
+  const globals = globalThis as any, original = globals.setTimeout;
+  await withDoubledPage(async dom => {
+    // Magento's Add Item does nothing here: the lane waits for a row that never comes.
+    const add = dom.window.document.querySelector('#add')!;
+    add.replaceWith(add.cloneNode(true));
+    const began = Date.now();
+    globals.setTimeout = (fn: () => void, ms?: number) => original(fn, Math.max(ms ?? 0, 1_000));
+    let report: Awaited<ReturnType<typeof applyPpPlanRows>>;
+    try { report = await applyPpPlanRows([{ face: '1 Face', magentoFace: 'Face 1', technique: 'Laser CO2 250', catalogueId: '19' }]); }
+    finally { globals.setTimeout = original; }
+    assert.equal(report.results[0]!.outcome, 'failed');
+    assert.ok(Date.now() - began < 12_000, `answered after ${Date.now() - began} ms (30 turns would be about 30 s)`);
+  });
+});
+
+// Live r15 (15 Dec): PP42 removes "Laser Metal Ate 360", the row whose name is blank (name "", name_option "1").
+// It is found and proven by its face and catalogue id; the name is never used.
+function pp42GridForm(names: [string, string] = ['', '11']) {
+  const dom = new JSDOM('<!doctype html><body>' + FORM + '<div id="items"><table><tbody></tbody></table></div></body>');
+  const document: any = dom.window.document;
+  const body = document.querySelector('#items tbody');
+  const records: Array<{ record_id: string; parent: string; name: string; name_option: string; initialize?: string }> = [
+    { record_id: '0', parent: 'key_f1', name: names[0], name_option: '1', initialize: 'true' },
+    { record_id: '1', parent: 'key_f1', name: names[1], name_option: '11' }];
+  const render = (): void => {
+    body.innerHTML = records.map((record, index) => '<tr><td>' +
+      `<select name="options[sub_options_items][sub_options_items][${index}][parent]"><option value="1" selected>Face 1</option></select>` +
+      `<input name="options[sub_options_items][sub_options_items][${index}][name]" value="${record.name}">` +
+      `<select name="options[sub_options_items][sub_options_items][${index}][name_option]"><option value="${record.name_option}" selected>T${record.name_option}</option></select></td>` +
+      '<td><button type="button" class="action-delete">Delete</button></td></tr>').join('');
+  };
+  render();
+  document.addEventListener('click', (event: any) => {
+    const button = (event.target as Element).closest?.('button.action-delete');
+    if (!button) return;
+    records.splice(Array.from(body.querySelectorAll('tr')).indexOf(button.closest('tr')!), 1);
+    setTimeout(render, 40);
+  });
+  const registry = { get: (name: string) => name === PP_PROVIDER ? { data: { options: { sub_options_items: { sub_options_items: records } } } } : undefined, filter: () => [] };
+  return { dom, document, records, registry };
+}
+test('remove (PP42): the row with a blank name is found and removed by its catalogue id; the other row stays', async () => {
+  const f = pp42GridForm();
+  let report: Awaited<ReturnType<typeof removePpItemRows>> | undefined;
+  await onDocument(f.document, () => withRegistry(f.registry, async () => { report = await removePpItemRows([removeRow('Face 1', '1')], '42'); }));
+  assert.deepEqual([report!.results[0]!.outcome, report!.results[0]!.proof, report!.results[0]!.row], ['removed', 'list', 0], report!.results[0]!.reason);
+  assert.deepEqual(f.records.map(record => [record.name, record.name_option]), [['11', '11']]);
+  f.dom.window.close();
+});
+test('remove (PP42): a plan row with no catalogue id is refused, never guessed from the name', async () => {
+  const f = pp42GridForm();
+  let report: Awaited<ReturnType<typeof removePpItemRows>> | undefined;
+  await onDocument(f.document, () => withRegistry(f.registry, async () => { report = await removePpItemRows([removeRow('Face 1', '')], '42'); }));
+  assert.deepEqual([report!.results[0]!.outcome, report!.results[0]!.reason], ['skipped', 'No exact Magento face and catalogue id in the request.']);
+  assert.equal(f.records.length, 2, 'nothing removed');
+  f.dom.window.close();
 });

@@ -9,6 +9,7 @@ import { placePpItemRows } from '../src/page/features/pp-scan/apply';
 import { ppSavedVerification } from '../src/dashboard/sections/ui/ppPreviewModel';
 import { ppCopySetName } from '../src/entrypoints/background/ppCopyPlan';
 import { readPpCopyFields } from '../src/page/features/pp-scan/copy';
+import { readPpPageVisibility } from '../src/page/features/pp-scan/remove';
 import type { ScanPpDraftResponse } from '../src/core/messages';
 
 // The page guard refuses a form whose title or Attribute Set it cannot read, so test pages carry both.
@@ -424,25 +425,26 @@ test('the background Save keeps a rejected form named, also when the state is re
 
 // Live r11: the read-back after Save reloads the form, and Magento draws the technique list only after its Options
 // tab opens. The read-back opens it again (every 3 s, at most 3 times) and reads until the list is there.
-function savedChrome(catalogueAfter: number) {
+function savedChrome(catalogueAfter: number, listedBeforePress = true, hidden = false) {
   const globals = globalThis as any, previous = globals.chrome;
   const rows = { state: 'available', rows: [{ position: 0, values: { record_id: 'r1', parent: 'k1', name_option: '11', sort: '1' }, translations: {} }],
     truncated: false, identifierGaps: 0, skippedPositions: [] };
   const locations = { ...rows, rows: [{ position: 0, values: { key_id: 'k1', name: '{"1":"Face 1"}' }, translations: {} }] };
-  const state = { pressed: false, readBackActivations: 0, readBackScans: 0 };
+  const state = { pressed: false, readBackActivations: 0, readBackScans: 0, looks: 0 };
   globals.chrome = {
     storage: { session: { get: async () => ({ ppFilledHelperTab: { tabId: 5, entityId: '42' } }), set: async () => undefined, remove: async () => undefined } },
     tabs: { get: async () => ({ id: 5, url: helperUrl, status: 'complete' }), update: async (id: number) => ({ id, windowId: 2 }), remove: async () => undefined },
     windows: { update: async () => ({}) },
     scripting: { executeScript: async (options: any) => {
       if (options.func === readPpCopyFields) return [{ frameId: 0, result: { ok: true, reason: '' } }];
+      if (options.func === readPpPageVisibility) { state.looks++; return [{ frameId: 0, result: hidden ? 'hidden' : 'visible' }]; }
       if (options.func === placePpItemRows) return [{ frameId: 0, result: { total: 0, ordered: 0 } }];
       if (options.func === pressPpSave) { state.pressed = true; return [{ frameId: 0, result: { clicked: true, label: 'Save', reason: '' } }]; }
       if (options.func === readPpSaveOutcome) return [{ frameId: 0, result: { success: ['You saved the record.'], errors: [] } }];
       if (options.func === activatePpOptionsTab && state.pressed) state.readBackActivations++;
       if (options.func === scanCurrentPpDraft) {
         if (state.pressed) state.readBackScans++;
-        const listed = state.pressed && state.readBackActivations >= catalogueAfter;
+        const listed = state.pressed ? state.readBackActivations >= catalogueAfter : listedBeforePress;
         return [{ frameId: 0, result: { version: 1, status: 'ok', entityId: '42', providerEntityId: '42', routePath: '/x',
           general: { option_title: 'PP 430' }, locations, items: rows, warnings: [], ...(listed ? { catalogue: [{ id: '11', label: 'Laser Metal' }] } : {}) } }];
       }
@@ -476,4 +478,50 @@ test('a Save read-back whose technique list never shows is returned as read afte
   assert.equal(state.readBackActivations, 3, 'at most 3 times');
   assert.ok(state.readBackScans > 3, 'read until the deadline');
   assert.ok(elapsed >= 30_000, `bounded by the 30-second read-back deadline (${elapsed} ms)`);
+});
+
+// Reviewer (r12): a Run's Save is pressed only when the form read right before the press is exactly the plan.
+async function runSave(t: any, check: (form: any) => string, listedBeforePress = true, hidden = false) {
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: 1_900_000_000_000 });
+  const fake = savedChrome(1, listedBeforePress, hidden), seen: any[] = [];
+  try {
+    const pending = savePpForm('save-run', '42', 5, [], undefined, 'append', { ppCode: '430', confirm: true, check: form => { seen.push(form); return check(form); } }, true);
+    let done = false; void pending.then(() => { done = true; });
+    for (let i = 0; i < 400 && !done; i++) { for (let j = 0; j < 20; j++) await Promise.resolve(); t.mock.timers.tick(150); }
+    return { response: await pending, pressed: fake.state.pressed, seen, looks: fake.state.looks };
+  } finally { fake.restore(); }
+}
+test('Run Save: the form read right before the press is judged by the Run; exactly the plan is saved', async t => {
+  const { response, pressed, seen } = await runSave(t, () => '');
+  assert.deepEqual([response.status, pressed], ['saved', true]);
+  assert.equal(seen.length, 1, 'judged once, before the press');
+  assert.deepEqual(seen[0].catalogue, [{ id: '11', label: 'Laser Metal' }]);
+});
+test('Run Save: a form that differs from the plan right before the press is not saved; the form stays open', async t => {
+  const { response, pressed } = await runSave(t, () => 'The form does not hold exactly the planned options right before Save.');
+  assert.deepEqual([response.status, pressed, response.keptOpen, response.tabId], ['blocked', false, true, 5]);
+  assert.equal(response.reason, 'The form does not hold exactly the planned options right before Save. Save was not pressed.');
+});
+test('Run Save: a form read without its technique list right before the press is not judged and not saved', async t => {
+  const { response, pressed, seen } = await runSave(t, () => '', false);
+  assert.deepEqual([response.status, pressed, seen.length], ['blocked', false, 0]);
+  assert.match(response.reason, /technique list.*Save was not pressed\.$/);
+});
+
+test('Run Save: Save is never pressed in a hidden helper page; the form stays open', async t => {
+  const { response, pressed, looks } = await runSave(t, () => '', true, true);
+  assert.deepEqual([response.status, pressed, response.keptOpen, response.visibility], ['blocked', false, true, 'hidden']);
+  assert.match(response.reason, /Run window was hidden.*Save was not pressed\. Nothing was changed\.$/);
+  assert.ok(looks > 2, 'looked again for up to 10 s');
+});
+test('Run Save: a shown helper page is pressed, and the visibility goes with the answer', async t => {
+  const { response, pressed } = await runSave(t, () => '');
+  assert.deepEqual([response.status, pressed, response.visibility], ['saved', true, 'visible']);
+});
+
+// Review N1 (14 Dec): the page is shown first, so the form judged by the Run is the page as shown at the press.
+test('Run Save: a hidden helper page is never read and judged (checked before the form)', async t => {
+  let judged = 0;
+  const { response, pressed } = await runSave(t, () => { judged++; return ''; }, true, true);
+  assert.deepEqual([response.status, pressed, judged], ['blocked', false, 0]);
 });

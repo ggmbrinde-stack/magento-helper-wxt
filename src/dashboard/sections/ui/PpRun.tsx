@@ -28,7 +28,7 @@ export function PpRun({ enabled = PP_WRITES_ENABLED && PP_COPY_ENABLED }: { enab
   const [picked, setPicked] = useState<ReadonlySet<string>>(new Set());
   const [confirming, setConfirming] = useState(false), [confirmed, setConfirmed] = useState(false);
   const [run, setRun] = useState<PpBatchResponse | null>(null), [note, setNote] = useState('');
-  const stop = useRef(false), mounted = useRef(true), polling = useRef(false);
+  const stop = useRef(false), mounted = useRef(true), polling = useRef(false), shown = useRef(false);
   const stopped = (): boolean => stop.current || !mounted.current;
   // A reopened dashboard shows the Run that is going on (or the last one) and follows it.
   useEffect(() => {
@@ -43,15 +43,19 @@ export function PpRun({ enabled = PP_WRITES_ENABLED && PP_COPY_ENABLED }: { enab
   }, []);
 
   const running = run?.status === 'running', reading = !!phase;
+  shown.current = !!loaded;
   const list = loaded ? ppRunRows(loaded) : null;
   const chosen = list?.rows.filter(row => picked.has(row.pageId) && row.plan) ?? [];
   const over = chosen.length > PP_BATCH_CAP;
 
-  const read = async (): Promise<void> => {
+  // `after`: the Run that just ended, whose list on screen is out of date (its done PPs still showed as ready).
+  const read = async (after?: PpBatchResponse): Promise<void> => {
     stop.current = false;
-    setLoaded(null); setPicked(new Set()); setConfirming(false); setConfirmed(false); setError(''); setNote('');
+    setLoaded(null); setPicked(new Set()); setConfirming(false); setConfirmed(false); setError('');
+    if (!after) setNote('');
+    const last = after ?? run;
     // After a stopped or interrupted Run, the PPs it left are read first and ticked again (the half one shows as update only).
-    const left = new Set(run && (run.status === 'stopped' || run.status === 'interrupted') ? run.rows.filter(row => row.state !== 'done').map(row => row.sourceCode) : []);
+    const left = new Set(last && (last.status === 'stopped' || last.status === 'interrupted') ? last.rows.filter(row => row.state !== 'done').map(row => row.sourceCode) : []);
     const result = await loadPpMigration(text => { if (mounted.current) setPhase(text); }, stopped,
       left.size ? { pick: row => left.has(ppBusinessCode(row.code ?? '') ?? '') } : {});
     if (!mounted.current) return;
@@ -100,7 +104,8 @@ export function PpRun({ enabled = PP_WRITES_ENABLED && PP_COPY_ENABLED }: { enab
         if (!mounted.current) return;
         if (!isRun(reply) || reply.requestId !== requestId) { setNote('The Run status was lost (the extension restarted). Check the PPs in Magento, then read the list again.'); return; }
         setRun(reply);
-        if (reply.status !== 'running') return;
+        // The list on screen was read before the Run: read it again, so done PPs show as done.
+        if (reply.status !== 'running') { if (shown.current) void read(reply); return; }
       }
     } finally { polling.current = false; }
   };
@@ -113,6 +118,7 @@ export function PpRun({ enabled = PP_WRITES_ENABLED && PP_COPY_ENABLED }: { enab
       if (!isRun(reply)) { setNote('The Run gave no valid answer. Check Magento before running again.'); return; }
       setRun(reply); setNote(reply.rows.length ? '' : reply.reason);
       if (reply.status === 'running') { setPicked(new Set()); void poll(requestId); }
+      else if (reply.rows.length) void read(reply);
     } catch { setNote('The Run did not answer. Check Magento before running again.'); }
   };
   const askStop = async (): Promise<void> => {
@@ -144,6 +150,7 @@ export function PpRun({ enabled = PP_WRITES_ENABLED && PP_COPY_ENABLED }: { enab
         ? <>{`PP${row.sourceCode}: `}<strong>{`update only: PP${row.targetCode} already exists`}</strong>{` (record ${row.plan!.copied.recordId}). No copy. Change its options (${ppRunCounts(row.plan!)}) and save.`}</>
         : <>{`PP${row.sourceCode}: copy to new code `}<strong>{`PP${row.targetCode}`}</strong>{` (set ${row.plan!.copy.setName}, title ${row.plan!.copy.optionTitle}), change its options (${ppRunCounts(row.plan!)}) and save.`}</>}</li>)}</ol>
       <p>{`PP${chosen.map(row => row.sourceCode).join(', PP')} stay as they are. Nothing is undone or deleted. A PP that fails its first check is skipped; any failure after that stops the Run.`}</p>
+      <p><strong>{PP_RUN_KEEP_VISIBLE}</strong></p>
       <label class="db-pair"><input type="checkbox" checked={confirmed} onChange={event => setConfirmed(event.currentTarget.checked)} /> I checked this whole list.</label>
       <div class="db-actions">
         <button type="button" class="db-btn db-btn--primary" disabled={!confirmed} onClick={() => { void start(); }}>{`Run ${pps(chosen.length)} now`}</button>
@@ -154,6 +161,7 @@ export function PpRun({ enabled = PP_WRITES_ENABLED && PP_COPY_ENABLED }: { enab
 
     {run && run.rows.length ? <div class={run.status === 'done' && run.rows.every(row => row.state === 'done') ? 'db-note' : running ? 'db-note' : 'db-warn'} role={running ? 'status' : 'alert'}>
       <h3>{running ? 'Progress' : 'Result'}</h3>
+      {running ? <p><strong>{PP_RUN_KEEP_VISIBLE}</strong></p> : null}
       <p>{run.reason}</p>
       <div class="db-actions">
         {running ? <button type="button" class="db-btn" onClick={() => { void askStop(); }}>Stop after this PP</button>
@@ -177,6 +185,9 @@ export function PpRun({ enabled = PP_WRITES_ENABLED && PP_COPY_ENABLED }: { enab
     </> : null}
   </section>;
 }
+
+/** Chrome slows a hidden page: the Run writes nothing in a hidden helper page and stops instead. */
+const PP_RUN_KEEP_VISIBLE = 'Keep the Run window visible while it runs.';
 
 function RunRow({ row, picked, locked, onToggle, onRead }: { row: PpRunRow; picked: boolean; locked: boolean; onToggle: () => void; onRead: () => void }) {
   const head = `PP${row.sourceCode} -> ${row.targetCode ? `PP${row.targetCode}` : '?'}`;

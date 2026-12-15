@@ -6,6 +6,7 @@ import assert from 'node:assert/strict';
 import type { PpCopyPlan, PpListResponse } from '../src/core/messages';
 import type { PpListPage } from '../src/entrypoints/background/ppList';
 import { readPpListInPage } from '../src/entrypoints/background/ppList';
+import { ppSavedOptions } from '../src/entrypoints/background/ppCopyPlan';
 import { PP_COPY_BATCH_CAP, PP_COPY_OFF_REASON, PP_TITLE_CODE_PROBLEM, ppCopiedTo, ppCopyFinishCheck, ppCopyLeftoverSets, ppCopyBatchLost, ppCopyBatchPlan, ppCopyFromCode, ppCopyLeftovers, ppCopyMessageId, ppCopyNewRecord, ppCopyPlan, ppCopyPrefill, ppCopyReadBack, ppCopySamePlan, ppCopySetIds, ppTitleHasCode } from '../src/entrypoints/background/ppCopyPlan';
 import { copyPpBatch, finishPpCopy, openPpEditHelper, runPpCopy, ppCopyBatchSettled, ppCopyBatchStatus, ppCopyTiming, startPpCopyBatch } from '../src/entrypoints/background/ppCopy';
 import { ppRunWindow, setPpRunWindow } from '../src/entrypoints/background/ppRunLock';
@@ -16,7 +17,7 @@ import { fillPpCopyForm, fillPpSetForm, followPpListAction, goPpSetAdd, readPpCo
 import { pressPpSave, readPpSaveOutcome } from '../src/page/features/pp-scan/save';
 import { readPpReadiness } from '../src/page/features/pp-scan/readiness';
 import { handleUiMessage } from '../src/entrypoints/background/routers/ui';
-import { ADMIN, FAKE_KEY, listItem, listRead, respond } from './ppListFixture';
+import { ADMIN, FAKE_KEY, listItem, listRead, optionsJson, respond } from './ppListFixture';
 
 const okPage = (items: unknown[]): PpListPage => ({ status: 200, contentType: 'application/json', redirected: false, json: { items, totalRecords: items.length } });
 const TITLE = 'Caneca nova';
@@ -1675,4 +1676,29 @@ test('Run window: during a Run the helper tab opens in the Run\'s own window; a 
   assert.deepEqual(made.slice(1).map(props => props.windowId), [66, undefined], 'the closed window is dropped, the tab opens in the current window');
   assert.deepEqual(ppRunWindow(), {});
   assert.equal(calls.filter(call => call === 'create').length, 2);
+});
+
+// Live r15 (15 Dec): PP42 -> PP1008 (record 986). Item 0 has a blank name and initialize "true"; item 1 has no
+// initialize key, and Magento's Save of the copy added "initialize": "true" to it. Nothing else differed.
+const PP42_FACES = [{ record_id: '0', key_id: 'k1', name: 'Face 1', sort: '1', store_view: '0' }];
+const pp42Items = (savedByMagento: boolean) => [
+  { record_id: '0', parent: 'k1', name: '', name_option: '1', sort: '1', initialize: 'true' },
+  { record_id: '1', parent: 'k1', name: '11', name_option: '11', sort: '1', ...(savedByMagento ? { initialize: 'true' } : {}) },
+];
+test('read back (PP42): only the initialize key Magento\'s Save adds is equal; every other options difference still fails', () => {
+  const plan = planFor();
+  const src42 = { ...source(), options: optionsJson(PP42_FACES, pp42Items(false)) };
+  const srcRecord = listOf([src42]).records![0]!;
+  const saved = (items: unknown[]) => listItem(968, plan.setName, { attribute_set_id: ['1110'], option_title: plan.optionTitle, translations: LABELS, options: optionsJson(PP42_FACES, items) });
+  const failedFields = (items: unknown[], now: unknown = src42) =>
+    ppCopyReadBack(listOf([now, saved(items)]).records!, plan, '968', '1110', srcRecord).filter(check => !check.pass).map(check => check.field);
+  assert.deepEqual(failedFields(pp42Items(true)), [], 'the r15 copy passes');
+  const items = pp42Items(true);
+  assert.deepEqual(failedFields([items[0], { ...items[1], initialize: 'false' }]), ['Faces and techniques'], 'another initialize value');
+  assert.deepEqual(failedFields([items[0], { ...items[1], sort: '2' }]), ['Faces and techniques'], 'another field');
+  assert.deepEqual(failedFields([items[0], { ...items[1], name: '12' }]), ['Faces and techniques'], 'another name');
+  assert.deepEqual(failedFields([items[1]]), ['Faces and techniques'], 'a row lost');
+  // The source went through no Save: initialize appearing on it is still a change.
+  assert.deepEqual(failedFields(pp42Items(true), { ...src42, options: optionsJson(PP42_FACES, pp42Items(true)) }), ['Source record unchanged']);
+  assert.equal(ppSavedOptions('not json'), 'not json', 'text that is not JSON is compared as it is');
 });

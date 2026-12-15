@@ -1,10 +1,10 @@
 import test, { type TestContext } from 'node:test';
 import assert from 'node:assert/strict';
 import { runInNewContext } from 'node:vm';
-import { freshFormUrl, freshFormIssue, isNativePpReference, readFreshForm, cancelFreshForm, freshFormState, helperState, ppLaneFailure, ppApplyStatus, applyPpPlan, savePpForm, updatePpCopyForm, PP_WRITES_OFF_REASON, PP_FORM_NOT_LOADED, PP_NO_CATALOGUE_REASON } from '../src/entrypoints/background/ppFreshForm';
+import { PP_HIDDEN_REASON, ppRemoveBound, freshFormUrl, freshFormIssue, isNativePpReference, readFreshForm, cancelFreshForm, freshFormState, helperState, ppLaneFailure, ppApplyStatus, applyPpPlan, savePpForm, updatePpCopyForm, PP_WRITES_OFF_REASON, PP_FORM_NOT_LOADED, PP_NO_CATALOGUE_REASON } from '../src/entrypoints/background/ppFreshForm';
 import { PP_WRITES_ENABLED } from '../src/shared/flags';
 import { applyPpPlanRows, placePpItemRows } from '../src/page/features/pp-scan/apply';
-import { removePpItemRows } from '../src/page/features/pp-scan/remove';
+import { readPpPageVisibility, readPpRemoveProgress, removePpItemRows } from '../src/page/features/pp-scan/remove';
 import { pressPpSave } from '../src/page/features/pp-scan/save';
 import { activatePpOptionsTab, scanCurrentPpDraft } from '../src/page/features/pp-scan/page';
 import { ppTabSelectionToken } from '../src/entrypoints/background/ppPreview';
@@ -26,14 +26,14 @@ async function settle<T>(t: TestContext, promise: Promise<T>): Promise<T> {
 }
 
 function fixture(t: TestContext, config: { scenario?: string; removeFail?: boolean; createWait?: Promise<any>; injectionWait?: Promise<any>; queryWait?: Promise<any>; referenceWait?: Promise<any>; providerReadyAfterMs?: number; fieldsAfterMs?: number;
-  catalogue?: Array<{ id: string; label: string }>; catalogueAfter?: number } = {}) {
+  catalogue?: Array<{ id: string; label: string }>; catalogueAfter?: number; removeResult?: unknown; removeWait?: Promise<any>; progressResult?: unknown; hiddenLooks?: number } = {}) {
   t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: 1_900_000_000_000 });
   const started = Date.now();
   const previous = globals.chrome, removedListeners = new Set<(id: number) => void>();
   const focus: string[] = [], fieldReads: number[] = [];
   let helperGone = false, activations = 0;
   const created: any[] = [], removed: number[] = [], injected: any[] = [], probes: any[] = [], queries: any[] = [], sourceGets: number[] = [], extractionAt: number[] = [];
-  let gets = 0, loaderCalls = 0;
+  let gets = 0, loaderCalls = 0, looks = 0;
   const nativeData: any = { attributesetcustomoptions_id: '966', attribute_set_id: '479', general: { option_title: 'Fresh native form', attribute_set_id: ['479'] },
     options: { sub_options: { sub_options: [] }, sub_options_items: { sub_options_items: [] } } };
   if (config.scenario === 'identity') nativeData.attributesetcustomoptions_id = '49';
@@ -77,8 +77,13 @@ function fixture(t: TestContext, config: { scenario?: string; removeFail?: boole
         if (props?.url !== undefined || props?.active !== true) throw new Error('No tab navigation');
         focus.push('tab ' + id); return { id, windowId: 9 };
       } },
-    windows: { update: async (id: number, props: any) => { assert.deepEqual(props, { focused: true }); focus.push('window ' + id); return {}; } },
+    windows: { update: async (id: number, props: any) => {
+      // The Run's window comes back maximized and focused when its helper page is hidden.
+      if (props?.state !== undefined) { assert.deepEqual(props, { state: 'maximized', focused: true }); focus.push('restore ' + id); return {}; }
+      assert.deepEqual(props, { focused: true }); focus.push('window ' + id); return {}; } },
     scripting: { executeScript: async (options: any) => {
+      // The helper page is hidden for its first `hiddenLooks` reads (Infinity: it never comes back).
+      if (options.func === readPpPageVisibility) { looks++; return [{ frameId: 0, result: looks <= (config.hiddenLooks ?? 0) ? 'hidden' : 'visible' }]; }
       // The form title and Attribute Set: built late (fieldsAfterMs) or never (Infinity).
       if (options.func === readPpCopyFields) {
         fieldReads.push(Date.now() - started); focus.push('fields');
@@ -95,6 +100,9 @@ function fixture(t: TestContext, config: { scenario?: string; removeFail?: boole
       if (!probe && config.scenario === 'no-result') return [{ frameId: 0 }];
       if (!probe && config.scenario === 'invalid-result') return [{ frameId: 0, result: { unexpected: 'SYNTHETIC_PRIVATE/key/secret' } }];
       if (!probe && config.scenario === 'scan-throws') throw new Error('SYNTHETIC_PRIVATE/key/secret');
+      if (options.func === removePpItemRows && config.removeWait) return config.removeWait;
+      if (options.func === readPpRemoveProgress && config.progressResult) return [{ frameId: 0, result: config.progressResult }];
+      if (options.func === removePpItemRows && config.removeResult) return [{ frameId: 0, result: config.removeResult }];
       const result = runInNewContext('(' + options.func.toString() + ')(...args)', { args: options.args ?? [], document: { readyState: 'complete' }, window: { location: { pathname: new URL(full).pathname }, require: requireFn } });
       if (probe) result.extraUrl = 'SYNTHETIC_PRIVATE/key/secret';
       if (options.func === scanCurrentPpDraft && config.catalogue && activations >= (config.catalogueAfter ?? 1)) result.catalogue = config.catalogue;
@@ -103,7 +111,7 @@ function fixture(t: TestContext, config: { scenario?: string; removeFail?: boole
         result }];
     } } };
   t.after(() => { globals.chrome = previous; });
-  return { closeHelper: () => { helperGone = true; }, focus, fieldReads, config, created, removed, injected, probes, extractionAt, queries, sourceGets, nativeData, elapsed: () => Date.now() - started, loaderCalls: () => loaderCalls, manualClose: () => { for (const fn of [...removedListeners]) fn(77); }, listeners: removedListeners };
+  return { closeHelper: () => { helperGone = true; }, focus, fieldReads, config, created, removed, injected, probes, extractionAt, queries, sourceGets, nativeData, elapsed: () => Date.now() - started, loaderCalls: () => loaderCalls, looks: () => looks, manualClose: () => { for (const fn of [...removedListeners]) fn(77); }, listeners: removedListeners };
 }
 
 test('fresh target accepts only a configured allowed HTTPS admin base and exact positive entity', () => {
@@ -438,6 +446,83 @@ test('Run update: the form is planned only once its technique list is there, eve
   assert.deepEqual(seen, [[false, catalogue]], 'checked once, with the technique list');
   assert.equal(f.injected.filter(options => options.func === activatePpOptionsTab).length, 2);
   assert.equal(f.injected.some(options => rowWriters.has(options.func)), false);
+});
+
+// Live r12 (PP49 -> PP1005): "Not every row could be removed" named no row. The reason now names each one.
+test('Run update: every row that stayed is named with its face, catalogue id and grid row, then the reasons; nothing is added or saved', async t => {
+  const catalogue = [{ id: '1', label: 'Tampografia 1 Cor' }];
+  const row = (face: string, catalogueId: string, outcome: string, reason: string, at?: number) => ({ face, technique: 'T', catalogueId, outcome, reason, row: at,
+    settleMs: 1_000, proofMs: outcome === 'removed' ? 200 : 3_400, ...(outcome === 'removed' ? { proof: 'list' } : {}) });
+  const f = fixture(t, { catalogue, removeResult: { reason: '1 removed, 3 failed, 1 skipped.', results: [
+    row('Frente', '75', 'removed', 'Removed from the form, not saved.', 0), row('Costas', '77', 'skipped', 'That row is not in this form.'),
+    row('Costas', '78', 'failed', 'Magento did not remove the row.', 30), row('Manga Esquerda', '72', 'failed', 'Magento did not remove the row.', 45),
+    row('Manga Direita', '111', 'failed', 'x', 52)] } });
+  withItem(f);
+  const remove = Array.from({ length: 5 }, () => applyRows[0]!);
+  const answer = await settle(t, updatePpCopyForm('run-u6', 77, '966', '49', applyRows, remove, () => '', true));
+  assert.equal(answer.reason, 'Not every row could be removed from the form (1 removed, 4 of 5 stayed: Costas #77 (not found), Costas #78 row 31, ' +
+    'Manga Esquerda #72 row 46, Manga Direita #111 row 53. That row is not in this form. Magento did not remove the row. ' +
+    'Per row: wait for the grid 1000 ms, proof 2760 ms on average.). Nothing was saved.');
+  // The run log gets every planned row: outcome, grid row, times and proof.
+  assert.deepEqual(answer.removal?.rows[0], { face: 'Frente', catalogueId: '75', outcome: 'removed', row: 0, settleMs: 1_000, proofMs: 200, proof: 'list', reason: undefined });
+  assert.deepEqual([answer.removal?.planned, answer.removal?.removed, answer.removal?.rows.length, answer.removal?.rows[2]?.reason], [5, 1, 5, 'Magento did not remove the row.']);
+  assert.equal(f.injected.some(options => options.func === applyPpPlanRows), false, 'nothing is added after a failed removal');
+});
+
+// Reviewer R1 (r12): 36 rows at up to 2.5 s each could pass a fixed 90 s limit; the limit grows with the rows.
+test('Run update: the remove time limit grows with the planned rows, capped at 5 minutes; the page gets 10 s less', async t => {
+  assert.deepEqual([0, 1, 10, 36, 60, 100].map(ppRemoveBound), [20_000, 25_000, 70_000, 200_000, 300_000, 300_000]);
+  const f = fixture(t, { catalogue: [{ id: '1', label: 'Tampografia 1 Cor' }], removeResult: { reason: '', results: [] } });
+  withItem(f);
+  await settle(t, updatePpCopyForm('run-u8', 77, '966', '49', applyRows, [applyRows[0]!, applyRows[0]!], () => '', true));
+  assert.deepEqual(f.injected.find(options => options.func === removePpItemRows)?.args?.[2], 20_000, 'the page stops 10 s before the 30 s limit');
+});
+test('Run update: a removal still running at its limit fails clearly; nothing is added', async t => {
+  const f = fixture(t, { catalogue: [{ id: '1', label: 'Tampografia 1 Cor' }], removeWait: new Promise(() => undefined) });
+  withItem(f);
+  const began = f.elapsed();
+  const answer = await settle(t, updatePpCopyForm('run-u7', 77, '966', '49', applyRows, [applyRows[0]!], () => '', true));
+  assert.deepEqual([answer.ok, answer.reason], [false, 'The form change did not finish in time (the page\'s rows could not be read). Nothing was saved.']);
+  assert.equal(f.injected.filter(options => options.func === readPpRemoveProgress).length, 1, 'the page\'s rows so far were asked for');
+  assert.ok(f.elapsed() - began >= 25_000, `waited the limit for 1 row (${f.elapsed() - began} ms)`);
+  assert.equal(f.injected.some(options => options.func === applyPpPlanRows), false);
+});
+
+// Live r14: the step timed out and the log got no row. The page's rows so far are read and go into the answer.
+test('Run update: a removal cut off by its limit still answers with the rows done so far, named, timed and ready for the log', async t => {
+  const result = (catalogueId: string, outcome: string, reason: string, row?: number) => ({ face: 'Face 1', technique: 'T', catalogueId, outcome, reason, row,
+    settleMs: 500, ...(outcome === 'removed' ? { proofMs: 300, proof: 'list' } : {}) });
+  const f = fixture(t, { catalogue: [{ id: '1', label: 'Tampografia 1 Cor' }], removeWait: new Promise(() => undefined), progressResult: { reason: 'Read while running.', results: [
+    result('76', 'removed', 'Removed from the form, not saved.', 1), result('77', 'failed', 'Not attempted.', 1), result('79', 'failed', 'Not attempted.')] } });
+  withItem(f);
+  const answer = await settle(t, updatePpCopyForm('run-u9', 77, '966', '41', applyRows, [applyRows[0]!, applyRows[0]!, applyRows[0]!], () => '', true));
+  assert.equal(answer.reason, 'The form change did not finish in time (1 removed, 2 of 3 stayed: Face 1 #77 row 2, Face 1 #79 (not found). Not attempted. ' +
+    'Per row: wait for the grid 500 ms, proof 100 ms on average.). Nothing was saved.');
+  assert.deepEqual([answer.removal?.planned, answer.removal?.removed, answer.removal?.rows.map(row => [row.catalogueId, row.outcome, row.row])],
+    [3, 1, [['76', 'removed', 1], ['77', 'failed', 1], ['79', 'failed', undefined]]]);
+  assert.equal(f.injected.some(options => options.func === applyPpPlanRows), false, 'nothing is added');
+});
+
+// Design review (14 Dec): Chrome runs a hidden page's timers about once a second. The Run writes nothing in one.
+test('Run update: a hidden helper page is brought back first (tab, window restored); one that stays hidden is not touched', async t => {
+  const catalogue = [{ id: '1', label: 'Tampografia 1 Cor' }];
+  const back = fixture(t, { catalogue, removeResult: { reason: '', results: [{ face: '1 Face', technique: 'T', catalogueId: '11', outcome: 'removed', reason: '' }] }, hiddenLooks: 2 });
+  withItem(back);
+  // The form check after the change refuses, so no filled form is left for the tests after this one.
+  const answer = await settle(t, updatePpCopyForm('run-v1', 77, '966', '41', [], [applyRows[0]!], (_form, after) => after ? 'Stop here.' : '', true));
+  assert.deepEqual([answer.reason, answer.page?.visibility], ['Stop here. Nothing was saved.', 'restored']);
+  assert.ok(back.focus.includes('tab 77') && back.focus.includes('restore 9'), back.focus.join(','));
+  assert.equal(back.looks(), 3, 'hidden twice, then shown');
+  assert.ok(back.injected.some(options => options.func === removePpItemRows), 'then the removal ran');
+});
+test('Run update: a helper page still hidden after 10 s stops the step before any write', async t => {
+  const f = fixture(t, { catalogue: [{ id: '1', label: 'Tampografia 1 Cor' }], removeResult: { reason: '', results: [] }, hiddenLooks: Infinity });
+  withItem(f);
+  const began = f.elapsed();
+  const answer = await settle(t, updatePpCopyForm('run-v2', 77, '966', '41', applyRows, [applyRows[0]!], () => '', true));
+  assert.deepEqual([answer.ok, answer.reason, answer.page?.visibility], [false, `${PP_HIDDEN_REASON} Nothing was changed.`, 'hidden']);
+  assert.ok(f.elapsed() - began >= 10_000, 'waited up to 10 s for it');
+  assert.equal(f.injected.some(options => rowWriters.has(options.func)), false, 'nothing was removed or added');
 });
 
 // The PP Apply/Save lane is switched off for this release. With the switch off the handler answers

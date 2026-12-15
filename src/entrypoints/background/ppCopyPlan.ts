@@ -185,6 +185,19 @@ export function ppCopyNewRecord(before: readonly string[], after: readonly PpLis
 }
 
 /** Field by field, the saved copy against the plan, and the source record left as it was. */
+/**
+ * The options as Magento's own Save leaves them: its Save adds "initialize": "true" to an option row that had no
+ * such key (live r15, PP42 -> record 986). Only that key, with that value, is set aside; every other difference stays.
+ * Options that are not JSON are compared as they are.
+ */
+export function ppSavedOptions(options: string): string {
+  const drop = (value: unknown): unknown => Array.isArray(value) ? value.map(drop)
+    : value && typeof value === 'object' ? Object.fromEntries(Object.entries(value)
+      .filter(([key, item]) => !(key === 'initialize' && (item === 'true' || item === true))).map(([key, item]) => [key, drop(item)]))
+    : value;
+  try { return JSON.stringify(drop(JSON.parse(options))); } catch { return options; }
+}
+
 export function ppCopyReadBack(after: readonly PpListRecord[], plan: PpCopyPlan, recordId: string, setId: string,
   source: PpListRecord, before?: readonly string[]): PpCopyCheck[] {
   const copy = after.find(record => record.entityId === recordId);
@@ -196,7 +209,8 @@ export function ppCopyReadBack(after: readonly PpListRecord[], plan: PpCopyPlan,
     check('Attribute set id', setId, ppCopySetIds(copy?.fields.attribute_set_id).join(', ')),
     check('Title (PT)', plan.optionTitle, text(copy?.fields.option_title)),
     check('Translations (kept from the source)', JSON.stringify(source.fields.translations ?? null), JSON.stringify(copy?.fields.translations ?? null)),
-    check('Faces and techniques', source.options ?? '', copy?.options ?? ''),
+    // The copy went through Magento's Save; the source did not, so its own check below stays strict.
+    check('Faces and techniques', ppSavedOptions(source.options ?? ''), ppSavedOptions(copy?.options ?? '')),
     check('Source record unchanged', JSON.stringify([source.label, source.fields, source.options]),
       now ? JSON.stringify([now.label, now.fields, now.options]) : '(missing)'),
     // With the ids from before Duplicate: the copy must be the only new record (no Duplicate went twice).

@@ -26,10 +26,14 @@ export function ppBatchRows(page: { pageId: string; code: string; name: string }
     plan.rows.filter(row => row.action === 'review').map(row => `${row.face}: "${row.technique}" (${row.note})`).join('; ') + '.');
   if (plan.rows.some(row => !/^[1-9]\d{0,15}$/.test(row.catalogueId))) return none('An option has no Magento catalogue id.');
   const row = (item: PpApplyPlanRow): PpApplyPlanRow => ({ face: item.face, magentoFace: item.magentoFace, technique: item.technique, catalogueId: item.catalogueId });
+  // A Magento row is removed by its face and catalogue id only (its name may be blank, as in PP42); one with no id is never guessed.
+  const unclaimed = ppUnclaimedRows(plan.rows, ppOptionRows(form));
+  const unknown = unclaimed.filter(option => !/^[1-9]\d{0,15}$/.test(option.catalogueId));
+  if (unknown.length) return none(`${unknown.length} Magento option(s) to remove have no catalogue id, so they cannot be identified: ${unknown.map(option => `${option.face} row ${option.position + 1}`).join(', ')}. Check them by hand.`);
   return {
     keep: plan.rows.filter(item => item.action === 'present').map(row),
     add: plan.rows.filter(item => item.action === 'add').map(row),
-    remove: ppUnclaimedRows(plan.rows, ppOptionRows(form)).map(option =>
+    remove: unclaimed.map(option =>
       ({ face: option.face, magentoFace: option.face, technique: option.label || option.catalogueId, catalogueId: option.catalogueId })),
     problem: '',
   };
@@ -85,6 +89,19 @@ export function ppCopiedProblem(records: readonly PpListRecord[], plan: PpCopyPl
   if (others.length) return `Set ${sets[0]} also holds record ${others.map(record => record.entityId).join(', ')}.`;
   if (options === 'source' && ppOptionKeys(copyForm) !== ppOptionKeys(sourceForm)) return `The options of PP${plan.targetCode} are no longer the options of PP${plan.sourceCode}: someone changed them. Check it by hand.`;
   return '';
+}
+
+/**
+ * A short look at where two long values first differ (the options are one long JSON text): up to 160 characters
+ * each, from shortly before the first difference. Short values are kept whole.
+ */
+export function ppShortDiff(expected: string, actual: string, size = 160): { expected: string; actual: string } {
+  if (expected.length <= size && actual.length <= size) return { expected, actual };
+  let at = 0;
+  while (at < expected.length && at < actual.length && expected[at] === actual[at]) at++;
+  const from = Math.max(0, at - 40);
+  const cut = (value: string): string => (from ? '...' : '') + value.slice(from, from + size) + (value.length > from + size ? '...' : '');
+  return { expected: cut(expected), actual: cut(actual) };
 }
 
 /** What the proof checks and what it cannot see, written into every Run log. */
