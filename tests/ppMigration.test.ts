@@ -191,7 +191,7 @@ test('migration card: empty until clicked, then the counts, read times, ready ro
   assert.match(ui.text(), /2 Validado · 1 ready · 1 not ready/);
   assert.match(ui.root.querySelector('details')!.textContent, /Open points: 1/, 'the reasons are folded under the counts');
   assert.equal(ui.root.querySelectorAll('.db-warn').length, 0, 'nothing is wrong, so no warning');
-  assert.match(ui.text(), /Notion read at .* · Magento read at .*\(bestofgifts\.pt\)/);
+  assert.match(ui.text(), /Notion read at .* · Magento admin read at .*\(bestofgifts\.pt\)/);
   const rows = [...ui.root.querySelectorAll('tbody tr')].map((row: any) => row.textContent as string);
   assert.equal(rows.length, 2);
   assert.match(rows[0]!, /PP30.*Open points1 open point.*Confirmar A4.*Record 702/);

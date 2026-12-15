@@ -1,4 +1,4 @@
-import type { PpFreshFormResponse, PpFreshFormState, PpFreshReadiness, PpReadinessCheckpoint, ScanPpDraftResponse, PpReferenceSource, PpGridCoverage, PpSourceSelection, PpConnectionResponse, PpConnectionTab, ApplyPpPlanResponse, PpApplyPlanRow, PpApplyPlanResult, SavePpFormResponse, PpSortCapture, PpRemovalLog, PpPageState } from '../../core/messages';
+import type { PpFreshFormResponse, PpFreshFormState, PpFreshReadiness, PpReadinessCheckpoint, ScanPpDraftResponse, PpReferenceSource, PpGridCoverage, PpSourceSelection, PpConnectionResponse, PpConnectionTab, ApplyPpPlanResponse, PpApplyPlanRow, PpApplyPlanResult, SavePpFormResponse, PpSortCapture, PpRemovalLog, PpAdditionLog, PpPageState } from '../../core/messages';
 import { activatePpOptionsTab, scanCurrentPpDraft, ppRoutePathFromUrl, ppEntityIdFromUrl } from '../../page/features/pp-scan/page';
 import { applyPpPlanRows, placePpItemRows, ppSaveSortBlock, ppSaveVerification, type PpOrderDiagnostics, type PpPlacementReport } from '../../page/features/pp-scan/apply';
 import { readPpPageVisibility, readPpRemoveProgress, removePpItemRows } from '../../page/features/pp-scan/remove';
@@ -980,10 +980,11 @@ async function readStoredPp(tabId: number, url: string, entityId: string): Promi
  */
 export async function updatePpCopyForm(requestId: string, tabId: number, entityId: string, ppCode: string,
   add: PpApplyPlanRow[], remove: PpApplyPlanRow[], check: (form: ScanPpDraftResponse, after: boolean) => string,
-  writesEnabled: boolean = PP_WRITES_ENABLED): Promise<{ ok: boolean; reason: string; removal?: PpRemovalLog; page?: PpPageState }> {
-  let removal: PpRemovalLog | undefined, page: PpPageState | undefined;
-  const extra = (): { removal?: PpRemovalLog; page?: PpPageState } => ({ ...(removal ? { removal } : {}), ...(page || removal?.timers ? { page: { ...page, ...removal?.timers } } : {}) });
-  const fail = (reason: string): { ok: boolean; reason: string; removal?: PpRemovalLog; page?: PpPageState } => ({ ok: false, reason, ...extra() });
+  writesEnabled: boolean = PP_WRITES_ENABLED): Promise<{ ok: boolean; reason: string; removal?: PpRemovalLog; addition?: PpAdditionLog; page?: PpPageState }> {
+  let removal: PpRemovalLog | undefined, addition: PpAdditionLog | undefined, page: PpPageState | undefined;
+  const extra = (): { removal?: PpRemovalLog; addition?: PpAdditionLog; page?: PpPageState } => ({ ...(removal ? { removal } : {}), ...(addition ? { addition } : {}),
+    ...(page || removal?.timers ? { page: { ...page, ...removal?.timers } } : {}) });
+  const fail = (reason: string): { ok: boolean; reason: string; removal?: PpRemovalLog; addition?: PpAdditionLog; page?: PpPageState } => ({ ok: false, reason, ...extra() });
   // The lane switch comes first, as in Apply and Save.
   if (writesEnabled !== true) return fail(PP_WRITES_OFF_REASON);
   if (protectedPpRequest(ppCode, entityId)) return fail(protectedPpRequest(ppCode, entityId)!);
@@ -1064,10 +1065,18 @@ export async function updatePpCopyForm(requestId: string, tabId: number, entityI
       removal = log(removed?.result, Date.now() - started);
       if (!all(removed?.result, 'removed', remove.length)) return fail(`Not every row could be removed from the form${notDone(removed?.result, 'removed', remove.length)}. Nothing was saved.`);
     }
+    // Live r17: every add row goes into the log with the page's own reason, and a failure names the rows.
+    const addRows: Array<Record<string, unknown>> = [], addStarted = Date.now();
     for (let at = 0; at < add.length; at += 3) {
       const [added] = await bounded(chrome.scripting.executeScript({ target: { tabId, frameIds: [0] }, world: 'MAIN',
         func: applyPpPlanRows, args: [add.slice(at, at + 3), ppCode] }) as Promise<chrome.scripting.InjectionResult<unknown>[]>, 90_000, job);
-      if (!all(added?.result, 'added', add.slice(at, at + 3).length)) return fail('Not every row could be added to the form. Nothing was saved.');
+      const results = added?.result && typeof added.result === 'object' ? (added.result as { results?: unknown }).results : undefined;
+      if (Array.isArray(results)) addRows.push(...results as Array<Record<string, unknown>>);
+      addition = ppAdditionLog(addRows, add.length, Date.now() - addStarted);
+      if (!all(added?.result, 'added', add.slice(at, at + 3).length)) {
+        const said = (added?.result as { reason?: unknown } | undefined)?.reason;
+        return fail(`Not every row could be added to the form${ppAddNotDone(Array.isArray(results) ? addRows : null, add.length, typeof said === 'string' ? said : '')}. Nothing was saved.`);
+      }
     }
     if (add.length) {
       const [placed] = await bounded(chrome.scripting.executeScript({ target: { tabId, frameIds: [0] }, world: 'MAIN',
@@ -1096,6 +1105,24 @@ export async function updatePpCopyForm(requestId: string, tabId: number, entityI
  * its wait for the grid, its press and its proof: live r13 measured about 3.8 s a row on PP49 (60 records).
  * 20 s + 5 s a row, capped at 5 minutes; the page itself stops starting rows 10 s before it.
  */
+/** The add rows the page answered, for the run log; times rounded to whole milliseconds. */
+export function ppAdditionLog(results: ReadonlyArray<Record<string, unknown>>, planned: number, ms: number): PpAdditionLog {
+  const num = (value: unknown): number | undefined => typeof value === 'number' && Number.isFinite(value) ? Math.round(value) : undefined;
+  const rows = results.map(result => ({ face: String(result.face ?? ''), catalogueId: String(result.catalogueId ?? ''), technique: String(result.technique ?? '').slice(0, 120),
+    outcome: String(result.outcome ?? ''), row: num(result.row), settleMs: num(result.settleMs), ms: num(result.ms),
+    reason: result.outcome === 'added' ? undefined : String(result.reason ?? '').slice(0, 300) }));
+  return { planned, added: rows.filter(row => row.outcome === 'added').length, ms: Math.round(ms), rows };
+}
+/** The add rows that were not added, each named, then the first reasons the page gave. */
+export function ppAddNotDone(results: ReadonlyArray<Record<string, unknown>> | null, planned: number, pageReason = ''): string {
+  if (!results) return ` (the page gave no answer${pageReason ? `: ${pageReason.slice(0, 160)}` : ''})`;
+  const left = results.filter(result => result.outcome !== 'added');
+  const named = left.map(result => `${String(result.face ?? '')} #${String(result.catalogueId ?? '')} "${String(result.technique ?? '').slice(0, 60)}"`);
+  const reasons = [...new Set(left.map(result => String(result.reason ?? '').slice(0, 160)))].slice(0, 2);
+  const added = results.length - left.length;
+  return ` (${added} added, ${planned - added} of ${planned} not added: ${named.join(', ')}${results.length < planned ? `, ${planned - results.length} not sent` : ''}. ${reasons.join(' ')})`;
+}
+
 export const PP_HIDDEN_REASON = 'The Run window was hidden and did not come back within 10 seconds, so the helper page was not used.';
 /**
  * Whether the helper page is shown. A hidden one is brought back once (its tab active, its window restored and

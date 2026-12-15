@@ -143,7 +143,7 @@ export function PpRun({ enabled = PP_WRITES_ENABLED && PP_COPY_ENABLED }: { enab
 
     {confirming && chosen.length && !over ? <div class="db-warn" role="alert">
       <h3>Confirm the Run</h3>
-      <p>{`In this order, on ${loaded?.magento?.host ?? 'the admin host'}:`}</p>
+      <p>{`In this order, in the Magento admin${loaded?.magento?.host ? ` (${loaded.magento.host})` : ''}:`}</p>
       <ol>{chosen.map(row => <li key={row.pageId}>{row.plan!.checkOnly
         ? <>{`PP${row.sourceCode}: `}<strong>{`check only: PP${row.targetCode}`}</strong>{` (record ${row.plan!.copied!.recordId}) already has the New options. It is read and checked; nothing is written.`}</>
         : row.plan!.copied

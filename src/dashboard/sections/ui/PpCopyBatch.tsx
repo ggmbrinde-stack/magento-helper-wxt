@@ -216,7 +216,7 @@ export function PpCopyBatch({ ticked, onPreview, incoming, onReceived, enabled =
 
     {plans && !batch ? <div>
       <h3>4. Confirm and copy</h3>
-      <p class="db-note">From the Magento list on {list?.host ?? 'the admin host'}, in this order:</p>
+      <p class="db-note">From the Magento admin list{list?.host ? ` (${list.host})` : ''}, in this order:</p>
       <ol>{plans.map((plan, i) => <li key={`${i}-${plan.sourceCode}`}>PP{plan.sourceCode} to <strong>PP{plan.targetCode}</strong>: set <strong>{plan.setName}</strong> (Based On {plan.baseSetId}), copy of record {plan.sourceRecordId}, title <strong>{plan.optionTitle}</strong>.</li>)}</ol>
       <label class="db-pair"><input type="checkbox" checked={confirmed} disabled={busy || !enabled} onChange={event => setConfirmed(event.currentTarget.checked)} /> I checked this whole list.</label>
       <div class="db-actions"><button type="button" class="db-btn db-btn--primary" disabled={!enabled || !confirmed || busy} onClick={() => void copy()}>{`Copy ${pps(plans.length)}`}</button></div>

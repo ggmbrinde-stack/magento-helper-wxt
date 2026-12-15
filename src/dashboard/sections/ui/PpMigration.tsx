@@ -84,7 +84,7 @@ function MigrationResult({ loaded, busy, readOne, send }: { loaded: Loaded; busy
       <details class="db-disclosure">
         <summary>{`${list.validado} Validado · ${list.ready} ready · ${list.validado - list.ready - list.unread} not ready${list.unread ? ` · ${list.unread} not read yet` : ''}`}</summary>
         {list.notReady.length ? <ul class="db-hint">{list.notReady.map(item => <li key={item.reason}>{`${item.reason}: ${item.count}`}</li>)}</ul> : null}
-        <p class="db-hint">{`Notion read at ${time(loaded.notionAt)} (${loaded.read} page(s) read, ${loaded.cached} unchanged)`}{magento ? ` · Magento read at ${time(magento.readAt)}${magento.host ? ` (${magento.host})` : ''}` : ''}</p>
+        <p class="db-hint">{`Notion read at ${time(loaded.notionAt)} (${loaded.read} page(s) read, ${loaded.cached} unchanged)`}{magento ? ` · Magento admin read at ${time(magento.readAt)}${magento.host ? ` (${magento.host})` : ''}` : ''}</p>
         <p class="db-hint">Nothing is written to Magento or Notion. Codes go to ready PPs with one Magento record.</p>
       </details>
       {magento ? null : <p class="db-warn">{`Magento not read: ${loaded.magentoReason}`}</p>}

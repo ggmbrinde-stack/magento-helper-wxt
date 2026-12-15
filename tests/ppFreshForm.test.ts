@@ -26,7 +26,7 @@ async function settle<T>(t: TestContext, promise: Promise<T>): Promise<T> {
 }
 
 function fixture(t: TestContext, config: { scenario?: string; removeFail?: boolean; createWait?: Promise<any>; injectionWait?: Promise<any>; queryWait?: Promise<any>; referenceWait?: Promise<any>; providerReadyAfterMs?: number; fieldsAfterMs?: number;
-  catalogue?: Array<{ id: string; label: string }>; catalogueAfter?: number; removeResult?: unknown; removeWait?: Promise<any>; progressResult?: unknown; hiddenLooks?: number } = {}) {
+  catalogue?: Array<{ id: string; label: string }>; catalogueAfter?: number; removeResult?: unknown; removeWait?: Promise<any>; progressResult?: unknown; hiddenLooks?: number; addResult?: unknown } = {}) {
   t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: 1_900_000_000_000 });
   const started = Date.now();
   const previous = globals.chrome, removedListeners = new Set<(id: number) => void>();
@@ -103,6 +103,7 @@ function fixture(t: TestContext, config: { scenario?: string; removeFail?: boole
       if (options.func === removePpItemRows && config.removeWait) return config.removeWait;
       if (options.func === readPpRemoveProgress && config.progressResult) return [{ frameId: 0, result: config.progressResult }];
       if (options.func === removePpItemRows && config.removeResult) return [{ frameId: 0, result: config.removeResult }];
+      if (options.func === applyPpPlanRows && config.addResult) return [{ frameId: 0, result: config.addResult }];
       const result = runInNewContext('(' + options.func.toString() + ')(...args)', { args: options.args ?? [], document: { readyState: 'complete' }, window: { location: { pathname: new URL(full).pathname }, require: requireFn } });
       if (probe) result.extraUrl = 'SYNTHETIC_PRIVATE/key/secret';
       if (options.func === scanCurrentPpDraft && config.catalogue && activations >= (config.catalogueAfter ?? 1)) result.catalogue = config.catalogue;
@@ -467,6 +468,29 @@ test('Run update: every row that stayed is named with its face, catalogue id and
   assert.deepEqual(answer.removal?.rows[0], { face: 'Frente', catalogueId: '75', outcome: 'removed', row: 0, settleMs: 1_000, proofMs: 200, proof: 'list', reason: undefined });
   assert.deepEqual([answer.removal?.planned, answer.removal?.removed, answer.removal?.rows.length, answer.removal?.rows[2]?.reason], [5, 1, 5, 'Magento did not remove the row.']);
   assert.equal(f.injected.some(options => options.func === applyPpPlanRows), false, 'nothing is added after a failed removal');
+});
+
+// Live r17 (PP63): "Not every row could be added" named no row. Each add row is named with the page's reason and logged.
+test('Run update: an add that fails names the row and the page\'s reason, and every add row goes into the log; nothing is saved', async t => {
+  const catalogue = [{ id: '1', label: 'Tampografia 1 Cor' }];
+  const co2 = (face: string) => ({ face, magentoFace: face, technique: 'Laser CO2 (Madeira) - Ate 7 cm2', catalogueId: '77' });
+  const f = fixture(t, { catalogue, removeResult: { reason: '', results: [] }, addResult: { reason: '1 added, 1 failed, 0 skipped.', results: [
+    { ...co2('Face 1'), outcome: 'added', reason: 'Added to the form, not saved.', row: 16, settleMs: 800, ms: 2_100 },
+    { ...co2('Face 2'), outcome: 'failed', reason: 'Magento did not add an item row.', settleMs: 300, ms: 3_400 }] } });
+  withItem(f);
+  const answer = await settle(t, updatePpCopyForm('run-a1', 77, '966', '63', [co2('Face 1'), co2('Face 2')], [], () => '', true));
+  assert.equal(answer.reason, 'Not every row could be added to the form (1 added, 1 of 2 not added: Face 2 #77 "Laser CO2 (Madeira) - Ate 7 cm2". '
+    + 'Magento did not add an item row.). Nothing was saved.');
+  assert.deepEqual([answer.addition?.planned, answer.addition?.added], [2, 1]);
+  assert.deepEqual(answer.addition?.rows, [
+    { face: 'Face 1', catalogueId: '77', technique: 'Laser CO2 (Madeira) - Ate 7 cm2', outcome: 'added', row: 16, settleMs: 800, ms: 2_100, reason: undefined },
+    { face: 'Face 2', catalogueId: '77', technique: 'Laser CO2 (Madeira) - Ate 7 cm2', outcome: 'failed', row: undefined, settleMs: 300, ms: 3_400, reason: 'Magento did not add an item row.' }]);
+});
+test('Run update: an add the page answers with no rows says so, with its reason', async t => {
+  const f = fixture(t, { catalogue: [{ id: '1', label: 'Tampografia 1 Cor' }], removeResult: { reason: '', results: [] }, addResult: { reason: 'No Items table.' } });
+  withItem(f);
+  const answer = await settle(t, updatePpCopyForm('run-a2', 77, '966', '63', applyRows, [], () => '', true));
+  assert.equal(answer.reason, 'Not every row could be added to the form (the page gave no answer: No Items table.). Nothing was saved.');
 });
 
 // Reviewer R1 (r12): 36 rows at up to 2.5 s each could pass a fixed 90 s limit; the limit grows with the rows.

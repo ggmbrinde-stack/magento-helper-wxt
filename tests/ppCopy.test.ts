@@ -203,7 +203,28 @@ test('copy run: set, Duplicate, relink and Save, then a passing read back', asyn
   assert.ok(calls.includes('fillCopy@main') && calls.includes('save@main') && calls.includes('ready@main'));
   assert.equal(calls.filter(call => call === 'create').length, 1, 'one helper tab');
   assert.equal(calls.filter(call => call === 'fillSet@main').length, 1, 'the set Save is pressed once');
+  // User decision 2026-12-15: the pre-check read gives the ids before Duplicate. Three full reads: the pre-check,
+  // the list Duplicate came back to, and the read back; none between the set and Duplicate.
+  assert.equal(calls.filter(call => call === 'list').length, 3, calls.join(','));
+  assert.equal(calls.slice(calls.indexOf('fillSet@main'), calls.indexOf('follow')).includes('list'), false, 'no read before Duplicate');
   assert.equal(helper.closed, true);
+});
+
+test('copy run: a record someone else adds between the pre-check and Duplicate counts as new, so the copy stops', async t => {
+  const items = [source(), listItem(42, 'AS>PP0042_Pen')];
+  const gridAt = `${ADMIN}/toogas_attributesetcustomoptions/attributesetcustomoptions/index/key/${FAKE_KEY}/`;
+  const { calls } = admin(t, items, {
+    goSetAdd: ({ go }) => { go(`${ADMIN}/catalog/product_set/add/key/${FAKE_KEY}/`); return { ok: true, reason: 'add' }; },
+    // Meanwhile a colleague saves another record.
+    fillSet: ({ go, items: rows }) => { rows.push(listItem(970, 'AS>PP0050_Other')); go(`${ADMIN}/catalog/product_set/edit/id/1110/key/${FAKE_KEY}/`); return { ok: true, reason: '' }; },
+    follow: ({ go, items: rows }) => { rows.push(listItem(968, 'AS>PP0661_Caneca', { attribute_set_id: ['658'], option_title: 'PP_Caneca - Copy', translations: LABELS })); go(gridAt); return { ok: true, reason: '' }; },
+    outcome: () => ({ success: ['You saved the attribute set custom option 968'], errors: [] }),
+  });
+  const result = await runPpCopy('r6b', planFor(items), true);
+  assert.equal(result.status, 'failed');
+  assert.match(result.reason, /step "duplicate": 2 new records/);
+  assert.deepEqual(result.created, { setId: '1110' }, 'no copy is taken as ours');
+  assert.equal(calls.includes('save@main'), false, 'nothing is saved');
 });
 
 // A jsdom page with Magento's globals; `ready` says whether setLocation exists yet.

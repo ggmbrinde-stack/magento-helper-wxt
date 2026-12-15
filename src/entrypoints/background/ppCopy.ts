@@ -315,7 +315,10 @@ export async function runPpCopy(requestId: string, plan: unknown, confirm: unkno
     current = 'duplicate';
     await timed(chrome.tabs.update(helperId, { url: gridUrl }));
     at = await h.settle(at, GRID_ROUTE);
-    const before = (await h.readList()).records!.map(record => record.entityId);
+    // The record ids from the pre-check read: one full Options Grid read fewer per copy (user decision 2026-12-15).
+    // Only an attribute set was made since, which adds no record here; a record someone else adds meanwhile counts
+    // as new, so the copy stops instead of guessing. No check is weaker.
+    const before = fresh.records!.map(record => record.entityId);
     tried.duplicate = true;
     const followed = await h.run(followPpListAction, [{ action: 'duplicate' as const, entityId: plan.sourceRecordId, label: plan.sourceLabel, pageSize: PP_LIST_PAGE_SIZE, maxPages: PP_LIST_MAX_PAGES }]);
     if (followed?.ok === false) tried.duplicate = false; // refused in the page: the link was not followed

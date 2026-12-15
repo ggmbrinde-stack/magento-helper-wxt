@@ -4,8 +4,10 @@
 export interface PpApplyPlanRow { face: string; magentoFace: string; technique: string; catalogueId: string; claimed?: number }
 export type PpApplyOutcome = 'added' | 'failed' | 'skipped';
 export interface PpApplyPlanResult { face: string; technique: string; catalogueId: string; outcome: PpApplyOutcome; reason: string }
+/** One add row, with where it landed (grid row from 0) and its times: the wait for a drawn grid, and the whole row. */
+export type PpAddPlanResult = PpApplyPlanResult & { row?: number; settleMs?: number; ms?: number };
 export interface PpApplyPlanReport {
-  results: PpApplyPlanResult[]; reason: string; diagnostics?: PpOrderDiagnostics;
+  results: PpAddPlanResult[]; reason: string; diagnostics?: PpOrderDiagnostics;
 }
 
 export function applyPpPlanRows(plan: PpApplyPlanRow[], ppCode: unknown = ''): Promise<PpApplyPlanReport> {
@@ -86,8 +88,15 @@ export function applyPpPlanRows(plan: PpApplyPlanRow[], ppCode: unknown = ''): P
   const field = (row: Element, name: string): HTMLSelectElement | null =>
     row.querySelector<HTMLSelectElement>(`select[name*="${ITEMS}"][name*="[${name}]"]`);
   const itemsTable = (): HTMLTableElement | null => {
-    const found = Array.from(document.querySelectorAll('table')).find(node => node.querySelector(`select[name*="${ITEMS}"]`));
-    return (found as HTMLTableElement | undefined) ?? null;
+    const tables = Array.from(document.querySelectorAll('table')) as HTMLTableElement[];
+    const found = tables.find(node => node.querySelector(`select[name*="${ITEMS}"]`));
+    if (found || postedCount() !== 0) return found ?? null;
+    // Live r18 (PP63): once every row is removed, no row is left to find the grid by. Only when the form's own
+    // list is empty (so rows not drawn yet are never taken for an empty grid): the one table with a native
+    // Add Item button of its own and no Faces field. More than one such table, or none: not found.
+    const empty = tables.filter(node => !node.querySelector('[name^="options[sub_options][sub_options]"]')
+      && addButton(node)?.closest('table') === node);
+    return empty.length === 1 ? empty[0]! : null;
   };
   // Magento keeps the Items panel hidden until its Options tab opens, and only the nav link
   // opens it. The same id can also sit on the panel, and a click there does nothing, so the
@@ -153,6 +162,36 @@ export function applyPpPlanRows(plan: PpApplyPlanRow[], ppCode: unknown = ''): P
     if (matches > 1) return 'ambiguous';
     const option = Array.from(select!.options).find(candidate => faceKey(candidate.text) === wanted)!;
     return setSelect(select, option.value) ? 'set' : 'missing';
+  };
+  // The form's own item list (it changes at once), without the records marked for delete; null when not readable.
+  const postedCount = (): number | null => {
+    try {
+      const load = (globalThis as unknown as { require?: unknown }).require;
+      const registry = typeof load === 'function' ? (load as (name: string) => unknown)('uiRegistry') as { get?: (name: string) => unknown } | undefined : undefined;
+      const provider = registry && typeof registry.get === 'function'
+        ? registry.get('toogas_attributesetcustomoptions_attributesetcustomoptions_form.attributesetcustomoptions_form_data_source') as { data?: unknown } | undefined : undefined;
+      const list = (provider?.data as { options?: { sub_options_items?: { sub_options_items?: unknown } } } | undefined)?.options?.sub_options_items?.sub_options_items;
+      if (!list || typeof list !== 'object') return null;
+      return ((Array.isArray(list) ? list : Object.values(list as object)) as Array<Record<string, unknown> | null>)
+        .filter(record => !!record && !['1', 'true'].includes(String(record.delete ?? '').toLowerCase())).length;
+    } catch { return null; }
+  };
+  // Live r17: after a delete Magento draws the whole grid again a few rows at a time. The grid is drawn when it
+  // shows as many rows as the form's list holds, or has not changed for a full second. At most 10 s; null if never.
+  const drawn = async (): Promise<HTMLTableElement | null> => {
+    let last: string | null = null, same = 0, since = Date.now();
+    for (const until = Date.now() + 10_000; Date.now() < until;) {
+      const table = itemsTable(), rows = table ? itemRows(table) : [];
+      const now = rows.map(row => rowNumber(row) + '=' + (field(row, 'name_option')?.value ?? '')).join(',');
+      if (now === last) same += 1; else { same = 0; since = Date.now(); }
+      last = now;
+      const total = postedCount();
+      if (table && same >= 1 && rows.length === total) return table;
+      // Without a readable list only a full second with no change counts: a redraw may pause between its parts.
+      if (table && same >= 2 && Date.now() - since >= 1_000) return table;
+      await sleep(100);
+    }
+    return null;
   };
   const rowByNumber = (table: HTMLTableElement, number: string): HTMLTableRowElement | null => {
     if (!number) return null;
@@ -422,7 +461,7 @@ export function applyPpPlanRows(plan: PpApplyPlanRow[], ppCode: unknown = ''): P
   };
 
   return (async (): Promise<PpApplyPlanReport> => {
-    const results: PpApplyPlanResult[] = plan.map(row => ({ face: row.face, technique: row.technique,
+    const results: PpAddPlanResult[] = plan.map(row => ({ face: row.face, technique: row.technique,
       catalogueId: row.catalogueId, outcome: 'failed', reason: 'Not attempted.' }));
     const done = (reason: string, diagnostics?: PpOrderDiagnostics): PpApplyPlanReport => ({ results, reason, diagnostics });
     try {
@@ -437,12 +476,16 @@ export function applyPpPlanRows(plan: PpApplyPlanRow[], ppCode: unknown = ''): P
         }
       }
       if (!table) { results.forEach(result => { result.reason = 'The Options tab never showed the Items table.'; }); return done('No Items table.'); }
-      const button = addButton(table);
+      // The rows are counted only on a fully drawn grid (a removal just before may still be redrawing it).
+      table = await drawn();
+      if (!table) { results.forEach(result => { result.reason = 'The Items grid was still being drawn after 10 s, so no row was added.'; }); return done('The Items grid did not settle.'); }
+      let grid: HTMLTableElement = table;
+      const button = addButton(grid);
       if (!button) { results.forEach(result => { result.reason = 'The native Add Item button was not found.'; }); return done('No Add Item button.'); }
       // Each row is counted, not merely noted: a face that already holds one copy of a technique
       // still has to receive a second copy that the Notion list asks for.
       const pairs = new Map<string, number>();
-      for (const row of itemRows(table)) {
+      for (const row of itemRows(grid)) {
         const parent = field(row, 'parent'), option = field(row, 'name_option');
         if (!parent || !option) continue;
         const pair = faceKey(parent.options[parent.selectedIndex]?.text) + '|' + option.value;
@@ -452,9 +495,8 @@ export function applyPpPlanRows(plan: PpApplyPlanRow[], ppCode: unknown = ''): P
       // rows are sent to the page, so the stored copy the present row already accounts for must be
       // subtracted first, or the add row mistakes it for the copy it has to add.
       const claims = new Map<string, number>();
-      const add = addButton(table);
       for (let index = 0; index < plan.length; index++) {
-        const wanted = plan[index]!, result = results[index]!;
+        const wanted = plan[index]!, result = results[index]!, began = Date.now();
         if (!/^[1-9]\d{0,15}$/.test(wanted.catalogueId)) { result.outcome = 'skipped'; result.reason = 'No exact catalogue id in the plan.'; continue; }
         // Only a Magento face label may be used. Falling back to the Notion label could pick a
         // different face that happens to share words with it.
@@ -475,21 +517,43 @@ export function applyPpPlanRows(plan: PpApplyPlanRow[], ppCode: unknown = ''): P
           result.outcome = 'skipped'; result.reason = 'Already on this face.';
           continue;
         }
-        const sample = itemRows(table).map(candidate => field(candidate, 'parent')).find(select => select !== null) ?? null;
+        const sample = itemRows(grid).map(candidate => field(candidate, 'parent')).find(select => select !== null) ?? null;
         const sampleMatches = faceMatches(sample, face);
         if (sampleMatches > 1) { result.outcome = 'skipped'; result.reason = 'More than one Magento face uses this label. No row was added.'; continue; }
         if (sample && sampleMatches === 0) { result.outcome = 'skipped'; result.reason = 'The face is not in the native parent dropdown. No row was added.'; continue; }
+        // Each press starts from a drawn grid: the previous row's move may have drawn it again.
+        const ready = await drawn();
+        result.settleMs = Date.now() - began;
+        if (!ready) {
+          result.reason = 'The Items grid was still being drawn after 10 s, so this row was not added.';
+          for (const rest of results.slice(index + 1)) if (rest.reason === 'Not attempted.') rest.reason = 'Not tried: the Items grid did not settle.';
+          break;
+        }
+        grid = ready;
+        const add = addButton(grid);
         if (!add) { result.reason = 'The native Add Item button disappeared before this row.'; continue; }
-        const nextSort = nextFaceSort(table, face);
-        const beforeRows = itemRows(table);
+        const nextSort = nextFaceSort(grid, face);
+        const beforeRows = itemRows(grid), beforeNumbers = beforeRows.map(rowNumber), listBefore = postedCount();
         add.click();
-        let row: HTMLTableRowElement | undefined;
-        for (const until = Date.now() + 3_000; !row && Date.now() < until;) {
+        // The new row is new on screen AND has an index no row had before: a row drawn again keeps its index,
+        // so an existing record is never taken for the new one (live r17). Never guessed.
+        let row: HTMLTableRowElement | undefined, extra = 0;
+        for (const until = Date.now() + 3_000; !row && !extra && Date.now() < until;) {
           await sleep(100);
-          const rows = itemRows(table);
-          if (rows.length > beforeRows.length) row = rows.find(candidate => beforeRows.indexOf(candidate) === -1) ?? rows[rows.length - 1];
+          const now: HTMLTableElement = itemsTable() ?? grid;
+          const fresh = itemRows(now).filter(candidate => beforeRows.indexOf(candidate) === -1 && beforeNumbers.indexOf(rowNumber(candidate)) === -1);
+          const listed = postedCount();
+          if (listBefore !== null && listed !== null && listed > listBefore + 1) extra = listed - listBefore;
+          else if (fresh.length > 1) extra = fresh.length;
+          else if (fresh.length === 1 && (listBefore === null || listed === listBefore + 1)) { row = fresh[0]; grid = now; }
+        }
+        if (extra) {
+          result.reason = `Add Item made ${extra} new rows instead of one, so the lane stopped and edited none of them; delete the new empty rows before saving.`;
+          for (const rest of results.slice(index + 1)) if (rest.reason === 'Not attempted.') rest.reason = 'Stopped after Add Item made more than one row.';
+          break;
         }
         if (!row) { result.reason = 'Magento did not add an item row.'; continue; }
+        result.row = itemRows(grid).indexOf(row);
         const number = rowNumber(row);
         if (!/^\d+$/.test(number)) {
           // Without the row's own index every lookup below falls back to the first row, which
@@ -498,11 +562,18 @@ export function applyPpPlanRows(plan: PpApplyPlanRow[], ppCode: unknown = ''): P
           for (const rest of results.slice(index + 1)) if (rest.reason === 'Not attempted.') rest.reason = 'Stopped after a row could not be identified.';
           break;
         }
-        let facePick: 'set' | 'missing' | 'ambiguous' = 'missing';
+        // The new row is always looked up by its index. An element seen before is used only while it still carries
+        // that index: Knockout may rebind it to a neighbour, and nothing is ever written into another row.
+        const mine = (seen: HTMLTableRowElement | null): HTMLTableRowElement | null =>
+          rowByNumber(itemsTable() ?? grid, number) ?? (seen && seen.isConnected && rowNumber(seen) === number ? seen : null);
+        const LOST = 'The new row could not be found again by its index, so nothing more was written to it; delete it before saving.';
+        let facePick: 'set' | 'missing' | 'ambiguous' | 'lost' = 'missing';
         for (const until = Date.now() + 1_000, start = { first: true }; facePick === 'missing' && (start.first || Date.now() < until); start.first = false) {
-          facePick = selectByText(field(rowByNumber(table, number) ?? row, 'parent'), face);
+          const target = mine(row);
+          facePick = target ? selectByText(field(target, 'parent'), face) : 'lost';
           if (facePick === 'missing') await sleep(100);
         }
+        if (facePick === 'lost') { result.reason = LOST; continue; }
         if (facePick !== 'set') {
           result.reason = facePick === 'ambiguous'
             ? 'More than one Magento face uses this label. The new row was left empty; delete it before saving.'
@@ -510,14 +581,15 @@ export function applyPpPlanRows(plan: PpApplyPlanRow[], ppCode: unknown = ''): P
           continue;
         }
         await sleep(300);
-        let live = rowByNumber(table, number) ?? row;
+        let live: HTMLTableRowElement | null = mine(row);
         let optionSet = false;
         // Knockout can fill the technique dropdown after the row appears, so retry briefly.
-        for (const until = Date.now() + 2_000, start = { first: true }; !optionSet && (start.first || Date.now() < until); start.first = false) {
-          live = rowByNumber(table, number) ?? live;
-          optionSet = setSelect(field(live, 'name_option'), wanted.catalogueId);
-          if (!optionSet) await sleep(100);
+        for (const until = Date.now() + 2_000, start = { first: true }; live && !optionSet && (start.first || Date.now() < until); start.first = false) {
+          live = mine(live);
+          optionSet = !!live && setSelect(field(live, 'name_option'), wanted.catalogueId);
+          if (live && !optionSet) await sleep(100);
         }
+        if (!live) { result.reason = LOST; continue; }
         if (!optionSet) {
           result.reason = 'The catalogue id was not in the native technique dropdown. The new row was left empty; delete it before saving.';
           continue;
@@ -526,15 +598,17 @@ export function applyPpPlanRows(plan: PpApplyPlanRow[], ppCode: unknown = ''): P
         const store = field(live, 'store_view');
         if (store && store.value === '' && Array.from(store.options).some(option => option.value === '1')) setSelect(store, '1');
         await sleep(250);
-        const settled = rowByNumber(table, number) ?? live;
+        const settled = mine(live);
+        if (!settled) { result.reason = LOST; continue; }
         const parent = field(settled, 'parent'), option = field(settled, 'name_option');
         const parentText = parent ? faceKey(parent.options[parent.selectedIndex]?.text) : '';
         if (parentText === face && option?.value === wanted.catalogueId) {
-          const placed = await placeAfterFace(table, settled, face, wanted.catalogueId);
+          const placed = await placeAfterFace(grid, settled, face, wanted.catalogueId);
           // Moving the row makes Knockout render it again from the page model, which drops a number
           // typed before the move. The live PP 42 form saved Sort 1 on both rows that way. The next
           // number is written again on the live row once the move has settled.
-          const currentRow = rowByNumber(table, number) ?? settled;
+          const currentRow = mine(settled);
+          if (!currentRow) { result.reason = LOST; continue; }
           setInput(sortInput(currentRow), nextSort);
           result.outcome = 'added';
           result.reason = placed === 'model'
@@ -542,7 +616,7 @@ export function applyPpPlanRows(plan: PpApplyPlanRow[], ppCode: unknown = ''): P
             : placed === 'screen'
               ? 'Added to the form, not saved. Row shown below its face, but its list was not found; check the order before saving.'
               : placed === 'model-unconfirmed'
-                ? 'Added to the form, not saved. Its list was reordered but the table did not show it; check the order before saving.'
+                ? 'Added to the form, not saved. Its list was reordered but the grid did not show it; check the order before saving.'
                 : placed === 'no-ko'
                   ? 'Added to the form, not saved. Row moved on screen only: the page model was not reachable. Check the order before saving.'
                   : placed === 'no-list'
@@ -552,11 +626,12 @@ export function applyPpPlanRows(plan: PpApplyPlanRow[], ppCode: unknown = ''): P
         } else {
           result.reason = 'The form did not keep the face and catalogue id that were set.';
         }
+        result.ms = Date.now() - began;
       }
       // Leave the filled Items visible, so opening the helper tab does not need a click, then
-      // normalise the order and the posted indices on the whole table.
+      // normalise the order and the posted indices on the whole grid.
       openOptionsTab();
-      const placement = await placePpItemRows(plan, false, table);
+      const placement = await placePpItemRows(plan, false, grid);
       const added = results.filter(result => result.outcome === 'added').length;
       const failed = results.filter(result => result.outcome === 'failed').length;
       const order = placement.total

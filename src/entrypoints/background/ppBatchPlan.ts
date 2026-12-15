@@ -6,8 +6,10 @@ import { ppMigrationDefinition, ppMigrationNewTable } from '../../dashboard/sect
 import { ppFaceRows, ppOptionRows, ppStoreValues, ppText, ppUnclaimedRows, ppUpdatePlan } from '../../dashboard/sections/ui/ppPreviewModel';
 import { ppCopySetIds, ppCopySetName } from './ppCopyPlan';
 
-/** At most this many PPs in one Run (user decision 2026-12-10, to start with). */
-export const PP_BATCH_CAP = 5;
+/** At most this many PPs in one Run (user decision 2026-12-10: 5; 2026-12-15: 10, then 25 after two clean Runs, a later decision). */
+export const PP_BATCH_CAP = 10;
+/** The pause between two PPs of a Run, to spread the load on the Magento server (user decision 2026-12-15). */
+export const PP_RUN_PAUSE_MS = 15_000;
 export const PP_BATCH_OFF_REASON = 'Run is switched off in this version: it needs both Copy PP and PP Apply/Save on. Nothing was changed in Magento.';
 export const ppBatchCapReason = (count: number): string => `${count} PPs are ticked. One Run takes at most ${PP_BATCH_CAP}. Nothing was started.`;
 
@@ -153,6 +155,8 @@ export function ppProof(page: { pageId: string; code: string; name: string }, ne
   if (general(saved) !== general(source)) problems.push('The record fields or per-store titles differ from the source PP.');
   // Added options: the tool sets only the catalogue id, face and store view; Magento fills the rest from the catalogue.
   // The catalogue list gives one label per id and no price, so only the stored admin title can be checked.
+  // Magento stores the item's admin name as its catalogue id (live r19: 993 "15"; every record REA read; the add lane
+  // writes the id too), so the id or the catalogue label passes; any other title is a problem.
   const notChecked: string[] = [];
   const faceNames = new Map(ppFaceRows(saved).map(row => [row.keyId, norm(row.name)]));
   for (const row of plan.add) {
@@ -162,7 +166,7 @@ export function ppProof(page: { pageId: string; code: string; name: string }, ne
     const titles = ppStoreValues(item.translations?.name?.parsed ?? item.values.name);
     const admin = titles['0'] ?? (typeof item.values.name === 'string' && !item.values.name.trim().startsWith('{') ? item.values.name.trim() : undefined);
     if (admin === undefined || admin === '') notChecked.push(`Title of added ${where}: Magento lists none.`);
-    else if (norm(admin) !== norm(row.technique)) problems.push(`The added ${where} is stored with the title "${admin}", not the catalogue label.`);
+    else if (admin.trim() !== row.catalogueId && norm(admin) !== norm(row.technique)) problems.push(`The added ${where} is stored with the title "${admin}", neither its catalogue id ${row.catalogueId} nor its catalogue label.`);
     const others = Object.entries(titles).filter(([store]) => store !== '0');
     notChecked.push(`Per-store titles of added ${where}: ${others.length ? others.map(([store, text]) => `${store} "${text}"`).join(', ') : 'none listed'} (the catalogue gives one label).`);
     notChecked.push(`Price of added ${where}: ${ppText(item.values.price) || 'empty'} (the catalogue gives no price).`);

@@ -6,8 +6,8 @@ import type { PpCatalogIndexRow, PpMigrationDetail } from '../src/shared/ppCatal
 import { ppListSnapshot } from '../src/entrypoints/background/ppList';
 import { ppTableRow } from '../src/shared/ppCatalog';
 import { ppCopyBatchPlan } from '../src/entrypoints/background/ppCopyPlan';
-import { PP_BATCH_CAP, ppBatchRows, ppProof, ppShortDiff } from '../src/entrypoints/background/ppBatchPlan';
-import { PP_RUN_WINDOW, ppBatchForgetForTest, ppBatchSettled, ppBatchStatus, ppBatchStatusSaved, runPpBatch, stopPpBatch, type PpBatchDeps } from '../src/entrypoints/background/ppBatch';
+import { PP_BATCH_CAP, PP_RUN_PAUSE_MS, ppBatchRows, ppProof, ppShortDiff } from '../src/entrypoints/background/ppBatchPlan';
+import { PP_RUN_WINDOW, ppRunPause, ppBatchForgetForTest, ppBatchSettled, ppBatchStatus, ppBatchStatusSaved, runPpBatch, stopPpBatch, type PpBatchDeps } from '../src/entrypoints/background/ppBatch';
 import { PpRun, ppRunTiming } from '../src/dashboard/sections/ui/PpRun';
 import { finishPpCopy, runPpCopy, startPpCopyBatch } from '../src/entrypoints/background/ppCopy';
 import { applyPpPlan, savePpForm } from '../src/entrypoints/background/ppFreshForm';
@@ -36,6 +36,9 @@ function record(code: string, entityId: string, set: string, items: Array<[strin
 const magento = (records: PpListRecord[], copySets: string[] = []): PpListResponse => ({ source: 'magento-options-list', status: 'ok', reason: 'ok',
   host: 'bestofgifts.pt', readAt: READ_AT, totalRecords: records.length, skipped: 0, records, catalogue: { status: 'ok', reason: 'ok', entries, setCodes: [], copySets } });
 const snap = (item: PpListRecord): ScanPpDraftResponse => ppListSnapshot(item, entries, READ_AT);
+/** Five more sources, for a Run of 10 and one of 11. */
+const EXTRA = (): PpListRecord[] => ['35', '36', '37', '38', '39'].map((code, at) => record(code, String(707 + at), String(507 + at)));
+const TEN = ['558', '30', '31', '32', '33', '34', '35', '36', '37', '38'];
 const sources = (): PpListRecord[] => [record('558', '700', '500'), record('30', '702', '502'), record('31', '703', '503'), record('32', '704', '504'),
   record('33', '705', '505'), record('34', '706', '506')];
 
@@ -49,19 +52,21 @@ function plan(list: PpListResponse, source: string, target: string): PpBatchPlan
   return { copy: checked.plans[0]!, pageId: pageId(source), name: `${source} - AVENTAL`, newLines: NEW, pendencias: [NONE], keep: rows.keep, add: rows.add, remove: rows.remove };
 }
 
-interface World { list: PpListRecord[]; calls: string[]; deps: PpBatchDeps; saved: PpBatchResponse[]; logs: PpRunLog[] }
+interface World { list: PpListRecord[]; calls: string[]; deps: PpBatchDeps; saved: PpBatchResponse[]; logs: PpRunLog[]; pauses: Array<{ ms: number; reason: string }> }
 /** A copy as it is after the update: T1 and A6 on both faces, nothing else. */
 const NEW_ITEMS: Array<[string, string]> = [['f1', '101'], ['f1', '103'], ['f2', '101'], ['f2', '103']];
 const updated = (copy: PpListRecord, items = NEW_ITEMS): PpListRecord => record(copy.code!, copy.entityId, '0', items, copy.label, String(copy.fields.option_title));
 /** Stub lanes that log every call. `over` replaces any of them for one test. */
 function world(over: Partial<PpBatchDeps> = {}): World {
-  const w: World = { list: sources(), calls: [], deps: undefined!, saved: [], logs: [] };
+  const w: World = { list: sources(), calls: [], deps: undefined!, saved: [], logs: [], pauses: [] };
   let next = 9000;
   w.deps = {
     list: async () => { w.calls.push('list'); return magento(w.list); },
     record: async id => { w.calls.push(`record ${id}`); const found = w.list.find(item => item.entityId === id);
       return { status: 'ok', ...(found ? { record: JSON.parse(JSON.stringify(found)) as PpListRecord } : {}), reason: found ? '' : `Record ${id} is not in the Magento list.` }; },
     window: { open: async () => { w.calls.push('window'); }, front: async () => {}, close: async () => { w.calls.push('close window'); } },
+    // The pause between PPs answers at once here; what it would wait and the panel text at that moment are kept.
+    pause: async ms => { w.pauses.push({ ms, reason: ppBatchStatus().reason }); return ms; },
     store: {
       save: async state => { w.saved.push(JSON.parse(JSON.stringify(state)) as PpBatchResponse); },
       load: async () => w.saved.at(-1) ?? null,
@@ -132,10 +137,12 @@ test('Run: nothing starts without the confirmation, with a flag off, over the li
   assert.equal((await runPpBatch('run-2', [one], 'yes', undefined, ON, w.deps)).status, 'refused');
   assert.equal((await runPpBatch('run-2', [one], true, undefined, { writes: false, copy: true }, w.deps)).status, 'off');
   assert.equal((await runPpBatch('run-2', [one], true, undefined, { writes: true, copy: false }, w.deps)).status, 'off');
-  const six = ['558', '30', '31', '32', '33', '34'].map((code, at) => plan(list, code, String(1000 + at)));
-  assert.equal(six.length, PP_BATCH_CAP + 1);
-  const capped = await runPpBatch('run-2', six, true, undefined, ON, w.deps);
-  assert.deepEqual([capped.status, capped.reason], ['refused', '6 PPs are ticked. One Run takes at most 5. Nothing was started.']);
+  // User decision 2026-12-15: at most 10 PPs in one Run.
+  const big = magento([...w.list, ...EXTRA()]);
+  const eleven = [...TEN, '39'].map((code, at) => plan(big, code, String(1000 + at)));
+  assert.equal(eleven.length, PP_BATCH_CAP + 1);
+  const capped = await runPpBatch('run-2', eleven, true, undefined, ON, w.deps);
+  assert.deepEqual([capped.status, capped.reason], ['refused', '11 PPs are ticked. One Run takes at most 10. Nothing was started.']);
   assert.equal((await runPpBatch('run-2', [one, { ...plan(list, '30', '1001'), copy: { ...plan(list, '30', '1001').copy, targetCode: '1000' } }], true, undefined, ON, w.deps)).status, 'refused');
   assert.equal((await runPpBatch('run-2', [{ ...one, add: [{ face: 'x' }] }], true, undefined, ON, w.deps)).status, 'refused', 'a malformed plan');
   assert.deepEqual(w.calls, [], 'nothing was read or written');
@@ -212,6 +219,19 @@ test('Run log: a copy whose read back fails keeps each failed check with a short
   assert.equal(ppShortDiff('a', 'b').expected, 'a', 'short values are kept whole');
 });
 
+// Live r17: the add rows of a PP go into its Run log entry, as the removals do.
+test('Run log: a failed add keeps every add row with its outcome and reason', async () => {
+  const w = world();
+  const addition = { planned: 2, added: 1, ms: 5_500, rows: [
+    { face: 'Face 1', catalogueId: '77', technique: 'CO2', outcome: 'added', row: 16, settleMs: 800, ms: 2_100 },
+    { face: 'Face 2', catalogueId: '77', technique: 'CO2', outcome: 'failed', settleMs: 300, ms: 3_400, reason: 'Magento did not add an item row.' }] };
+  w.deps.update = async () => ({ ok: false, reason: 'Not every row could be added to the form (...). Nothing was saved.', addition });
+  const list = magento(w.list);
+  const { last } = await run(w, [plan(list, '558', '1000')]);
+  assert.deepEqual([last.rows[0]!.state, last.rows[0]!.step], ['error', 'update']);
+  assert.deepEqual(w.logs[0]!.pps[0]!.addition, addition);
+});
+
 // User decision 2026-12-10: once a PP has started writing, any failure stops the Run. The PPs after it are untouched.
 const failed = (reason: string, created: CopyPpResponse['created'] = {}, status: CopyPpResponse['status'] = 'failed'): CopyPpResponse =>
   ({ source: 'magento-pp-copy', requestId: '', status, reason, steps: [], created });
@@ -247,6 +267,7 @@ for (const c of STOPS) {
     const { last } = await run(w, [plan(list, '558', '1000'), plan(list, '30', '1001'), plan(list, '31', '1002')]);
     assert.equal(last.status, 'stopped');
     assert.equal(last.reason, `The Run stopped because PP558 failed at the ${c.step} step.`);
+    assert.deepEqual(w.pauses, [], 'a failure stops at once, with no pause');
     const [a, b, d] = last.rows;
     assert.deepEqual([a!.state, a!.step], ['error', c.step]);
     assert.match(a!.detail, c.detail); assert.match(a!.left, c.left);
@@ -493,6 +514,21 @@ test('Run (S1): a body read within 2 minutes of the page\'s edit time is read ag
   assert.ok(!w.calls.some(call => call.startsWith('copy')));
 });
 
+// Live r19: re-proving PP1015 (993) without a write. A copy that holds New, its added rows stored with the catalogue id
+// as their name (as Magento stores every item), is proven by a check-only Run; nothing is opened, changed or saved.
+test('Run (check only): a copy whose added rows store the catalogue id as their name is proven; nothing is written', async () => {
+  const w = world(), list = magento(w.list);
+  const first = plan(list, '558', '1000');
+  const copy = record('1000', '9500', '6500', NEW_ITEMS, first.copy.setName, first.copy.optionTitle);
+  const options = JSON.parse(copy.options!) as { sub_options_items: { sub_options_items: Array<Record<string, unknown>> } };
+  for (const item of options.sub_options_items.sub_options_items) Object.assign(item, { name: item.name_option, sort: '1', price: '' });
+  w.list.push({ ...copy, options: JSON.stringify(options) });
+  const { last } = await run(w, [{ ...first, copied: { recordId: '9500' }, checkOnly: true }]);
+  assert.deepEqual([last.rows[0]!.state, last.rows[0]!.proof?.afterSave?.problems], ['done', []], last.rows[0]!.detail);
+  assert.match(last.rows[0]!.detail, /^Already had the New options: checked, proven.*Nothing was written\.$/);
+  assert.ok(!w.calls.some(call => /^(copy|open|update|save)/.test(call)), 'nothing written');
+});
+
 test('Run (S2): a copy that already holds New is checked only (proof, no write): Done when it matches, Error (the Run goes on) when not', async () => {
   const w = world(), list = magento(w.list);
   const first = plan(list, '558', '1000'), second = plan(list, '30', '1001');
@@ -622,7 +658,28 @@ test('ppProof: an added option is checked against its catalogue label; its price
   assert.ok(right.notChecked!.includes(`Price of added ${T1} on Bolso Esquerdo: 2.00 (the catalogue gives no price).`));
   assert.ok(!right.notChecked!.some(line => line.startsWith(`Title of added ${T1} on Bolso Esquerdo`)), 'the title was checked');
   const wrong = ppProof(page558, NEW, rows, snap(source), snap(saved({ '0': T2 })));
-  assert.deepEqual([wrong.ok, wrong.problems], [false, [`The added ${T1} on Bolso Esquerdo is stored with the title "${T2}", not the catalogue label.`]]);
+  assert.deepEqual([wrong.ok, wrong.problems], [false, [`The added ${T1} on Bolso Esquerdo is stored with the title "${T2}", neither its catalogue id 101 nor its catalogue label.`]]);
+});
+
+// Live r19 (15 Dec): PP63 -> PP1015 (993) saved {name "15", name_option "15"} for each added row, as Magento stores every
+// item (REA read: the admin name is the catalogue id). The proof refused it as "not the catalogue label".
+test('ppProof (PP63 shape): an added option stored with its catalogue id as the title is proven; another id is a problem', () => {
+  const OLD63: Array<[string, string]> = [['f1', '9'], ['f2', '9']];
+  const source = record('63', '63', '500', OLD63);
+  const NEW63 = ['New (proposta)', 'Para revisão.', 'Face / local | Opções propostas | Nota', `Bolso Esquerdo\nBolso Direito | ${T1} | Juntos.`];
+  const rows = ppBatchRows({ ...page558, code: '63', name: '63 - AVENTAL' }, NEW63, snap(source));
+  assert.deepEqual([rows.problem || '', rows.keep.length, rows.remove.length, rows.add.length], ['', 0, 2, 2]);
+  const saved = (name: string): PpListRecord => ({ ...record('1015', '993', '6000', [['f1', '101'], ['f2', '101']]), options: JSON.stringify({
+    sub_options: { sub_options: [{ record_id: '1', key_id: 'f1', name: 'Bolso Esquerdo' }, { record_id: '2', key_id: 'f2', name: 'Bolso Direito' }] },
+    sub_options_items: { sub_options_items: [['f1', '10'], ['f2', '11']].map(([parent, id]) => ({ record_id: id, parent, name_option: '101', name, sort: '1', price: '' })) } }) });
+  const page = { ...page558, code: '63', name: '63 - AVENTAL' };
+  const right = ppProof(page, NEW63, rows, snap(source), snap(saved('101')));
+  assert.deepEqual([right.ok, right.problems], [true, []]);
+  assert.ok(!right.notChecked!.some(line => line.startsWith('Title of added')), 'the title was checked');
+  const wrong = ppProof(page, NEW63, rows, snap(source), snap(saved('15')));
+  assert.deepEqual([wrong.ok, wrong.problems], [false, [
+    `The added ${T1} on Bolso Esquerdo is stored with the title "15", neither its catalogue id 101 nor its catalogue label.`,
+    `The added ${T1} on Bolso Direito is stored with the title "15", neither its catalogue id 101 nor its catalogue label.`]]);
 });
 
 test('ppProof: a kept option whose price changed, and added options out of the Notion order, are named', () => {
@@ -815,4 +872,47 @@ test('Run plan (PP42): a row with a blank name is removed by its catalogue id; a
   const none = ppBatchRows(page558, NEW, snap(withItem({ name: '', name_option: '' })));
   assert.equal(none.problem, '1 Magento option(s) to remove have no catalogue id, so they cannot be identified: Bolso Esquerdo row 3. Check them by hand.');
   assert.deepEqual([none.keep, none.add, none.remove], [[], [], []]);
+});
+
+// User decision 2026-12-15: 10 PPs per Run, with a 15 s pause between two PPs to spread the load on the server.
+test('Run of 10: all run; a 15 s pause before each PP after the first, shown in the panel and kept in the log; none after the last', async () => {
+  const w = world();
+  w.list.push(...EXTRA().slice(0, 4));
+  const list = magento(w.list);
+  const { last } = await run(w, TEN.map((code, at) => plan(list, code, String(1000 + at))));
+  assert.equal(PP_RUN_PAUSE_MS, 15_000);
+  assert.equal(last.status, 'done', last.reason);
+  assert.deepEqual(last.rows.map(row => row.state), TEN.map(() => 'done'));
+  assert.deepEqual(w.pauses.map(pause => pause.ms), Array(9).fill(15_000), '9 pauses for 10 PPs');
+  assert.deepEqual(w.pauses.map(pause => pause.reason), TEN.slice(1).map(code => `Pausing 15 s before PP${code} to spare the server.`));
+  assert.deepEqual(w.logs.at(-1)!.pps.map(pp => pp.pausedBeforeMs), [undefined, ...Array(9).fill(15_000)]);
+});
+
+test('Run: Stop pressed during the pause ends it at once; the PPs after it are not started', async () => {
+  const w = world();
+  w.deps.pause = async (ms, stopped) => {
+    w.pauses.push({ ms, reason: ppBatchStatus().reason });
+    stopPpBatch('run-1');
+    assert.equal(stopped(), true, 'the pause sees the Stop');
+    return 3_000;
+  };
+  const list = magento(w.list);
+  const { last } = await run(w, [plan(list, '558', '1000'), plan(list, '30', '1001'), plan(list, '31', '1002')]);
+  assert.equal(w.pauses.length, 1);
+  assert.equal(last.reason, 'The Run stopped because you pressed Stop.');
+  assert.deepEqual(last.rows.map(row => row.state), ['done', 'skipped', 'skipped']);
+  assert.ok(!w.calls.some(call => call.startsWith('copy 30') || call.startsWith('review 30')), 'PP30 was not started');
+  assert.equal(w.logs.at(-1)!.pps[1]!.pausedBeforeMs, 3_000, 'the cut pause is logged with its real length');
+});
+
+test('Run pause: measured on the clock, so slowed timers do not stretch it, and a stop ends it within a slice', async () => {
+  const globals = globalThis as any, original = globals.setTimeout;
+  // A hidden tab runs timers about once a second: 6 slices of 250 ms would take 6 s if they were counted.
+  globals.setTimeout = (fn: () => void, ms?: number) => original(fn, Math.max(ms ?? 0, 1_000));
+  let waited: number;
+  try { waited = await ppRunPause(1_500, () => false); } finally { globals.setTimeout = original; }
+  assert.ok(waited >= 1_500 && waited < 3_000, `waited ${waited} ms`);
+  const began = Date.now();
+  const cut = await ppRunPause(15_000, () => Date.now() - began > 100);
+  assert.ok(cut < 1_000, `stopped after ${cut} ms`);
 });

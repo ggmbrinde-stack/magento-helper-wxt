@@ -19,7 +19,7 @@ import { ppCopyBatchPlan, ppCopySamePlan } from './ppCopyPlan';
 import { openPpEditHelper, ppCopyBatchStatus, runPpCopy } from './ppCopy';
 import { discardHelperForm, helperState, savePpForm, updatePpCopyForm, PP_FORM_NOT_LOADED, ppFormCatalogueReady } from './ppFreshForm';
 import {
-  PP_BATCH_CAP, PP_BATCH_OFF_REASON, PP_PROOF_LIMITS, ppBatchCapReason, ppBatchDone, ppBatchRows, ppCopiedProblem, ppProof, ppProvenText, ppRecordHash, ppSameBatchRows, ppShortDiff
+  PP_BATCH_CAP, PP_BATCH_OFF_REASON, PP_PROOF_LIMITS, PP_RUN_PAUSE_MS, ppBatchCapReason, ppBatchDone, ppBatchRows, ppCopiedProblem, ppProof, ppProvenText, ppRecordHash, ppSameBatchRows, ppShortDiff
 } from './ppBatchPlan';
 
 /** What the Run calls; tests replace them, the extension uses the real lanes. */
@@ -38,6 +38,8 @@ export interface PpBatchDeps {
   discard: typeof discardHelperForm;
   /** The Run's own window: opened once, brought to the front before each step, closed at the end. */
   window: { open: () => Promise<void>; front: () => Promise<void>; close: () => Promise<void> };
+  /** Waits up to `ms` by the clock, ending early once `stopped()` is true; answers the time waited. */
+  pause: (ms: number, stopped: () => boolean) => Promise<number>;
   /** The Run state (survives a worker restart) and the Run logs (kept for the last Runs). */
   store: { save: (state: PpBatchResponse) => Promise<void>; load: () => Promise<PpBatchResponse | null>;
     saveLog: (log: PpRunLog) => Promise<void>; logs: () => Promise<PpRunLog[]> };
@@ -45,6 +47,15 @@ export interface PpBatchDeps {
 
 const RUN_KEY = 'ppRunState', LOG_KEY = 'ppRunLogs', LOGS_KEPT = 5;
 let runWindow: number | undefined;
+/** A wait measured on the clock in short slices, so a slowed timer cannot stretch it and Stop ends it at once. */
+export async function ppRunPause(ms: number, stopped: () => boolean): Promise<number> {
+  const began = Date.now();
+  for (const until = began + ms; !stopped() && Date.now() < until;) {
+    await new Promise(resolve => setTimeout(resolve, Math.min(250, Math.max(0, until - Date.now()))));
+  }
+  return Date.now() - began;
+}
+
 /** The Run's own window, maximized (exported for its tests). */
 export const PP_RUN_WINDOW: PpBatchDeps['window'] = {
   open: async () => {
@@ -63,7 +74,7 @@ const LANES: PpBatchDeps = {
   list: () => readPpList(true), record: entityId => readPpRecord(entityId), review: loadPpReviewState, detail: loadPpMigrationDetail, helper: helperState,
   copyRunning: () => ppCopyBatchStatus().status === 'running', copy: runPpCopy, open: openPpEditHelper,
   update: updatePpCopyForm, save: savePpForm, discard: discardHelperForm,
-  window: PP_RUN_WINDOW,
+  window: PP_RUN_WINDOW, pause: ppRunPause,
   store: {
     save: async state => { try { await chrome.storage.session.set({ [RUN_KEY]: state }); } catch { /* the memory copy still serves this worker */ } },
     load: async () => { try { const value = (await chrome.storage.session.get(RUN_KEY))?.[RUN_KEY]; return value && typeof value === 'object' ? value as PpBatchResponse : null; } catch { return null; } },
@@ -237,6 +248,13 @@ async function runRows(current: PpBatchResponse, record: PpRunLog, plans: PpBatc
     await persist(current, record, deps);
     if (outcome === 'signed-out') { row.state = 'ready'; finish(current, i, SIGNED_OUT); break; }
     if (outcome === 'stop') { finish(current, i + 1, `PP${plan.copy.sourceCode} failed at the ${row.step || 'check'} step`); break; }
+    // Between two PPs (never after the last), a pause spreads the load on the server; Stop ends it at once.
+    const next = plans[i + 1];
+    if (next && !stopAsked) {
+      current.reason = `Pausing ${PP_RUN_PAUSE_MS / 1000} s before PP${next.copy.sourceCode} to spare the server.`;
+      await persist(current, record, deps);
+      record.pps[i + 1]!.pausedBeforeMs = await deps.pause(PP_RUN_PAUSE_MS, () => stopAsked);
+    }
   }
   await finalPass(current, record, plans, deps);
   if (current.status === 'running') {
@@ -404,6 +422,7 @@ async function runOne(current: PpBatchResponse, record: PpRunLog, i: number, pla
     }, writes);
     // Every planned removal with its grid row, times and proof goes into the log, done or not.
     if (updated.removal) entry.removal = updated.removal;
+    if (updated.addition) entry.addition = updated.addition;
     if (updated.page) entry.pageState = { ...entry.pageState, update: updated.page };
     if (!updated.ok) { await deps.discard(tabId, owner); return error(updated.reason, notUpdated); }
 

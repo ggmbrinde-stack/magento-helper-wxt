@@ -1791,3 +1791,202 @@ test('remove (PP42): a plan row with no catalogue id is refused, never guessed f
   assert.equal(f.records.length, 2, 'nothing removed');
   f.dom.window.close();
 });
+
+// Live r17 (15 Dec): PP63 -> PP1015 (record 993) removed 2 rows (one per face) in 1.0 s, then failed to add
+// "Laser CO2 (Madeira) - Ate 7 cm2" on Face 1 and Face 2. The first add of any Run. Magento's delete redraws the
+// whole grid a few rows at a time; Add Item appends one record; the form's list changes at once.
+type Pp63Record = { face: string; id: string; name: string; sort: string };
+const PP63_IDS = ['1', '11', '19', '25', '31', '40', '45', '60', '120'];
+const PP63 = (): Pp63Record[] => ['Face 1', 'Face 2'].flatMap(face => PP63_IDS.map((id, at) => ({ face, id, name: id, sort: String(at + 1) })));
+function pp63GridForm(records: Pp63Record[], chunk = 4, gap = 150, onAdd: 'one' | 'redraw' | 'two' | 'rebind' = 'one',
+  extra: { faces?: boolean; firstDraw?: number } = {}) {
+  // faces: a Faces grid with rows and an "Add Item" button of its own (assumed: Magento's dynamic-rows draws each grid's own button).
+  const faces = extra.faces ? '<table id="faces"><tbody><tr><td><input name="options[sub_options][sub_options][0][name]" value="Face 1">' +
+    '<input name="options[sub_options][sub_options][1][name]" value="Face 2"></td></tr></tbody>' +
+    '<tfoot><tr><td><button type="button" id="add-face">Add Item</button></td></tr></tfoot></table>' : '';
+  const dom = new JSDOM('<!doctype html><body>' + FORM + '<ul class="admin__page-nav-items"><li><a href="#options">Options</a></li></ul>' + faces +
+    '<div id="items"><table><tbody></tbody><tfoot><tr><td><button type="button" id="add">Add Item</button></td></tr></tfoot></table></div></body>');
+  const document: any = dom.window.document;
+  const body = document.querySelector('#items tbody');
+  const keyOf = (face: string): string => face === 'Face 1' ? 'key_f1' : face === 'Face 2' ? 'key_f2' : '';
+  const ids = [...PP63_IDS, '77'];
+  const html = (record: Pp63Record, index: number): string => {
+    const name = (part: string) => `options[sub_options_items][sub_options_items][${index}][${part}]`;
+    return `<tr><td><select name="${name('parent')}"><option value=""></option>` +
+      ['Face 1', 'Face 2'].map(face => `<option value="${keyOf(face)}"${record.face === face ? ' selected' : ''}>${face}</option>`).join('') + '</select>' +
+      `<select name="${name('name_option')}"><option value=""></option>` + ids.map(id => `<option value="${id}"${record.id === id ? ' selected' : ''}>T${id}</option>`).join('') + '</select>' +
+      `<input name="${name('name')}" value="${record.name}"><input name="${name('sort')}" value="${record.sort}"></td>` +
+      '<td><button type="button" class="action-delete">Delete</button></td></tr>';
+  };
+  let drawing = 0, busy = false, rebound = false;
+  const redraw = (): void => {
+    const run = ++drawing;
+    busy = true; body.innerHTML = '';
+    const step = (from: number): void => {
+      if (run !== drawing) return;
+      records.slice(from, from + chunk).forEach((record, at) => body.insertAdjacentHTML('beforeend', html(record, from + at)));
+      if (from + chunk < records.length) setTimeout(() => step(from + chunk), gap); else busy = false;
+    };
+    step(0);
+  };
+  // firstDraw: the form already lists the rows, but the grid stays empty this long (a lazy first draw).
+  if (extra.firstDraw) setTimeout(redraw, extra.firstDraw); else redraw();
+  const edited: string[] = [];
+  let faceAdds = 0;
+  dom.window.document.addEventListener('click', (event: any) => { if ((event.target as Element).closest?.('#add-face')) faceAdds += 1; });
+  document.addEventListener('click', (event: any) => {
+    if ((event.target as Element).closest?.('#add')) {
+      // Magento adds one record and draws only its row; a redraw still going draws it in turn.
+      // 'redraw': the press draws the whole grid again (new elements for every row); 'two': it adds two records.
+      records.push({ face: '', id: '', name: '', sort: '' });
+      if (onAdd === 'two') records.push({ face: '', id: '', name: '', sort: '' });
+      if (onAdd === 'two' || onAdd === 'redraw') { redraw(); return; }
+      if (!busy) body.insertAdjacentHTML('beforeend', html(records[records.length - 1]!, records.length - 1));
+      // 'rebind' (first press only): 250 ms later Knockout gives the new row's element to its neighbour (index - 1),
+      // whose own element goes away, so the new record's index is no longer on screen.
+      if (onAdd === 'rebind' && !rebound) {
+        rebound = true;
+        const index = records.length - 1;
+        setTimeout(() => {
+          const rows = Array.from(body.querySelectorAll('tr')) as any[];
+          const mine = rows.find(tr => tr.querySelector(`select[name*="[${index}]["]`));
+          rows.find(tr => tr.querySelector(`select[name*="[${index - 1}]["]`))?.remove();
+          for (const named of mine?.querySelectorAll('[name]') ?? []) named.setAttribute('name', named.getAttribute('name').replace(`[${index}]`, `[${index - 1}]`));
+        }, 250);
+      }
+      return;
+    }
+    const button = (event.target as Element).closest?.('button.action-delete');
+    if (!button) return;
+    records.splice(Array.from(body.querySelectorAll('tr')).indexOf(button.closest('tr')!), 1);
+    redraw();
+  });
+  // A field changed on screen changes its record, as Knockout does.
+  const write = (event: any): void => {
+    const match = /\[sub_options_items\]\[(\d+)\]\[(\w+)\]$/.exec(String(event.target?.name ?? ''));
+    const record = match ? records[Number(match[1])] : undefined;
+    if (!match || !record) return;
+    const part = match[2]!, value = String(event.target.value);
+    if (part === 'parent') record.face = value === 'key_f1' ? 'Face 1' : value === 'key_f2' ? 'Face 2' : '';
+    else if (part === 'name_option') record.id = value;
+    else if (part === 'name') record.name = value;
+    else if (part === 'sort') record.sort = value;
+    edited.push(`${match[1]}.${part}`);
+  };
+  document.addEventListener('change', write); document.addEventListener('input', write);
+  const registry = { get: (name: string) => name === PP_PROVIDER ? { data: { options: { sub_options_items: {
+    sub_options_items: records.map((record, at) => ({ record_id: String(at), parent: keyOf(record.face), name_option: record.id })) } } } } : undefined, filter: () => [] };
+  return { dom, document, records, registry, edited, faceAdds: () => faceAdds };
+}
+/** The page's own Event class, as the add lane fires change events with it. */
+async function withEvent(dom: any, run: () => Promise<void>): Promise<void> {
+  const previous = Object.getOwnPropertyDescriptor(globalThis, 'Event');
+  Object.defineProperty(globalThis, 'Event', { value: dom.window.Event, configurable: true });
+  try { await run(); } finally { if (previous) Object.defineProperty(globalThis, 'Event', previous); else Reflect.deleteProperty(globalThis, 'Event'); }
+}
+const pp63Add = (face: string) => ({ face, magentoFace: face, technique: 'Laser CO2 (Madeira) - Ate 7 cm2', catalogueId: '77' });
+
+test('add (PP63 shape): right after 2 removals on 2 faces, both rows are added to their own faces and no other row changes', async () => {
+  const f = pp63GridForm(PP63());
+  let removed: Awaited<ReturnType<typeof removePpItemRows>> | undefined, added: Awaited<ReturnType<typeof applyPpPlanRows>> | undefined;
+  await onDocument(f.document, () => withEvent(f.dom, () => withRegistry(f.registry, async () => {
+    // Drawn once before the Run touches it.
+    await new Promise(resolve => setTimeout(resolve, 1_000));
+    removed = await removePpItemRows([removeRow('Face 1', '120'), removeRow('Face 2', '120')], '63');
+    added = await applyPpPlanRows([pp63Add('Face 1'), pp63Add('Face 2')], '63');
+  })));
+  assert.match(removed!.reason, /^2 removed/);
+  assert.deepEqual(added!.results.map(result => [result.outcome, result.reason]).filter(([outcome]) => outcome !== 'added'), [], added!.reason);
+  const kept = PP63().filter(record => record.id !== '120');
+  assert.deepEqual(f.records.slice(0, kept.length), kept, 'every kept row is as it was');
+  assert.deepEqual(f.records.slice(kept.length).map(record => [record.face, record.id]).sort(), [['Face 1', '77'], ['Face 2', '77']]);
+  f.dom.window.close();
+});
+
+async function pp63Run(f: ReturnType<typeof pp63GridForm>, adds: ReturnType<typeof pp63Add>[]) {
+  let added: Awaited<ReturnType<typeof applyPpPlanRows>> | undefined;
+  await onDocument(f.document, () => withEvent(f.dom, () => withRegistry(f.registry, async () => {
+    await new Promise(resolve => setTimeout(resolve, 1_000));
+    added = await applyPpPlanRows(adds, '63');
+  })));
+  return added!;
+}
+test('add: a press that draws the whole grid again still edits only the new row (found by its new index, not as the first new element)', async () => {
+  const f = pp63GridForm(PP63(), 4, 60, 'redraw');
+  const added = await pp63Run(f, [pp63Add('Face 1'), pp63Add('Face 2')]);
+  assert.deepEqual(added.results.map(result => result.outcome), ['added', 'added'], JSON.stringify(added.results.map(result => result.reason)));
+  assert.deepEqual(f.records.slice(0, 18), PP63(), 'every existing row is as it was');
+  assert.deepEqual(f.records.slice(18).map(record => [record.face, record.id]).sort(), [['Face 1', '77'], ['Face 2', '77']]);
+  f.dom.window.close();
+});
+test('add: a press that makes two rows stops the lane; neither new row nor any other row is edited', async () => {
+  const f = pp63GridForm(PP63(), 4, 60, 'two');
+  const added = await pp63Run(f, [pp63Add('Face 1'), pp63Add('Face 2')]);
+  assert.equal(added.results[0]!.outcome, 'failed');
+  assert.match(added.results[0]!.reason, /^Add Item made 2 new rows instead of one/);
+  assert.equal(added.results[1]!.reason, 'Stopped after Add Item made more than one row.');
+  assert.deepEqual(f.records.slice(0, 18), PP63(), 'every existing row is as it was');
+  assert.deepEqual(f.records.slice(18).map(record => [record.face, record.id]), [['', ''], ['', '']], 'the new rows are left empty');
+  f.dom.window.close();
+});
+
+// Reviewer R1 (r17): without a readable form list, a pause inside a redraw must not count as a drawn grid.
+test('add: with no readable form list, a redraw that pauses 450 ms between rows is waited out; only the new rows are edited', async () => {
+  const f = pp63GridForm(PP63(), 1, 450);
+  let added: Awaited<ReturnType<typeof applyPpPlanRows>> | undefined;
+  // The grid is still being drawn one row at a time when the lane starts, and uiRegistry cannot be read.
+  await onDocument(f.document, () => withEvent(f.dom, () => withRegistry(null, async () => {
+    added = await applyPpPlanRows([pp63Add('Face 1'), pp63Add('Face 2')], '63');
+  })));
+  assert.deepEqual(added!.results.map(result => result.outcome), ['added', 'added'], JSON.stringify(added!.results.map(result => result.reason)));
+  assert.deepEqual(f.records.slice(0, 18), PP63(), 'every existing row is as it was');
+  assert.deepEqual(f.records.slice(18).map(record => [record.face, record.id]).sort(), [['Face 1', '77'], ['Face 2', '77']]);
+  f.dom.window.close();
+});
+// Reviewer R2 (r17): an element seen before is written only while it still carries the new row's index.
+test('add: when Knockout gives the new row\'s element to its neighbour, nothing is written into the neighbour; that row is refused', async () => {
+  const f = pp63GridForm(PP63(), 4, 60, 'rebind');
+  const added = await pp63Run(f, [pp63Add('Face 1')]);
+  assert.equal(added.results[0]!.outcome, 'failed');
+  assert.equal(added.results[0]!.reason, 'The new row could not be found again by its index, so nothing more was written to it; delete it before saving.');
+  assert.deepEqual(f.records.slice(0, 18), PP63(), 'the neighbour and every other existing row are as they were');
+  f.dom.window.close();
+});
+
+// Live r18 (15 Dec): PP63 holds only 2 item rows (catalogue 9, one per face). The Run removes both and adds 2, so the
+// grid is empty in between, and the lane found the grid only by an existing row: "The Options tab never showed the
+// Items table." Assumed markup: Magento's dynamic-rows keeps its table and its own Add Item button with no rows.
+const PP63_REAL = (): Pp63Record[] => [{ face: 'Face 1', id: '120', name: '120', sort: '1' }, { face: 'Face 2', id: '120', name: '120', sort: '1' }];
+test('add (real PP63 shape): both rows removed, the grid is empty, then both rows are added; the Faces grid is never touched', async () => {
+  const f = pp63GridForm(PP63_REAL(), 4, 150, 'one', { faces: true });
+  let removed: Awaited<ReturnType<typeof removePpItemRows>> | undefined, added: Awaited<ReturnType<typeof applyPpPlanRows>> | undefined;
+  await onDocument(f.document, () => withEvent(f.dom, () => withRegistry(f.registry, async () => {
+    await new Promise(resolve => setTimeout(resolve, 500));
+    removed = await removePpItemRows([removeRow('Face 1', '120'), removeRow('Face 2', '120')], '63');
+    added = await applyPpPlanRows([pp63Add('Face 1'), pp63Add('Face 2')], '63');
+  })));
+  assert.deepEqual(removed!.results.map(result => result.outcome), ['removed', 'removed']);
+  assert.deepEqual(added!.results.map(result => result.outcome), ['added', 'added'], JSON.stringify(added!.results.map(result => result.reason)));
+  assert.deepEqual(f.records.map(record => [record.face, record.id]).sort(), [['Face 1', '77'], ['Face 2', '77']]);
+  assert.equal(f.faceAdds(), 0, 'the Faces grid\'s own Add Item is never pressed');
+  f.dom.window.close();
+});
+test('add: an empty grid is not used when the form\'s list cannot be read; nothing is pressed', async () => {
+  const f = pp63GridForm([], 4, 60, 'one', { faces: true });
+  let added: Awaited<ReturnType<typeof applyPpPlanRows>> | undefined;
+  await onDocument(f.document, () => withEvent(f.dom, () => withRegistry(null, async () => {
+    added = await applyPpPlanRows([pp63Add('Face 1')], '63');
+  })));
+  assert.deepEqual([added!.results[0]!.outcome, added!.results[0]!.reason], ['failed', 'The Options tab never showed the Items table.']);
+  assert.deepEqual([f.records.length, f.faceAdds()], [0, 0]);
+  f.dom.window.close();
+});
+test('add: rows the form lists but has not drawn yet are not taken for an empty grid', async () => {
+  // The first press would draw every row at once; taken for empty, the lane would see 3 new rows and stop.
+  // 6 s: later than the lane's two waits for a quiet grid (about 1 s each), so a wrong lane presses on the empty grid.
+  const f = pp63GridForm([{ face: 'Face 1', id: '1', name: '1', sort: '1' }, { face: 'Face 2', id: '1', name: '1', sort: '1' }], 4, 60, 'redraw', { firstDraw: 6_000 });
+  const added = await pp63Run(f, [pp63Add('Face 1')]);
+  assert.deepEqual(added.results.map(result => [result.outcome, result.reason.slice(0, 29)]), [['added', 'Added to the form, not saved.']]);
+  assert.deepEqual(f.records.map(record => [record.face, record.id]), [['Face 1', '1'], ['Face 2', '1'], ['Face 1', '77']]);
+  f.dom.window.close();
+});

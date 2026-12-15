@@ -533,8 +533,10 @@ export interface PpProofResult { ok: boolean; problems: string[]; notChecked?: s
 export interface ReadPpRunLogRequest { type: 'READ_PP_RUN_LOG' }
 export interface PpRunLog {
   runId: string; host: string; startedAt: number; endedAt?: number; status: PpBatchResponse['status']; reason: string;
-  pps: Array<PpBatchRow & { sourceRecordId: string; pageId: string; sourceHash?: string; sourceRecord?: unknown; sourceAfterHash?: string; removal?: PpRemovalLog;
+  pps: Array<PpBatchRow & { sourceRecordId: string; pageId: string; sourceHash?: string; sourceRecord?: unknown; sourceAfterHash?: string; removal?: PpRemovalLog; addition?: PpAdditionLog;
     pageState?: Partial<Record<'update' | 'save', PpPageState>>;
+    /** The pause before this PP started, in ms, to spare the server (none before the first PP). */
+    pausedBeforeMs?: number;
     /** A copy whose read back failed: each failed check, with a short part of what was expected and what was read. */
     readBack?: Array<{ field: string; expected: string; actual: string }> }>;
   finalPass?: { at: number; checked: number; ok: number; reason: string };
@@ -547,6 +549,11 @@ export interface PpRunLogResponse { source: 'pp-run-log'; logs: PpRunLog[] }
  * its timers ran (a hidden page runs them about once a second; more than 0.5 s counts as late).
  */
 export interface PpPageState { visibility?: 'visible' | 'restored' | 'hidden'; maxLateMs?: number; late?: number; hidden?: boolean }
+/** The add step of one PP: every planned row with its outcome, its grid row (from 0), its times and the page's reason. */
+export interface PpAdditionLog {
+  planned: number; added: number; ms: number;
+  rows: Array<{ face: string; catalogueId: string; technique: string; outcome: string; row?: number; settleMs?: number; ms?: number; reason?: string }>;
+}
 /** The remove step of one PP: every planned row with its outcome, its grid row (from 0), its times and what proved it. */
 export interface PpRemovalLog {
   planned: number; removed: number; ms: number; timers?: { maxLateMs: number; late: number; hidden: boolean };
